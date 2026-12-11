@@ -1,0 +1,342 @@
+{
+  "id": "step_present",
+  "name": "Træd frem, ræk lanterne & smil (17 frames)",
+  "canvasW": 440,
+  "canvasH": 620,
+  "groundY": 592,
+  "defaultSpeed": 1.25,
+  "loopMode": "loop",
+  "glowEnabled": true,
+  "frames": [
+    {
+      "id": "01_idle",
+      "label": "Idle (3/4)",
+      "note": "Rolig udgangsposition",
+      "file": "01_idle.png",
+      "durationMs": 420,
+      "offsetX": 0,
+      "offsetY": 0,
+      "scale": 1.0,
+      "rotation": 0.0,
+      "enabled": true,
+      "status": "approved",
+      "isHold": true,
+      "glowAnchor": {
+        "x": 153.4,
+        "y": 429.1
+      }
+    },
+    {
+      "id": "02_eye_lead",
+      "label": "Eye-Lead",
+      "note": "Øjne drejer først mod seeren",
+      "file": "02_eye_lead.png",
+      "durationMs": 220,
+      "offsetX": 0,
+      "offsetY": 0,
+      "scale": 1.0,
+      "rotation": 0.0,
+      "enabled": true,
+      "status": "approved",
+      "isHold": false,
+      "glowAnchor": {
+        "x": 152.4,
+        "y": 428.9
+      }
+    },
+    {
+      "id": "03_antic_start",
+      "label": "Anticipation start",
+      "note": "Knæ begynder blødt at bøje",
+      "file": "03_antic_start.png",
+      "durationMs": 110,
+      "offsetX": 0,
+      "offsetY": 0,
+      "scale": 1.0,
+      "rotation": 0.0,
+      "enabled": true,
+      "status": "approved",
+      "isHold": false,
+      "glowAnchor": {
+        "x": 136.5,
+        "y": 426.2
+      }
+    },
+    {
+      "id": "04_antic_squash",
+      "label": "Anticipation squash",
+      "note": "Fuld spænding & squash før skridt",
+      "file": "04_antic_squash.png",
+      "durationMs": 130,
+      "offsetX": 0,
+      "offsetY": 0,
+      "scale": 1.0,
+      "rotation": 0.0,
+      "enabled": true,
+      "status": "approved",
+      "isHold": false,
+      "glowAnchor": {
+        "x": 140.9,
+        "y": 408.0
+      }
+    },
+    {
+      "id": "05_step_push",
+      "label": "Skridt frem",
+      "note": "Dynamisk afsæt + frakke/tørklæde-drag",
+      "file": "05_step_push.png",
+      "durationMs": 105,
+      "offsetX": 0,
+      "offsetY": 0,
+      "scale": 1.0,
+      "rotation": 0.0,
+      "enabled": true,
+      "status": "approved",
+      "isHold": false,
+      "glowAnchor": {
+        "x": 125.4,
+        "y": 410.5
+      }
+    },
+    {
+      "id": "06_plant_swing",
+      "label": "Vægtforskydning",
+      "note": "Fod lander + lanterne svinger frem",
+      "file": "06_plant_swing.png",
+      "durationMs": 100,
+      "offsetX": 0,
+      "offsetY": 0,
+      "scale": 1.0,
+      "rotation": 0.0,
+      "enabled": true,
+      "status": "approved",
+      "isHold": false,
+      "glowAnchor": {
+        "x": 174.3,
+        "y": 337.3
+      }
+    },
+    {
+      "id": "07_arc_rise",
+      "label": "Bue-løft (lav)",
+      "note": "Opstigning + lanterne løftes forbi hofte",
+      "file": "07_arc_rise.png",
+      "durationMs": 95,
+      "offsetX": 0,
+      "offsetY": 0,
+      "scale": 1.0,
+      "rotation": 0.0,
+      "enabled": true,
+      "status": "approved",
+      "isHold": false,
+      "glowAnchor": {
+        "x": 176.4,
+        "y": 340.7
+      }
+    },
+    {
+      "id": "08_arc_stretch",
+      "label": "Bue-løft (høj)",
+      "note": "Mellemframe: hurtigt stræk mod brysthøjde",
+      "file": "08_arc_stretch.png",
+      "durationMs": 90,
+      "offsetX": 0,
+      "offsetY": 0,
+      "scale": 1.0,
+      "rotation": 0.0,
+      "enabled": true,
+      "status": "approved",
+      "isHold": false,
+      "glowAnchor": {
+        "x": 138.1,
+        "y": 303.4
+      }
+    },
+    {
+      "id": "09_hero_peak",
+      "label": "Overshoot Peak",
+      "note": "Stolt løft + åben velkomsthånd + stort smil",
+      "file": "09_hero_peak.png",
+      "durationMs": 210,
+      "offsetX": 0,
+      "offsetY": 0,
+      "scale": 1.0,
+      "rotation": 0.0,
+      "enabled": true,
+      "status": "approved",
+      "isHold": false,
+      "glowAnchor": {
+        "x": 149.0,
+        "y": 247.5
+      }
+    },
+    {
+      "id": "10_settle",
+      "label": "Settle",
+      "note": "Blød landing + tørklæde følger med ned",
+      "file": "10_settle.png",
+      "durationMs": 120,
+      "offsetX": 0,
+      "offsetY": 0,
+      "scale": 1.0,
+      "rotation": 0.0,
+      "enabled": true,
+      "status": "approved",
+      "isHold": false,
+      "glowAnchor": {
+        "x": 147.6,
+        "y": 252.8
+      }
+    },
+    {
+      "id": "11_follow_thru",
+      "label": "Follow-Through",
+      "note": "Arm falder til ro + tørklæde svinger færdig",
+      "file": "11_follow_thru.png",
+      "durationMs": 210,
+      "offsetX": 0,
+      "offsetY": 0,
+      "scale": 1.0,
+      "rotation": 0.0,
+      "enabled": true,
+      "status": "approved",
+      "isHold": false,
+      "glowAnchor": {
+        "x": 149.4,
+        "y": 253.0
+      }
+    },
+    {
+      "id": "12_half_blink_in",
+      "label": "Halv-blink (ind)",
+      "note": "Øjenlåg halvvejs nede + let hovedvip",
+      "file": "12_half_blink_in.png",
+      "durationMs": 75,
+      "offsetX": 0,
+      "offsetY": 0,
+      "scale": 1.0,
+      "rotation": 0.0,
+      "enabled": true,
+      "status": "approved",
+      "isHold": false,
+      "glowAnchor": {
+        "x": 151.6,
+        "y": 243.0
+      }
+    },
+    {
+      "id": "13_happy_blink",
+      "label": "Varmt blink",
+      "note": "Lukkede smilende øjne + 3° hovedvip",
+      "file": "13_happy_blink.png",
+      "durationMs": 145,
+      "offsetX": 0,
+      "offsetY": 0,
+      "scale": 1.0,
+      "rotation": 0.0,
+      "enabled": true,
+      "status": "approved",
+      "isHold": false,
+      "glowAnchor": {
+        "x": 153.1,
+        "y": 251.9
+      }
+    },
+    {
+      "id": "14_half_blink_out",
+      "label": "Halv-blink (ud)",
+      "note": "Øjenlåg åbner blødt igen",
+      "file": "14_half_blink_out.png",
+      "durationMs": 75,
+      "offsetX": 0,
+      "offsetY": 0,
+      "scale": 1.0,
+      "rotation": 0.0,
+      "enabled": true,
+      "status": "approved",
+      "isHold": false,
+      "glowAnchor": {
+        "x": 151.6,
+        "y": 243.0
+      }
+    },
+    {
+      "id": "15_hero_hold",
+      "label": "Levende hold",
+      "note": "Varmt smil & roligt åndedræt i toppen",
+      "file": "15_hero_hold.png",
+      "durationMs": 980,
+      "offsetX": 0,
+      "offsetY": 0,
+      "scale": 1.0,
+      "rotation": 0.0,
+      "enabled": true,
+      "status": "approved",
+      "isHold": true,
+      "glowAnchor": {
+        "x": 150.0,
+        "y": 253.9
+      }
+    },
+    {
+      "id": "16_return_lower",
+      "label": "Blød retur-bue",
+      "note": "Lanternen sænkes roligt i en blød bue",
+      "file": "16_return_lower.png",
+      "durationMs": 130,
+      "offsetX": 0,
+      "offsetY": 0,
+      "scale": 1.0,
+      "rotation": 0.0,
+      "enabled": true,
+      "status": "draft",
+      "isHold": false,
+      "glowAnchor": {
+        "x": 152.4,
+        "y": 371.8
+      }
+    },
+    {
+      "id": "17_return_calm",
+      "label": "Rolig afslutning",
+      "note": "Lander roligt — klar til sømløst loop",
+      "file": "17_return_calm.png",
+      "durationMs": 220,
+      "offsetX": 0,
+      "offsetY": 0,
+      "scale": 1.0,
+      "rotation": 0.0,
+      "enabled": true,
+      "status": "draft",
+      "isHold": true,
+      "glowAnchor": {
+        "x": 151.3,
+        "y": 426.4
+      }
+    }
+  ],
+  "comments": [
+    {
+      "id": "c_demo_1",
+      "frameId": "08_arc_stretch",
+      "text": "Prøv evt. en ekstra mellemframe mellem frame 8 og 9 hvis arm-svinget skal være endnu mere silkeblødt.",
+      "pin": {
+        "x": 0.34,
+        "y": 0.48
+      },
+      "resolved": false,
+      "createdAt": 1765280000
+    },
+    {
+      "id": "c_demo_2",
+      "frameId": "13_happy_blink",
+      "text": "Det varme blink + 3° hovedvip sidder lige i skabet — godkendt!",
+      "pin": {
+        "x": 0.5,
+        "y": 0.16
+      },
+      "resolved": true,
+      "createdAt": 1765280050
+    }
+  ]
+}

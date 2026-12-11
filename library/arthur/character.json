@@ -1,0 +1,33 @@
+{
+  "id": "arthur",
+  "name": "Arthur (Lanternemand)",
+  "description": "Charmerende mand i slut-30’erne i klassisk europæisk / 1990’er Disney håndtegnet cel-stil.",
+  "stylePrompt": "Classic 1990s Disney and top European 2D feature animation style like Klaus and Don Bluth — clean dark warm-sepia ink outlines with expressive variable lineweight, flat rich colors with simple crisp one-step cel shading from upper-left",
+  "signatureMarks": [
+    "friendly late-30s man with warm brown eyes and expressive arched eyebrows",
+    "tousled chestnut-brown hair with a signature curved lock over forehead",
+    "open tailored camel-tan wool overcoat with wide lapels and 3 buttons",
+    "deep burgundy knitted scarf with short fringed front tail on his left chest and long trailing tail behind his left shoulder",
+    "dark navy crew-neck sweater, charcoal trousers, dark brown leather boots",
+    "vintage glowing brass lantern held by its top metal ring in his right hand"
+  ],
+  "palette": {
+    "Camel Coat": "#C89258",
+    "Coat Shadow": "#9E6B3A",
+    "Burgundy Scarf": "#8B2635",
+    "Navy Sweater": "#26384E",
+    "Charcoal Trousers": "#353A42",
+    "Leather Boots": "#4E3122",
+    "Sepia Ink": "#241C18"
+  },
+  "sequences": [
+    {
+      "id": "seq_intro",
+      "name": "Idle → Træd frem & præsentér",
+      "steps": [
+        "idle_breath",
+        "step_present"
+      ]
+    }
+  ]
+}

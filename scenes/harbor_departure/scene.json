@@ -1,0 +1,202 @@
+{
+  "id": "harbor_departure",
+  "name": "Havnen i skumringen — Skibet sejler",
+  "width": 1280,
+  "height": 720,
+  "durationMs": 7200,
+  "fps": 24,
+  "camera": {
+    "keyframes": [
+      {
+        "t": 0,
+        "x": -55,
+        "y": 14,
+        "zoom": 1.14,
+        "ease": "easeInOut"
+      },
+      {
+        "t": 3400,
+        "x": 5,
+        "y": 4,
+        "zoom": 1.08,
+        "ease": "easeInOut"
+      },
+      {
+        "t": 7200,
+        "x": 58,
+        "y": -8,
+        "zoom": 1.02,
+        "ease": "easeOut"
+      }
+    ]
+  },
+  "layers": [
+    {
+      "id": "bg_harbor",
+      "name": "Himmel, hav & kaj",
+      "type": "image",
+      "file": "harbor_bg.jpg",
+      "parallax": 0.5,
+      "visible": true,
+      "opacity": 1,
+      "clipBottom": 0,
+      "bob": {
+        "amp": 0,
+        "freq": 0,
+        "rotAmp": 0
+      },
+      "keyframes": [
+        {
+          "t": 0,
+          "x": 640,
+          "y": 360,
+          "scale": 1.02,
+          "rot": 0,
+          "arc": 0,
+          "ease": "linear"
+        }
+      ]
+    },
+    {
+      "id": "ship",
+      "name": "Skibet (sejler væk)",
+      "type": "image",
+      "file": "harbor_ship.png",
+      "parallax": 0.72,
+      "visible": true,
+      "opacity": 1,
+      "clipBottom": 0.155,
+      "waterReflect": true,
+      "bob": {
+        "amp": 5,
+        "freq": 1.8,
+        "rotAmp": 1.1
+      },
+      "keyframes": [
+        {
+          "t": 0,
+          "x": 845,
+          "y": 330,
+          "scale": 0.48,
+          "rot": 0,
+          "arc": 0,
+          "ease": "linear"
+        },
+        {
+          "t": 7200,
+          "x": 1085,
+          "y": 312,
+          "scale": 0.42,
+          "rot": -0.8,
+          "arc": 0,
+          "ease": "linear"
+        }
+      ]
+    },
+    {
+      "id": "arthur",
+      "name": "Arthur (med lanterne)",
+      "type": "character",
+      "charId": "arthur",
+      "parallax": 1,
+      "visible": true,
+      "opacity": 1,
+      "flipX": false,
+      "glow": true,
+      "actionClips": [
+        {
+          "startMs": 0,
+          "endMs": 2100,
+          "actionId": "idle_breath",
+          "speed": 1,
+          "loop": true
+        },
+        {
+          "startMs": 2100,
+          "endMs": 7200,
+          "actionId": "step_present",
+          "speed": 1.35,
+          "loop": true
+        }
+      ],
+      "keyframes": [
+        {
+          "t": 0,
+          "x": 330,
+          "y": 642,
+          "scale": 0.56,
+          "rot": 0,
+          "arc": 0,
+          "ease": "easeInOut"
+        },
+        {
+          "t": 2100,
+          "x": 330,
+          "y": 642,
+          "scale": 0.56,
+          "rot": 0,
+          "arc": 0,
+          "ease": "easeInOut"
+        },
+        {
+          "t": 4600,
+          "x": 485,
+          "y": 664,
+          "scale": 0.61,
+          "rot": 0,
+          "arc": 0,
+          "ease": "easeInOut"
+        },
+        {
+          "t": 7200,
+          "x": 485,
+          "y": 664,
+          "scale": 0.61,
+          "rot": 0,
+          "arc": 0,
+          "ease": "easeOut"
+        }
+      ]
+    },
+    {
+      "id": "fg_pier",
+      "name": "Forgrund (kajpæl & tov)",
+      "type": "image",
+      "file": "harbor_fg.png",
+      "parallax": 1.32,
+      "visible": true,
+      "opacity": 1,
+      "clipBottom": 0,
+      "bob": {
+        "amp": 0,
+        "freq": 0,
+        "rotAmp": 0
+      },
+      "keyframes": [
+        {
+          "t": 0,
+          "x": 92,
+          "y": 555,
+          "scale": 0.88,
+          "rot": 0,
+          "arc": 0,
+          "ease": "linear"
+        }
+      ]
+    }
+  ],
+  "comments": [
+    {
+      "id": "sc_demo_1",
+      "timeMs": 2200,
+      "text": "Tip til din fulde scene: Tilføj Arthurs 8-frame løbecyklus + hop-handling i Karakter-studiet, og sæt Hop-bue (arc) til -140 px på nøgleframen ud mod skibets agterdæk!",
+      "pin": {
+        "x": 0.58,
+        "y": 0.5
+      },
+      "resolved": false,
+      "createdAt": 1765281000
+    }
+  ],
+  "aspect": "16:9"
+}

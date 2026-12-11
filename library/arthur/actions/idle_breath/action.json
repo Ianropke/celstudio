@@ -1,0 +1,67 @@
+{
+  "id": "idle_breath",
+  "name": "Rolig Idle (Loop)",
+  "canvasW": 440,
+  "canvasH": 620,
+  "groundY": 592,
+  "defaultSpeed": 1.0,
+  "loopMode": "loop",
+  "glowEnabled": true,
+  "frames": [
+    {
+      "id": "i01_calm",
+      "label": "Rolig idle",
+      "note": "Rolig udgangsposition",
+      "file": "i01_calm.png",
+      "durationMs": 650,
+      "offsetX": 0,
+      "offsetY": 0,
+      "scale": 1.0,
+      "rotation": 0.0,
+      "enabled": true,
+      "status": "approved",
+      "isHold": true,
+      "glowAnchor": {
+        "x": 153.4,
+        "y": 429.1
+      }
+    },
+    {
+      "id": "i02_glance",
+      "label": "Kort blik mod seeren",
+      "note": "Øjne drejer først mod seeren",
+      "file": "i02_glance.png",
+      "durationMs": 420,
+      "offsetX": 0,
+      "offsetY": 0,
+      "scale": 1.0,
+      "rotation": 0.0,
+      "enabled": true,
+      "status": "approved",
+      "isHold": true,
+      "glowAnchor": {
+        "x": 152.4,
+        "y": 428.9
+      }
+    },
+    {
+      "id": "i03_settle",
+      "label": "Blødt smil & åndedræt",
+      "note": "Lander roligt — klar til sømløst loop",
+      "file": "i03_settle.png",
+      "durationMs": 580,
+      "offsetX": 0,
+      "offsetY": 0,
+      "scale": 1.0,
+      "rotation": 0.0,
+      "enabled": true,
+      "status": "draft",
+      "isHold": true,
+      "glowAnchor": {
+        "x": 151.3,
+        "y": 426.4
+      }
+    }
+  ],
+  "comments": []
+}

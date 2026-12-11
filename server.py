@@ -1,0 +1,1085 @@
+#!/usr/bin/env python3
+"""CelStudio — Local-first 2D Hand-Drawn Animation Studio Server (Mac M1 / Linux).
+
+Zero external web frameworks required: pure Python 3 stdlib + Pillow (+ optional ffmpeg).
+Run with: python3 server.py
+"""
+
+import base64
+import io
+import json
+import mimetypes
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from PIL import Image
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+STATIC_DIR = os.path.join(ROOT, "static")
+LIBRARY_DIR = os.path.join(ROOT, "library")
+SCENES_DIR = os.path.join(ROOT, "scenes")
+FILMS_DIR = os.path.join(ROOT, "films")
+os.makedirs(LIBRARY_DIR, exist_ok=True)
+os.makedirs(SCENES_DIR, exist_ok=True)
+os.makedirs(FILMS_DIR, exist_ok=True)
+
+ASPECT_PRESETS = {
+    "16:9": (1280, 720),
+    "9:16": (1080, 1920),
+    "4:5": (1080, 1350),
+    "1:1": (1080, 1080),
+}
+
+
+def resolve_aspect_size(aspect: str | None, width=None, height=None) -> tuple[int, int, str]:
+    if aspect in ASPECT_PRESETS:
+        w, h = ASPECT_PRESETS[aspect]
+        return w, h, aspect
+    w = int(width or 1280)
+    h = int(height or 720)
+    r = w / max(1, h)
+    asp = "9:16" if r < 0.7 else ("4:5" if r < 0.9 else ("1:1" if r < 1.15 else "16:9"))
+    return w, h, asp
+
+sys.path.insert(0, ROOT)
+from engine.caps_alpha import extract_clean_rgba, slice_strip
+from engine.pegbar import measure_character, register_frame
+from engine.prompt_studio import build_prompt_pack
+from engine.scene_engine import build_scene_prompt_pack, export_scene_web_html
+from engine.analysis import (
+    HAS_NUMPY,
+    apply_timing_preset,
+    compute_gap_scores,
+    lock_stand_foot,
+    stabilize_idle_range,
+)
+from engine.interpolator import build_interpolated_sequence, find_rife_installation
+from engine.exporter import (
+    build_sprite_atlas,
+    export_png_sequence_zip,
+    export_prores4444_mov,
+    export_web_component_html,
+    has_ffmpeg,
+    resolve_playback_frames,
+)
+
+
+def list_scenes() -> list[dict]:
+    items = []
+    if not os.path.isdir(SCENES_DIR):
+        return items
+    for name in sorted(os.listdir(SCENES_DIR)):
+        sdir = os.path.join(SCENES_DIR, name)
+        sjson = os.path.join(sdir, "scene.json")
+        if os.path.isdir(sdir) and os.path.exists(sjson):
+            data = read_json(sjson)
+            w, h, asp = resolve_aspect_size(data.get("aspect"), data.get("width", 1280), data.get("height", 720))
+            open_c = sum(1 for c in data.get("comments", []) if not c.get("resolved"))
+            items.append({
+                "id": data.get("id", name),
+                "name": data.get("name", name),
+                "width": w,
+                "height": h,
+                "aspect": asp,
+                "durationMs": data.get("durationMs", 7000),
+                "layerCount": len(data.get("layers", [])),
+                "openComments": open_c,
+            })
+    return items
+
+
+def ensure_default_film():
+    """Seed one starter film referencing existing scenes if FILMS_DIR is empty."""
+    existing = [
+        d for d in os.listdir(FILMS_DIR)
+        if os.path.exists(os.path.join(FILMS_DIR, d, "film.json"))
+    ] if os.path.isdir(FILMS_DIR) else []
+    if existing:
+        return
+    scenes = list_scenes()
+    clips = []
+    if scenes:
+        s0 = scenes[0]
+        clips.append({
+            "id": "clip_1",
+            "sceneId": s0["id"],
+            "durationMs": int(s0.get("durationMs", 7200)),
+            "transition": "cut",
+            "transitionMs": 450,
+        })
+    w, h, asp = (scenes[0]["width"], scenes[0]["height"], scenes[0]["aspect"]) if scenes else (1080, 1920, "9:16")
+    fdir = os.path.join(FILMS_DIR, "min_kortfilm")
+    os.makedirs(os.path.join(fdir, "audio"), exist_ok=True)
+    write_json(os.path.join(fdir, "film.json"), {
+        "id": "min_kortfilm",
+        "name": "Min Samlede Film (Storyboard)",
+        "width": w,
+        "height": h,
+        "aspect": asp,
+        "fps": 30,
+        "audio": {"file": None, "name": None, "offsetMs": 0, "volume": 0.85, "muteOnExport": True},
+        "beats": [],
+        "clips": clips,
+    })
+
+
+def list_films() -> list[dict]:
+    ensure_default_film()
+    items = []
+    for name in sorted(os.listdir(FILMS_DIR)):
+        fdir = os.path.join(FILMS_DIR, name)
+        fjson = os.path.join(fdir, "film.json")
+        if os.path.isdir(fdir) and os.path.exists(fjson):
+            data = read_json(fjson)
+            w, h, asp = resolve_aspect_size(data.get("aspect"), data.get("width", 1080), data.get("height", 1920))
+            clips = data.get("clips", [])
+            total_ms = sum(int(c.get("durationMs", 0)) for c in clips)
+            items.append({
+                "id": data.get("id", name),
+                "name": data.get("name", name),
+                "width": w,
+                "height": h,
+                "aspect": asp,
+                "clipCount": len(clips),
+                "totalDurationMs": total_ms,
+                "hasAudio": bool((data.get("audio") or {}).get("file")),
+            })
+    return items
+
+
+def slugify(text: str) -> str:
+    s = re.sub(r"[^a-zA-Z0-9_-]+", "_", text.strip().lower()).strip("_")
+    return s or f"item_{int(time.time())}"
+
+
+def safe_join(base: str, *parts: str) -> str:
+    path = os.path.abspath(os.path.join(base, *parts))
+    if not path.startswith(os.path.abspath(base)):
+        raise ValueError("Invalid path")
+    return path
+
+
+def read_json(path: str) -> dict:
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def write_json(path: str, data: dict):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
+def list_characters() -> list[dict]:
+    items = []
+    if not os.path.isdir(LIBRARY_DIR):
+        return items
+    for name in sorted(os.listdir(LIBRARY_DIR)):
+        cdir = os.path.join(LIBRARY_DIR, name)
+        cjson = os.path.join(cdir, "character.json")
+        if os.path.isdir(cdir) and os.path.exists(cjson):
+            data = read_json(cjson)
+            actions_dir = os.path.join(cdir, "actions")
+            actions = []
+            if os.path.isdir(actions_dir):
+                for aname in sorted(os.listdir(actions_dir)):
+                    ajson = os.path.join(actions_dir, aname, "action.json")
+                    if os.path.exists(ajson):
+                        adata = read_json(ajson)
+                        open_comments = sum(1 for c in adata.get("comments", []) if not c.get("resolved"))
+                        actions.append({
+                            "id": adata.get("id", aname),
+                            "name": adata.get("name", aname),
+                            "frameCount": len(adata.get("frames", [])),
+                            "openComments": open_comments,
+                        })
+            data["actions"] = actions
+            data["hasMaster"] = os.path.exists(os.path.join(cdir, "master.png"))
+            items.append(data)
+    return items
+
+
+# ---------- Opdatering (GitHub Releases) ----------
+UPDATE_REPO = "Ianropke/celstudio"
+USER_DATA_DIRS = ("library/", "scenes/", "films/")
+
+def app_version():
+    try:
+        return open(os.path.join(ROOT, ".appversion")).read().strip() or "0"
+    except OSError:
+        return "0"
+
+def _vkey(v):
+    return tuple(int(x) for x in re.findall(r"\d+", v)) or (0,)
+
+def check_update():
+    import urllib.request
+    req = urllib.request.Request(
+        f"https://api.github.com/repos/{UPDATE_REPO}/releases/latest",
+        headers={"User-Agent": "CelStudio", "Accept": "application/vnd.github+json"})
+    with urllib.request.urlopen(req, timeout=8) as r:
+        rel = json.loads(r.read())
+    tag = rel.get("tag_name", "").lstrip("v")
+    asset = next((a for a in rel.get("assets", []) if a["name"] == "celstudio-update.zip"), None)
+    cur = app_version()
+    return {"current": cur, "latest": tag, "available": bool(asset) and _vkey(tag) > _vkey(cur),
+            "notes": (rel.get("body") or "")[:1500], "url": asset["browser_download_url"] if asset else None}
+
+def apply_update(url):
+    import urllib.request, zipfile
+    if not url.startswith(f"https://github.com/{UPDATE_REPO}/releases/download/"):
+        raise ValueError("Ugyldig opdaterings-URL")
+    req = urllib.request.Request(url, headers={"User-Agent": "CelStudio"})
+    with urllib.request.urlopen(req, timeout=120) as r:
+        data = r.read()
+    z = zipfile.ZipFile(io.BytesIO(data))
+    names = z.namelist()
+    if "server.py" not in names:
+        raise ValueError("Opdateringspakken ser forkert ud")
+    for info in z.infolist():
+        n = info.filename
+        if n.endswith("/") or n.startswith("/") or ".." in n.split("/"):
+            continue
+        if n.startswith(USER_DATA_DIRS) and os.path.exists(os.path.join(ROOT, n.split("/")[0])):
+            continue  # rør aldrig brugerdata
+        dest = os.path.join(ROOT, n)
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        with open(dest, "wb") as f:
+            f.write(z.read(info))
+        if info.external_attr >> 16 & 0o111:
+            os.chmod(dest, 0o755)
+
+def restart_soon():
+    import threading
+    def _r():
+        time.sleep(0.8)
+        os.execv(sys.executable, [sys.executable] + sys.argv)
+    threading.Thread(target=_r, daemon=True).start()
+
+
+class CelStudioHandler(BaseHTTPRequestHandler):
+    server_version = "CelStudio/1.0"
+
+    def log_message(self, fmt, *args):
+        sys.stderr.write(f"[CelStudio] {self.address_string()} - {fmt % args}\n")
+
+    def _send_bytes(self, body: bytes, content_type: str, status: int = 200, filename: str | None = None):
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-cache")
+        if filename:
+            self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_json(self, obj, status: int = 200):
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self._send_bytes(body, "application/json; charset=utf-8", status=status)
+
+    def _read_body_json(self) -> dict:
+        length = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(length) if length > 0 else b"{}"
+        return json.loads(raw.decode("utf-8"))
+
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+
+        try:
+            if path == "/favicon.ico":
+                return self._send_bytes(b"", "image/x-icon", status=204)
+
+            if path == "/api/update/check":
+                try:
+                    return self._send_json(check_update())
+                except Exception as e:
+                    return self._send_json({"error": "Kunne ikke tjekke opdateringer (offline?): %s" % e, "available": False, "current": app_version()})
+
+            if path == "/api/system":
+                import PIL
+                return self._send_json({
+                    "app": "CelStudio",
+                    "version": app_version(),
+                    "python": sys.version.split()[0],
+                    "pillow": PIL.__version__,
+                    "numpy": HAS_NUMPY,
+                    "ffmpeg": has_ffmpeg(),
+                    "rife": find_rife_installation(ROOT),
+                    "libraryDir": LIBRARY_DIR,
+                })
+
+            if path == "/api/characters":
+                return self._send_json({"characters": list_characters()})
+
+            # GET /api/characters/<cid>/master.png
+            m = re.match(r"^/api/characters/([^/]+)/master\.png$", path)
+            if m:
+                cid = slugify(m.group(1))
+                p = safe_join(LIBRARY_DIR, cid, "master.png")
+                if not os.path.exists(p):
+                    return self._send_json({"error": "Master image not found"}, 404)
+                return self._send_bytes(open(p, "rb").read(), "image/png")
+
+            # GET /api/characters/<cid>/actions/<aid>
+            m = re.match(r"^/api/characters/([^/]+)/actions/([^/]+)$", path)
+            if m:
+                cid, aid = slugify(m.group(1)), slugify(m.group(2))
+                ajson = safe_join(LIBRARY_DIR, cid, "actions", aid, "action.json")
+                if not os.path.exists(ajson):
+                    return self._send_json({"error": "Action not found"}, 404)
+                return self._send_json(read_json(ajson))
+
+            # GET /api/characters/<cid>/actions/<aid>/gaps — Gap Detector scores
+            m = re.match(r"^/api/characters/([^/]+)/actions/([^/]+)/gaps$", path)
+            if m:
+                cid, aid = slugify(m.group(1)), slugify(m.group(2))
+                adir = safe_join(LIBRARY_DIR, cid, "actions", aid)
+                ajson = os.path.join(adir, "action.json")
+                if not os.path.exists(ajson):
+                    return self._send_json({"error": "Action not found"}, 404)
+                action = read_json(ajson)
+                return self._send_json({"gaps": compute_gap_scores(adir, action)})
+
+            # GET /api/characters/<cid>/actions/<aid>/frames/<fname>
+            m = re.match(r"^/api/characters/([^/]+)/actions/([^/]+)/frames/([^/]+)$", path)
+            if m:
+                cid, aid, fname = slugify(m.group(1)), slugify(m.group(2)), os.path.basename(m.group(3))
+                fpath = safe_join(LIBRARY_DIR, cid, "actions", aid, "frames", fname)
+                if not os.path.exists(fpath):
+                    return self._send_json({"error": "Frame not found"}, 404)
+                return self._send_bytes(open(fpath, "rb").read(), "image/png")
+
+            # GET /api/characters/<cid>/actions/<aid>/frames_rife/<fname>
+            m = re.match(r"^/api/characters/([^/]+)/actions/([^/]+)/frames_rife/([^/]+)$", path)
+            if m:
+                cid, aid, fname = slugify(m.group(1)), slugify(m.group(2)), os.path.basename(m.group(3))
+                fpath = safe_join(LIBRARY_DIR, cid, "actions", aid, "frames_rife", fname)
+                if not os.path.exists(fpath):
+                    return self._send_json({"error": "Interpolated frame not found"}, 404)
+                return self._send_bytes(open(fpath, "rb").read(), "image/png")
+
+            # GET /api/characters/<cid>/actions/<aid>/anchor/<frame_id> (clean white-bg PNG for Nano Banana 3!)
+            m = re.match(r"^/api/characters/([^/]+)/actions/([^/]+)/anchor/([^/]+)$", path)
+            if m:
+                cid, aid, fid = slugify(m.group(1)), slugify(m.group(2)), m.group(3)
+                adir = safe_join(LIBRARY_DIR, cid, "actions", aid)
+                action = read_json(os.path.join(adir, "action.json"))
+                f = next((x for x in action.get("frames", []) if x["id"] == fid), None)
+                if not f:
+                    return self._send_json({"error": "Frame not found"}, 404)
+                im = Image.open(os.path.join(adir, "frames", f["file"])).convert("RGBA")
+                bg = Image.new("RGB", im.size, (255, 255, 255))
+                bg.paste(im, (0, 0), im)
+                buf = io.BytesIO()
+                bg.save(buf, format="PNG")
+                return self._send_bytes(buf.getvalue(), "image/png", filename=f"{cid}_{fid}_anchor.png")
+
+            # GET /api/characters/<cid>/actions/<aid>/playback — Resolved frames (originals or active validated RIFE 2x/4x) for Scene-studie
+            m = re.match(r"^/api/characters/([^/]+)/actions/([^/]+)/playback$", path)
+            if m:
+                cid, aid = slugify(m.group(1)), slugify(m.group(2))
+                adir = safe_join(LIBRARY_DIR, cid, "actions", aid)
+                ajson = os.path.join(adir, "action.json")
+                if not os.path.exists(ajson):
+                    return self._send_json({"error": "Action not found"}, 404)
+                action = read_json(ajson)
+                frames, factor = resolve_playback_frames(adir, action, root_dir=ROOT, use_rife=True)
+                out_frames = [
+                    {
+                        "id": f["id"],
+                        "label": f["label"],
+                        "url": f"/api/characters/{cid}/actions/{aid}/{f['relUrlSubdir']}/{urllib.parse.quote(f['filename'])}",
+                        "durationMs": f["durationMs"],
+                        "glowAnchor": f["glowAnchor"],
+                        "isHold": f["isHold"],
+                        "isInterpolated": f["isInterpolated"],
+                        "offsetX": f["offsetX"],
+                        "offsetY": f["offsetY"],
+                        "scale": f["scale"],
+                        "rotation": f["rotation"],
+                    }
+                    for f in frames
+                ]
+                return self._send_json({
+                    "id": aid,
+                    "name": action.get("name", aid),
+                    "canvasW": action.get("canvasW", 440),
+                    "canvasH": action.get("canvasH", 620),
+                    "groundY": action.get("groundY", 592),
+                    "rifeFactor": factor,
+                    "frames": out_frames,
+                })
+
+            # GET /api/characters/<cid>/actions/<aid>/export/<fmt>
+            m = re.match(r"^/api/characters/([^/]+)/actions/([^/]+)/export/([^/]+)$", path)
+            if m:
+                cid, aid, fmt = slugify(m.group(1)), slugify(m.group(2)), m.group(3)
+                qs = urllib.parse.parse_qs(parsed.query)
+                use_rife = qs.get("rife", ["1"])[0] != "0"
+                cdir = safe_join(LIBRARY_DIR, cid)
+                adir = safe_join(cdir, "actions", aid)
+                character = read_json(os.path.join(cdir, "character.json"))
+                action = read_json(os.path.join(adir, "action.json"))
+                if fmt == "spritesheet.png":
+                    atlas, _ = build_sprite_atlas(adir, action, root_dir=ROOT, use_rife=use_rife)
+                    buf = io.BytesIO()
+                    atlas.save(buf, format="PNG", optimize=True)
+                    return self._send_bytes(buf.getvalue(), "image/png", filename=f"{cid}_{aid}_spritesheet.png")
+                if fmt == "atlas.json":
+                    _, meta = build_sprite_atlas(adir, action, root_dir=ROOT, use_rife=use_rife)
+                    return self._send_bytes(
+                        json.dumps(meta, indent=2, ensure_ascii=False).encode("utf-8"),
+                        "application/json; charset=utf-8",
+                        filename=f"{cid}_{aid}_atlas.json",
+                    )
+                if fmt == "frames.zip":
+                    zbytes = export_png_sequence_zip(adir, action, root_dir=ROOT, use_rife=use_rife)
+                    return self._send_bytes(zbytes, "application/zip", filename=f"{cid}_{aid}_png_sequence.zip")
+                if fmt == "web-component.html":
+                    hbytes = export_web_component_html(adir, action, character, root_dir=ROOT, use_rife=use_rife)
+                    return self._send_bytes(hbytes, "text/html; charset=utf-8", filename=f"{cid}_{aid}_web_sprite.html")
+                if fmt == "prores4444.mov":
+                    mov = export_prores4444_mov(adir, action, root_dir=ROOT, use_rife=use_rife)
+                    return self._send_bytes(mov, "video/quicktime", filename=f"{cid}_{aid}_prores4444.mov")
+                return self._send_json({"error": f"Unknown export format: {fmt}"}, 400)
+
+            # GET /api/scenes
+            if path == "/api/scenes":
+                return self._send_json({"scenes": list_scenes()})
+
+            # GET /api/scenes/<sid>
+            m = re.match(r"^/api/scenes/([^/]+)$", path)
+            if m:
+                sid = slugify(m.group(1))
+                sjson = safe_join(SCENES_DIR, sid, "scene.json")
+                if not os.path.exists(sjson):
+                    return self._send_json({"error": "Scene not found"}, 404)
+                return self._send_json(read_json(sjson))
+
+            # GET /api/scenes/<sid>/assets/<fname>
+            m = re.match(r"^/api/scenes/([^/]+)/assets/([^/]+)$", path)
+            if m:
+                sid, fname = slugify(m.group(1)), os.path.basename(m.group(2))
+                fpath = safe_join(SCENES_DIR, sid, "assets", fname)
+                if not os.path.exists(fpath):
+                    return self._send_json({"error": "Asset not found"}, 404)
+                ctype, _ = mimetypes.guess_type(fpath)
+                return self._send_bytes(open(fpath, "rb").read(), ctype or "image/png")
+
+            # GET /api/scenes/<sid>/export/web-scene.html
+            m = re.match(r"^/api/scenes/([^/]+)/export/web-scene\.html$", path)
+            if m:
+                sid = slugify(m.group(1))
+                sdir = safe_join(SCENES_DIR, sid)
+                scene = read_json(os.path.join(sdir, "scene.json"))
+                html_bytes = export_scene_web_html(sdir, scene, LIBRARY_DIR)
+                return self._send_bytes(html_bytes, "text/html; charset=utf-8", filename=f"{sid}_multiplane_scene.html")
+
+            # GET /api/films — List storyboard films
+            if path == "/api/films":
+                return self._send_json({"films": list_films()})
+
+            # GET /api/films/<fid>
+            m = re.match(r"^/api/films/([^/]+)$", path)
+            if m:
+                fid = slugify(m.group(1))
+                fjson = safe_join(FILMS_DIR, fid, "film.json")
+                if not os.path.exists(fjson):
+                    return self._send_json({"error": "Film not found"}, 404)
+                return self._send_json(read_json(fjson))
+
+            # GET /api/films/<fid>/audio/<fname> (with Range support for smooth audio seeking)
+            m = re.match(r"^/api/films/([^/]+)/audio/([^/]+)$", path)
+            if m:
+                fid, fname = slugify(m.group(1)), os.path.basename(m.group(2))
+                fpath = safe_join(FILMS_DIR, fid, "audio", fname)
+                if not os.path.exists(fpath):
+                    return self._send_json({"error": "Audio not found"}, 404)
+                ctype, _ = mimetypes.guess_type(fpath)
+                ctype = ctype or "audio/mpeg"
+                data = open(fpath, "rb").read()
+                total = len(data)
+                rng = self.headers.get("Range")
+                if rng and rng.startswith("bytes="):
+                    parts = rng.replace("bytes=", "").split("-")
+                    start = int(parts[0]) if parts[0] else 0
+                    end = int(parts[1]) if len(parts) > 1 and parts[1] else total - 1
+                    end = min(end, total - 1)
+                    chunk = data[start : end + 1]
+                    self.send_response(206)
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+                    self.send_header("Content-Length", str(len(chunk)))
+                    self.end_headers()
+                    self.wfile.write(chunk)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Length", str(total))
+                self.end_headers()
+                self.wfile.write(data)
+                return
+
+            # Static files
+            rel = "index.html" if path in ("/", "") else path.lstrip("/")
+            fpath = safe_join(STATIC_DIR, rel)
+            if os.path.isfile(fpath):
+                ctype, _ = mimetypes.guess_type(fpath)
+                return self._send_bytes(open(fpath, "rb").read(), ctype or "application/octet-stream")
+            return self._send_json({"error": "Not found"}, 404)
+
+        except Exception as exc:
+            return self._send_json({"error": str(exc)}, 500)
+
+    def do_POST(self):
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+
+        try:
+            if path == "/api/update/apply":
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length) or b"{}")
+                apply_update(body.get("url", ""))
+                restart_soon()
+                return self._send_json({"ok": True})
+
+            # POST /api/convert-mp4 — Convert recorded WebM blob to Instagram-ready H.264 MP4 via local ffmpeg
+            if path == "/api/convert-mp4":
+                if not has_ffmpeg():
+                    return self._send_json(
+                        {"error": "ffmpeg mangler på din Mac — installér gratis med: brew install ffmpeg (du kan stadig gemme .webm!)"},
+                        400,
+                    )
+                qs = urllib.parse.parse_qs(parsed.query)
+                fname = re.sub(r"[^a-zA-Z0-9_.-]+", "_", qs.get("name", ["celstudio_reel.mp4"])[0])
+                if not fname.endswith(".mp4"):
+                    fname += ".mp4"
+                film_id = qs.get("filmId", [None])[0]
+                include_audio = qs.get("includeAudio", ["0"])[0] == "1"
+                audio_offset_ms = float(qs.get("audioOffsetMs", ["0"])[0] or 0)
+                length = int(self.headers.get("Content-Length", "0"))
+                raw_webm = self.rfile.read(length) if length > 0 else b""
+                if not raw_webm:
+                    return self._send_json({"error": "Tom videofil modtaget"}, 400)
+
+                audio_path = None
+                if include_audio and film_id:
+                    fjson = safe_join(FILMS_DIR, slugify(film_id), "film.json")
+                    if os.path.exists(fjson):
+                        fdata = read_json(fjson)
+                        afile = (fdata.get("audio") or {}).get("file")
+                        if afile:
+                            cand = safe_join(FILMS_DIR, slugify(film_id), "audio", os.path.basename(afile))
+                            if os.path.exists(cand):
+                                audio_path = cand
+
+                with tempfile.TemporaryDirectory() as tmp:
+                    in_p = os.path.join(tmp, "in.webm")
+                    out_p = os.path.join(tmp, "out.mp4")
+                    open(in_p, "wb").write(raw_webm)
+                    cmd = ["ffmpeg", "-y", "-i", in_p]
+                    if audio_path:
+                        if audio_offset_ms > 0:
+                            cmd += ["-ss", f"{audio_offset_ms / 1000.0:.3f}"]
+                        cmd += ["-i", audio_path, "-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-b:a", "192k", "-shortest"]
+                    else:
+                        cmd += ["-an"]
+                    # Ensure even dimensions + yuv420p + faststart for 100% Instagram/iOS compatibility!
+                    cmd += [
+                        "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+                        "-c:v", "libx264", "-preset", "medium", "-crf", "18",
+                        "-pix_fmt", "yuv420p", "-movflags", "+faststart", out_p,
+                    ]
+                    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+                    if proc.returncode != 0 or not os.path.exists(out_p):
+                        return self._send_json({"error": f"ffmpeg fejl: {proc.stderr[-300:]}"}, 500)
+                    mp4_bytes = open(out_p, "rb").read()
+                return self._send_bytes(mp4_bytes, "video/mp4", filename=fname)
+
+            body = self._read_body_json()
+
+            # POST /api/characters — Create new reusable character
+            if path == "/api/characters":
+                name = (body.get("name") or "Ny Karakter").strip()
+                cid = slugify(body.get("id") or name)
+                cdir = safe_join(LIBRARY_DIR, cid)
+                os.makedirs(os.path.join(cdir, "actions"), exist_ok=True)
+                char_data = {
+                    "id": cid,
+                    "name": name,
+                    "description": body.get("description", ""),
+                    "stylePrompt": body.get("stylePrompt", "Classic 1990s Disney and European 2D feature animation, warm dark-sepia ink outlines with variable lineweight, flat rich colors with crisp one-step cel shading"),
+                    "signatureMarks": body.get("signatureMarks", []),
+                    "palette": body.get("palette", {}),
+                    "sequences": body.get("sequences", []),
+                    "createdAt": int(time.time()),
+                }
+                write_json(os.path.join(cdir, "character.json"), char_data)
+                if body.get("masterDataUrl"):
+                    raw = base64.b64decode(body["masterDataUrl"].split(",", 1)[-1])
+                    im = Image.open(io.BytesIO(raw)).convert("RGBA")
+                    im.save(os.path.join(cdir, "master.png"))
+                # Create default idle action
+                aid = "idle"
+                adir = os.path.join(cdir, "actions", aid)
+                os.makedirs(os.path.join(adir, "frames"), exist_ok=True)
+                write_json(os.path.join(adir, "action.json"), {
+                    "id": aid,
+                    "name": "Idle / Grundstilling",
+                    "canvasW": 440,
+                    "canvasH": 620,
+                    "groundY": 592,
+                    "defaultSpeed": 1.35,
+                    "loopMode": "loop",
+                    "frames": [],
+                    "comments": [],
+                })
+                return self._send_json({"character": char_data, "characters": list_characters()}, 201)
+
+            # POST /api/characters/<cid>/actions — Create new action for character
+            m = re.match(r"^/api/characters/([^/]+)/actions$", path)
+            if m:
+                cid = slugify(m.group(1))
+                cdir = safe_join(LIBRARY_DIR, cid)
+                aname = (body.get("name") or "Ny handling").strip()
+                aid = slugify(body.get("id") or aname)
+                adir = safe_join(cdir, "actions", aid)
+                os.makedirs(os.path.join(adir, "frames"), exist_ok=True)
+                adata = {
+                    "id": aid,
+                    "name": aname,
+                    "canvasW": 440,
+                    "canvasH": 620,
+                    "groundY": 592,
+                    "defaultSpeed": 1.35,
+                    "loopMode": "loop",
+                    "frames": [],
+                    "comments": [],
+                }
+                write_json(os.path.join(adir, "action.json"), adata)
+                return self._send_json({"action": adata, "characters": list_characters()}, 201)
+
+            # POST /api/characters/<cid>/actions/<aid>/import-strip
+            m = re.match(r"^/api/characters/([^/]+)/actions/([^/]+)/import-strip$", path)
+            if m:
+                cid, aid = slugify(m.group(1)), slugify(m.group(2))
+                adir = safe_join(LIBRARY_DIR, cid, "actions", aid)
+                ajson = os.path.join(adir, "action.json")
+                action = read_json(ajson)
+                frames_dir = os.path.join(adir, "frames")
+                strips_dir = os.path.join(adir, "strips")
+                os.makedirs(frames_dir, exist_ok=True)
+                os.makedirs(strips_dir, exist_ok=True)
+
+                data_url = body.get("imageDataUrl", "")
+                if not data_url:
+                    return self._send_json({"error": "Mangler billede"}, 400)
+                raw = base64.b64decode(data_url.split(",", 1)[-1])
+                src_img = Image.open(io.BytesIO(raw))
+
+                # Archive original uploaded Nano Banana 3 strip
+                ts = int(time.time() * 1000)
+                src_img.save(os.path.join(strips_dir, f"strip_{ts}.png"))
+
+                expected = int(body.get("expectedCount", 0))
+                insert_mode = body.get("insertMode", "append")  # append | insert_after | replace
+                target_idx = int(body.get("targetIdx", max(0, len(action["frames"]) - 1)))
+                default_dur = int(body.get("durationMs", 110))
+                label_prefix = (body.get("labelPrefix") or "Ny frame").strip()
+
+                raw_cels = slice_strip(src_img, expected_count=expected)
+                # Use tallest cel in strip as strip ref_height so squash & stretch is preserved!
+                heights = [measure_character(c)["height"] for c in raw_cels]
+                ref_h = max(heights) if heights else 500.0
+
+                cw = int(action.get("canvasW", 440))
+                ch = int(action.get("canvasH", 620))
+                gy = int(action.get("groundY", 592))
+                new_entries = []
+                for idx, cel in enumerate(raw_cels):
+                    reg_img, info = register_frame(cel, canvas_w=cw, canvas_h=ch, ground_y=gy, ref_height=ref_h)
+                    fid = f"f_{ts}_{idx+1}"
+                    fname = f"{fid}.png"
+                    reg_img.save(os.path.join(frames_dir, fname), optimize=True)
+                    new_entries.append({
+                        "id": fid,
+                        "label": f"{label_prefix} {idx+1}" if len(raw_cels) > 1 else label_prefix,
+                        "note": "Importeret fra Nano Banana 3",
+                        "file": fname,
+                        "durationMs": default_dur,
+                        "offsetX": 0,
+                        "offsetY": 0,
+                        "scale": 1.0,
+                        "rotation": 0.0,
+                        "enabled": True,
+                        "status": "draft",
+                        "isHold": False,
+                        "glowAnchor": info.get("glowAnchor"),
+                    })
+
+                frames = action.get("frames", [])
+                if insert_mode == "replace" and 0 <= target_idx < len(frames) and new_entries:
+                    # Keep old frame timing/label if replacing single frame
+                    old = frames[target_idx]
+                    new_entries[0]["label"] = old.get("label", new_entries[0]["label"])
+                    new_entries[0]["durationMs"] = old.get("durationMs", default_dur)
+                    frames[target_idx : target_idx + 1] = new_entries
+                elif insert_mode == "insert_after" and 0 <= target_idx < len(frames):
+                    frames[target_idx + 1 : target_idx + 1] = new_entries
+                else:
+                    frames.extend(new_entries)
+
+                action["frames"] = frames
+                write_json(ajson, action)
+                return self._send_json({"addedCount": len(new_entries), "action": action})
+
+            # POST /api/characters/<cid>/actions/<aid>/prompt-pack
+            m = re.match(r"^/api/characters/([^/]+)/actions/([^/]+)/prompt-pack$", path)
+            if m:
+                cid, aid = slugify(m.group(1)), slugify(m.group(2))
+                cdir = safe_join(LIBRARY_DIR, cid)
+                adir = safe_join(cdir, "actions", aid)
+                character = read_json(os.path.join(cdir, "character.json"))
+                action = read_json(os.path.join(adir, "action.json"))
+                pack = build_prompt_pack(
+                    character=character,
+                    action=action,
+                    mode=body.get("mode", "inbetweens"),
+                    frame_a_idx=int(body.get("frameAIdx", 0)),
+                    frame_b_idx=body.get("frameBIdx"),
+                    count=int(body.get("count", 4)),
+                    user_direction=body.get("direction", ""),
+                    transparent_native=bool(body.get("transparentNative", False)),
+                    allow_costume_change=bool(body.get("allowCostumeChange", False)),
+                )
+                return self._send_json(pack)
+
+            # POST /api/characters/<cid>/actions/<aid>/stabilize — Scoped Idle Lock, Stand-Foot Lock, or Reset Offsets
+            m = re.match(r"^/api/characters/([^/]+)/actions/([^/]+)/stabilize$", path)
+            if m:
+                cid, aid = slugify(m.group(1)), slugify(m.group(2))
+                adir = safe_join(LIBRARY_DIR, cid, "actions", aid)
+                ajson = os.path.join(adir, "action.json")
+                action = read_json(ajson)
+                mode = body.get("mode", "idle_range")
+                result = {}
+                if mode == "idle_range":
+                    start_i = int(body.get("startIdx", 0))
+                    end_i = int(body.get("endIdx", start_i))
+                    anc_i = body.get("anchorIdx")
+                    changes = stabilize_idle_range(adir, action, start_i, end_i, anchor_idx=anc_i)
+                    result = {"mode": mode, "changes": changes}
+                elif mode == "stand_foot":
+                    fi = int(body.get("frameIdx", 0))
+                    ri = body.get("refIdx")
+                    change = lock_stand_foot(adir, action, fi, ref_idx=ri)
+                    result = {"mode": mode, "change": change}
+                elif mode == "reset_offsets":
+                    scope = body.get("scope", "all")
+                    fi = int(body.get("frameIdx", 0))
+                    frames = action.get("frames", [])
+                    if scope == "frame" and 0 <= fi < len(frames):
+                        frames[fi]["offsetX"] = 0
+                        frames[fi]["offsetY"] = 0
+                    else:
+                        for f in frames:
+                            f["offsetX"] = 0
+                            f["offsetY"] = 0
+                    result = {"mode": mode, "scope": scope}
+                else:
+                    return self._send_json({"error": f"Unknown stabilize mode: {mode}"}, 400)
+                write_json(ajson, action)
+                return self._send_json({**result, "action": action, "gaps": compute_gap_scores(adir, action)})
+
+            # POST /api/characters/<cid>/actions/<aid>/timing-preset — Apply 12fps / 24fps / ease_in_out curve
+            m = re.match(r"^/api/characters/([^/]+)/actions/([^/]+)/timing-preset$", path)
+            if m:
+                cid, aid = slugify(m.group(1)), slugify(m.group(2))
+                adir = safe_join(LIBRARY_DIR, cid, "actions", aid)
+                ajson = os.path.join(adir, "action.json")
+                action = read_json(ajson)
+                preset = body.get("preset", "ease_in_out")
+                apply_timing_preset(action, preset)
+                write_json(ajson, action)
+                return self._send_json({"preset": preset, "action": action})
+
+            # POST /api/characters/<cid>/actions/<aid>/interpolate — Non-destructive RIFE 2x/4x cache
+            m = re.match(r"^/api/characters/([^/]+)/actions/([^/]+)/interpolate$", path)
+            if m:
+                cid, aid = slugify(m.group(1)), slugify(m.group(2))
+                adir = safe_join(LIBRARY_DIR, cid, "actions", aid)
+                ajson = os.path.join(adir, "action.json")
+                action = read_json(ajson)
+                factor = int(body.get("factor", 2))
+                model_name = body.get("model")
+                crisp = float(body.get("inkCrispness", 0.35))
+                manifest = build_interpolated_sequence(
+                    root_dir=ROOT,
+                    action_dir=adir,
+                    action=action,
+                    factor=factor,
+                    model_name=model_name,
+                    ink_crispness=crisp,
+                )
+                if body.get("saveActive", True):
+                    action["rifeExportFactor"] = factor
+                    action["rifeModel"] = manifest.get("model")
+                    action["rifeInkCrispness"] = crisp
+                    write_json(ajson, action)
+                return self._send_json(manifest)
+
+            # POST /api/scenes — Create a new Multiplane scene (9:16 Reels, 4:5, 1:1, or 16:9)
+            if path == "/api/scenes":
+                name = (body.get("name") or "Ny Scene").strip()
+                sid = slugify(body.get("id") or name)
+                sdir = safe_join(SCENES_DIR, sid)
+                os.makedirs(os.path.join(sdir, "assets"), exist_ok=True)
+                w, h, asp = resolve_aspect_size(body.get("aspect"), body.get("width"), body.get("height"))
+                dur = int(body.get("durationMs", 8000))
+                sdata = {
+                    "id": sid,
+                    "name": name,
+                    "width": w,
+                    "height": h,
+                    "aspect": asp,
+                    "durationMs": dur,
+                    "fps": 24,
+                    "camera": {
+                        "keyframes": [
+                            {"t": 0, "x": 0, "y": 0, "zoom": 1.0, "ease": "easeInOut"},
+                            {"t": dur, "x": 0, "y": 0, "zoom": 1.0, "ease": "easeOut"},
+                        ]
+                    },
+                    "layers": [],
+                    "comments": [],
+                }
+                write_json(os.path.join(sdir, "scene.json"), sdata)
+                return self._send_json({"scene": sdata, "scenes": list_scenes()}, 201)
+
+            # POST /api/scenes/<sid>/upload-layer — Upload background/prop/foreground image layer
+            m = re.match(r"^/api/scenes/([^/]+)/upload-layer$", path)
+            if m:
+                sid = slugify(m.group(1))
+                sdir = safe_join(SCENES_DIR, sid)
+                sjson = os.path.join(sdir, "scene.json")
+                scene = read_json(sjson)
+                sw = int(scene.get("width", 1280) or 1280)
+                sh = int(scene.get("height", 720) or 720)
+                assets_dir = os.path.join(sdir, "assets")
+                os.makedirs(assets_dir, exist_ok=True)
+
+                data_url = body.get("imageDataUrl", "")
+                if not data_url:
+                    return self._send_json({"error": "Mangler billede"}, 400)
+                raw = base64.b64decode(data_url.split(",", 1)[-1])
+                im = Image.open(io.BytesIO(raw))
+                remove_bg = bool(body.get("removeBg", True))
+                layer_name = (body.get("name") or "Nyt billed-lag").strip()
+                parallax = float(body.get("parallax", 0.75 if remove_bg else 0.45))
+
+                ts = int(time.time() * 1000)
+                if remove_bg:
+                    im = extract_clean_rgba(im, prop_mode=True)
+                    bbox = im.getbbox()
+                    if bbox:
+                        im = im.crop(bbox)
+                    fname = f"layer_{ts}.png"
+                    im.save(os.path.join(assets_dir, fname), format="PNG", optimize=True)
+                    init_scale = min(1.0, (sw * 0.45) / max(1, im.width))
+                else:
+                    im = im.convert("RGB")
+                    fname = f"bg_{ts}.jpg"
+                    im.save(os.path.join(assets_dir, fname), format="JPEG", quality=92)
+                    init_scale = max(float(sw) / max(1, im.width), float(sh) / max(1, im.height)) * 1.08
+
+                new_layer = {
+                    "id": f"l_{ts}",
+                    "name": layer_name,
+                    "type": "image",
+                    "file": fname,
+                    "parallax": parallax,
+                    "visible": True,
+                    "opacity": 1.0,
+                    "inMs": 0,
+                    "outMs": None,
+                    "clipBottom": 0.0,
+                    "bob": {"amp": 0, "freq": 1.5, "rotAmp": 0},
+                    "keyframes": [
+                        {"t": 0, "x": sw // 2, "y": sh // 2, "scale": round(init_scale, 3), "rot": 0, "arc": 0, "ease": "easeInOut"}
+                    ],
+                }
+                if not remove_bg:
+                    scene["layers"].insert(0, new_layer)
+                else:
+                    scene["layers"].append(new_layer)
+                write_json(sjson, scene)
+                return self._send_json({"layer": new_layer, "scene": scene})
+
+            # POST /api/scenes/<sid>/prompt-pack — Generate style-locked Nano Banana 3 scene prompt
+            m = re.match(r"^/api/scenes/([^/]+)/prompt-pack$", path)
+            if m:
+                sid = slugify(m.group(1))
+                scene = read_json(safe_join(SCENES_DIR, sid, "scene.json"))
+                cid = body.get("charId")
+                character = None
+                if cid:
+                    cpath = safe_join(LIBRARY_DIR, slugify(cid), "character.json")
+                    if os.path.exists(cpath):
+                        character = read_json(cpath)
+                pack = build_scene_prompt_pack(
+                    scene=scene,
+                    character=character,
+                    asset_kind=body.get("kind", "prop"),
+                    direction=body.get("direction", ""),
+                )
+                return self._send_json(pack)
+
+            # POST /api/films — Create a new Storyboard / Reel film
+            if path == "/api/films":
+                name = (body.get("name") or "Ny Film").strip()
+                fid = slugify(body.get("id") or name)
+                fdir = safe_join(FILMS_DIR, fid)
+                os.makedirs(os.path.join(fdir, "audio"), exist_ok=True)
+                w, h, asp = resolve_aspect_size(body.get("aspect", "9:16"), body.get("width"), body.get("height"))
+                fdata = {
+                    "id": fid,
+                    "name": name,
+                    "width": w,
+                    "height": h,
+                    "aspect": asp,
+                    "fps": int(body.get("fps", 30)),
+                    "audio": {"file": None, "name": None, "offsetMs": 0, "volume": 0.85, "muteOnExport": True},
+                    "beats": [],
+                    "clips": body.get("clips", []),
+                }
+                write_json(os.path.join(fdir, "film.json"), fdata)
+                return self._send_json({"film": fdata, "films": list_films()}, 201)
+
+            # POST /api/films/<fid>/upload-audio — Attach local reference music track (.mp3/.m4a/.wav/.ogg)
+            m = re.match(r"^/api/films/([^/]+)/upload-audio$", path)
+            if m:
+                fid = slugify(m.group(1))
+                fdir = safe_join(FILMS_DIR, fid)
+                fjson = os.path.join(fdir, "film.json")
+                if not os.path.exists(fjson):
+                    return self._send_json({"error": "Film not found"}, 404)
+                film = read_json(fjson)
+                data_url = body.get("audioDataUrl", "")
+                orig_name = os.path.basename(body.get("name") or "music.mp3")
+                if not data_url:
+                    return self._send_json({"error": "Mangler lydfil"}, 400)
+                ext = os.path.splitext(orig_name)[1].lower()
+                if ext not in (".mp3", ".m4a", ".wav", ".ogg", ".aac", ".flac"):
+                    ext = ".mp3"
+                raw_audio = base64.b64decode(data_url.split(",", 1)[-1])
+                audio_dir = os.path.join(fdir, "audio")
+                os.makedirs(audio_dir, exist_ok=True)
+                fname = f"ref_{int(time.time() * 1000)}{ext}"
+                open(os.path.join(audio_dir, fname), "wb").write(raw_audio)
+                cur_audio = film.get("audio") or {}
+                cur_audio.update({
+                    "file": fname,
+                    "name": orig_name,
+                    "offsetMs": int(cur_audio.get("offsetMs", 0)),
+                    "volume": float(cur_audio.get("volume", 0.85)),
+                    "muteOnExport": bool(cur_audio.get("muteOnExport", True)),
+                })
+                film["audio"] = cur_audio
+                write_json(fjson, film)
+                return self._send_json({"film": film, "films": list_films()})
+
+            return self._send_json({"error": "Not found"}, 404)
+        except Exception as exc:
+            return self._send_json({"error": str(exc)}, 500)
+
+    def do_PUT(self):
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        try:
+            body = self._read_body_json()
+
+            # PUT /api/characters/<cid> — Update character blueprint or sequences
+            m = re.match(r"^/api/characters/([^/]+)$", path)
+            if m:
+                cid = slugify(m.group(1))
+                cjson = safe_join(LIBRARY_DIR, cid, "character.json")
+                if not os.path.exists(cjson):
+                    return self._send_json({"error": "Character not found"}, 404)
+                cur = read_json(cjson)
+                for key in ("name", "description", "stylePrompt", "signatureMarks", "palette", "sequences"):
+                    if key in body:
+                        cur[key] = body[key]
+                write_json(cjson, cur)
+                return self._send_json({"character": cur, "characters": list_characters()})
+
+            # PUT /api/characters/<cid>/actions/<aid> — Save frames, timings, offsets, comments & review status
+            m = re.match(r"^/api/characters/([^/]+)/actions/([^/]+)$", path)
+            if m:
+                cid, aid = slugify(m.group(1)), slugify(m.group(2))
+                ajson = safe_join(LIBRARY_DIR, cid, "actions", aid, "action.json")
+                if not os.path.exists(ajson):
+                    return self._send_json({"error": "Action not found"}, 404)
+                cur = read_json(ajson)
+                for key in ("name", "defaultSpeed", "loopMode", "frames", "comments", "lightAngle", "glowEnabled", "rifeExportFactor", "rifeModel", "rifeInkCrispness"):
+                    if key in body:
+                        cur[key] = body[key]
+                write_json(ajson, cur)
+                return self._send_json({"ok": True, "action": cur})
+
+            # PUT /api/scenes/<sid> — Save full Multiplane scene (including aspect/dimensions!)
+            m = re.match(r"^/api/scenes/([^/]+)$", path)
+            if m:
+                sid = slugify(m.group(1))
+                sjson = safe_join(SCENES_DIR, sid, "scene.json")
+                if not os.path.exists(sjson):
+                    return self._send_json({"error": "Scene not found"}, 404)
+                cur = read_json(sjson)
+                for key in ("name", "width", "height", "aspect", "durationMs", "fps", "camera", "layers", "comments"):
+                    if key in body:
+                        cur[key] = body[key]
+                write_json(sjson, cur)
+                return self._send_json({"ok": True, "scene": cur})
+
+            # PUT /api/films/<fid> — Save Storyboard film clips, transitions, beats & audio settings
+            m = re.match(r"^/api/films/([^/]+)$", path)
+            if m:
+                fid = slugify(m.group(1))
+                fjson = safe_join(FILMS_DIR, fid, "film.json")
+                if not os.path.exists(fjson):
+                    return self._send_json({"error": "Film not found"}, 404)
+                cur = read_json(fjson)
+                for key in ("name", "width", "height", "aspect", "fps", "audio", "beats", "clips"):
+                    if key in body:
+                        cur[key] = body[key]
+                write_json(fjson, cur)
+                return self._send_json({"ok": True, "film": cur})
+
+            return self._send_json({"error": "Not found"}, 404)
+        except Exception as exc:
+            return self._send_json({"error": str(exc)}, 500)
+
+
+def main():
+    port = int(os.environ.get("CELSTUDIO_PORT", "8765"))
+    host = os.environ.get("CELSTUDIO_HOST", "127.0.0.1")
+    httpd = ThreadingHTTPServer((host, port), CelStudioHandler)
+    print(f"CelStudio kører lokalt på http://{host}:{port}")
+    print(f"Karakterbibliotek: {LIBRARY_DIR}")
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        print("\nLukker CelStudio...")
+
+
+if __name__ == "__main__":
+    main()

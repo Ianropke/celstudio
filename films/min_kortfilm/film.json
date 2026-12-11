@@ -1,0 +1,25 @@
+{
+  "id": "min_kortfilm",
+  "name": "Min Samlede Film (Storyboard)",
+  "width": 1280,
+  "height": 720,
+  "aspect": "16:9",
+  "fps": 30,
+  "audio": {
+    "file": null,
+    "name": null,
+    "offsetMs": 0,
+    "volume": 0.85,
+    "muteOnExport": true
+  },
+  "beats": [],
+  "clips": [
+    {
+      "id": "clip_1",
+      "sceneId": "harbor_departure",
+      "durationMs": 7200,
+      "transition": "cut",
+      "transitionMs": 450
+    }
+  ]
+}
