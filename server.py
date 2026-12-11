@@ -226,35 +226,43 @@ def check_update():
         headers={"User-Agent": "CelStudio", "Accept": "application/vnd.github+json"})
     with urllib.request.urlopen(req, timeout=8) as r:
         rel = json.loads(r.read())
-    tag = rel.get("tag_name", "").lstrip("v")
-    asset = next((a for a in rel.get("assets", []) if a["name"] == "celstudio-update.zip"), None)
+    raw_tag = rel.get("tag_name", "")
+    tag = raw_tag.lstrip("v")
     cur = app_version()
-    return {"current": cur, "latest": tag, "available": bool(asset) and _vkey(tag) > _vkey(cur),
-            "notes": (rel.get("body") or "")[:1500], "url": asset["browser_download_url"] if asset else None}
+    return {"current": cur, "latest": tag, "available": bool(tag) and _vkey(tag) > _vkey(cur),
+            "notes": (rel.get("body") or "")[:1500], "tag": raw_tag,
+            "url": f"https://github.com/{UPDATE_REPO}/archive/refs/tags/{raw_tag}.zip"}
 
 def apply_update(url):
     import urllib.request, zipfile
-    if not url.startswith(f"https://github.com/{UPDATE_REPO}/releases/download/"):
+    prefix = f"https://github.com/{UPDATE_REPO}/archive/refs/tags/"
+    if not url.startswith(prefix) or not url.endswith(".zip"):
         raise ValueError("Ugyldig opdaterings-URL")
+    tag = url[len(prefix):-4]
     req = urllib.request.Request(url, headers={"User-Agent": "CelStudio"})
     with urllib.request.urlopen(req, timeout=120) as r:
         data = r.read()
     z = zipfile.ZipFile(io.BytesIO(data))
-    names = z.namelist()
-    if "server.py" not in names:
-        raise ValueError("Opdateringspakken ser forkert ud")
+    files = []
     for info in z.infolist():
-        n = info.filename
-        if n.endswith("/") or n.startswith("/") or ".." in n.split("/"):
+        parts = info.filename.split("/")[1:]          # fjern mappen "celstudio-<tag>/"
+        rel = "/".join(parts)
+        if info.is_dir() or not rel or ".." in parts or rel.startswith((".git", "build/")):
             continue
-        if n.startswith(USER_DATA_DIRS) and os.path.exists(os.path.join(ROOT, n.split("/")[0])):
+        files.append((rel, info))
+    if not any(r == "server.py" for r, _ in files):
+        raise ValueError("Opdateringspakken ser forkert ud")
+    for rel, info in files:
+        if rel.startswith(USER_DATA_DIRS) and os.path.exists(os.path.join(ROOT, rel.split("/")[0])):
             continue  # rør aldrig brugerdata
-        dest = os.path.join(ROOT, n)
+        dest = os.path.join(ROOT, rel)
         os.makedirs(os.path.dirname(dest), exist_ok=True)
         with open(dest, "wb") as f:
             f.write(z.read(info))
-        if info.external_attr >> 16 & 0o111:
+        if rel.endswith(".command") or rel == "server.py":
             os.chmod(dest, 0o755)
+    with open(os.path.join(ROOT, ".appversion"), "w") as f:
+        f.write(tag.lstrip("v") + "\n")
 
 def restart_soon():
     import threading
