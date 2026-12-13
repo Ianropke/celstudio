@@ -218,11 +218,15 @@ def apply_directional_motion_blur(
         return sprite
     arr = np.asarray(sprite.convert("RGBA"), dtype=np.float32)
     h, w, _ = arr.shape
+    # Work in premultiplied alpha so RGB stored in transparent (alpha=0) pixels (e.g. chroma green) never bleeds!
+    a_norm = arr[:, :, 3:4] / 255.0
+    pm = np.concatenate([arr[:, :, :3] * a_norm, arr[:, :, 3:4]], axis=2)
+
     taps = 6
     max_shift = min(42.0, spd * strength)
     ux, uy = -vx / spd, -vy / spd
 
-    acc = np.zeros_like(arr)
+    acc = np.zeros_like(pm)
     total_w = 0.0
     for i in range(taps):
         frac = i / max(1, taps - 1)
@@ -230,9 +234,9 @@ def apply_directional_motion_blur(
         dx = int(round(ux * max_shift * frac))
         dy = int(round(uy * max_shift * frac))
         if dx == 0 and dy == 0:
-            shifted = arr
+            shifted = pm
         else:
-            shifted = np.zeros_like(arr)
+            shifted = np.zeros_like(pm)
             x0_dst = max(0, dx)
             x1_dst = min(w, w + dx)
             y0_dst = max(0, dy)
@@ -242,9 +246,13 @@ def apply_directional_motion_blur(
             y0_src = max(0, -dy)
             y1_src = y0_src + (y1_dst - y0_dst)
             if x1_dst > x0_dst and y1_dst > y0_dst:
-                shifted[y0_dst:y1_dst, x0_dst:x1_dst] = arr[y0_src:y1_src, x0_src:x1_src]
+                shifted[y0_dst:y1_dst, x0_dst:x1_dst] = pm[y0_src:y1_src, x0_src:x1_src]
         acc += shifted * weight
         total_w += weight
 
-    out = np.clip(acc / max(1e-5, total_w), 0, 255).astype(np.uint8)
+    pm_out = acc / max(1e-5, total_w)
+    out_a = np.clip(pm_out[:, :, 3:4], 0.0, 255.0)
+    safe_a = np.maximum(out_a / 255.0, 1e-4)
+    out_rgb = np.where(out_a > 1.0, pm_out[:, :, :3] / safe_a, 0.0)
+    out = np.clip(np.concatenate([out_rgb, out_a], axis=2), 0, 255).astype(np.uint8)
     return Image.fromarray(out, mode="RGBA")

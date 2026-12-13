@@ -72,9 +72,13 @@ def test_motion_engine():
     fl_ms = compute_foot_locked_ms(walk_layer, 500, {"width": 500, "height": 500}, 400.0)
     assert fl_ms is not None and 390.0 <= fl_ms <= 410.0, f"Expected 1 full stride (400ms), got {fl_ms}"
 
-    # Motion blur smears along velocity vector
-    blurred = apply_directional_motion_blur(sp, 18.0, 0.0, strength=0.6)
-    assert blurred.tobytes() != sp.tobytes()
+    # Motion blur smears along velocity vector without leaking transparent green RGB
+    sp_chroma = Image.new("RGBA", (64, 64), (0, 255, 0, 0))
+    ImageDraw.Draw(sp_chroma).rectangle((16, 16, 48, 48), fill=(255, 80, 40, 255))
+    blurred = apply_directional_motion_blur(sp_chroma, 18.0, 0.0, strength=0.6)
+    assert blurred.tobytes() != sp_chroma.tobytes()
+    edge_px = blurred.getpixel((12, 32))
+    assert edge_px[3] > 0 and edge_px[0] > edge_px[1], f"Chroma green leaked into motion smear: {edge_px}"
     print("[PASS] v8 Motion Engine: curves, cubic-bezier, arcs, line boil, breathing, foot-lock & motion blur")
 
 
