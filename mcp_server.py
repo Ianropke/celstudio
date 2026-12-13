@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CelStudio MCP Server v8.4.0 — Photo-Sketch Fusion (JSON-RPC 2.0 over stdio).
+"""CelStudio MCP Server v9.0.0 — Neural Depth, Metal GPU & Local Voice/Subtitles (JSON-RPC 2.0).
 
 Ingen eksterne MCP-pakker kræves: ren Python 3 stdlib + CelStudios egen Pillow/NumPy/FFmpeg-motor.
 Giver AI-assistenter fulde agent-first værktøjer til at:
@@ -34,9 +34,11 @@ from engine.analysis import apply_timing_preset, compute_gap_scores
 from engine.audio_mix import configure_film_audio_ducking
 from engine.beats import analyze_music_sections
 from engine.depth_matte import extract_ink_contours, slice_photo_depth_layers
+from engine.gpu_compositor import benchmark_metal_vs_cpu, get_metal_info
 from engine.interpolator import ensure_action_smooth_rife
 from engine.lipsync import analyze_lipsync
 from engine.mixed_media import track_video_planar, track_video_point
+from engine.neural_depth import estimate_depth_map
 from engine.preview import (
     action_contact_sheet,
     film_contact_sheet,
@@ -46,6 +48,7 @@ from engine.preview import (
     to_png_bytes,
 )
 from engine.rig_landmarks import detect_character_anchors, resolve_layer_anchor_world
+from engine.subtitles import generate_voiceover_wav, transcribe_audio_whisper
 from engine.video_matte import generate_video_occlusion_matte
 
 ASPECT_PRESETS = {
@@ -326,6 +329,7 @@ def tool_add_layer(args: dict) -> dict:
         "role", "loopPhaseOffset", "flipX", "cues", "mouthSize", "visemeFiles",
         "liveActionMatch", "occlusionMask", "occlusionMatteDir", "eyeWidth", "intervalMs", "skinColor", "closedFile", "defaultFile",
         "blendMode", "photoStyle", "watercolorMask", "scrapbookFrame", "freezeFrame", "fit",
+        "depthMap", "depthParallax", "style", "maxWordsPerLine", "fontSize", "y",
         "points", "curved", "drawStartMs", "drawEndMs", "color", "width", "arrowEnd", "dashed",
         "markers", "label", "labelAt", "labelOffset", "title", "subtitle", "sealLabel", "caption", "textPosition",
     ):
@@ -355,7 +359,7 @@ def tool_update_layer(args: dict) -> dict:
         "pivotX", "pivotY", "lineBoil", "breathing", "contactShadow",
         "footLock", "motionBlur", "steppedFps", "role", "loopPhaseOffset", "photoFilter",
         "liveActionMatch", "occlusionMask", "occlusionMatteDir", "blendMode", "photoStyle", "watercolorMask",
-        "scrapbookFrame", "freezeFrame", "fit",
+        "scrapbookFrame", "freezeFrame", "fit", "depthMap", "depthParallax", "style", "maxWordsPerLine", "fontSize", "y",
     )
     for k in allowed:
         if k in args:
@@ -774,8 +778,131 @@ def tool_render_film_mp4(args: dict) -> dict:
         show_easter_eggs=bool(args.get("showEasterEggs", True)),
         workers=args.get("workers"),
         hw_accel=bool(args.get("hwAccel", True)),
+        gpu_accel=bool(args.get("gpuAccel", True)),
+        show_subtitles=bool(args.get("showSubtitles", True)),
     )
     return _text_res(res)
+
+
+def tool_estimate_depth_map(args: dict) -> dict:
+    img_p = args["imagePath"]
+    abs_in = img_p if os.path.isabs(img_p) else os.path.join(ROOT, img_p)
+    out_p = args.get("outPath") or os.path.join(
+        ROOT, "library", "depth_maps", f"{os.path.splitext(os.path.basename(abs_in))[0]}_depth.png"
+    )
+    abs_out = out_p if os.path.isabs(out_p) else os.path.join(ROOT, out_p)
+    return _text_res(estimate_depth_map(abs_in, abs_out, root=ROOT))
+
+
+def tool_apply_depth_parallax_fx(args: dict) -> dict:
+    p, sc = _load_scene(args["sceneId"])
+    lid = args.get("layerId")
+    layer = next((l for l in sc.get("layers", []) if l.get("id") == lid), None) if lid else next(
+        (l for l in sc.get("layers", []) if l.get("type") == "image"), None
+    )
+    if not layer:
+        raise ValueError(f"Intet egnet billedlag fundet i '{sc['id']}'")
+    img_ref = layer.get("file") or ""
+    abs_in = img_ref if os.path.isabs(img_ref) else os.path.join(ROOT, "scenes", sc["id"], "assets", img_ref)
+    if not os.path.exists(abs_in) and not os.path.isabs(img_ref):
+        abs_in = os.path.join(ROOT, img_ref)
+    depth_rel = args.get("depthMapPath") or f"depth_{layer['id']}.png"
+    abs_depth = depth_rel if os.path.isabs(depth_rel) else os.path.join(ROOT, "scenes", sc["id"], "assets", depth_rel)
+    dres = estimate_depth_map(abs_in, abs_depth, root=ROOT) if os.path.exists(abs_in) else {"backend": "external"}
+    layer["depthMap"] = depth_rel
+    layer["depthParallax"] = {
+        "shiftX": float(args.get("shiftX", 0.9)),
+        "shiftY": float(args.get("shiftY", 0.25)),
+        "focusDepth": float(args.get("focusDepth", 0.58)),
+        "maxShiftPx": float(args.get("maxShiftPx", 26.0)),
+    }
+    if float(args.get("dofBlurRadius", 0.0)) > 0.0:
+        sc.setdefault("fx", {})["depthDof"] = {
+            "depthMap": depth_rel,
+            "focusDepth": float(args.get("focusDepth", 0.62)),
+            "blurRadius": float(args.get("dofBlurRadius", 7.0)),
+            "focusBand": float(args.get("focusBand", 0.16)),
+        }
+    _write_json(p, sc)
+    return _text_res({"sceneId": sc["id"], "layerId": layer["id"], "depthMap": depth_rel, "depthBackend": dres.get("backend")})
+
+
+def tool_transcribe_audio_subtitles(args: dict) -> dict:
+    aud_p = args["audioPath"]
+    abs_aud = aud_p if os.path.isabs(aud_p) else os.path.join(ROOT, aud_p)
+    return _text_res(transcribe_audio_whisper(abs_aud, language=str(args.get("language") or "auto"), root=ROOT))
+
+
+def tool_add_subtitle_track(args: dict) -> dict:
+    p, sc = _load_scene(args["sceneId"])
+    cues = args.get("cues")
+    if cues is None and args.get("audioPath"):
+        ap = args["audioPath"]
+        abs_ap = ap if os.path.isabs(ap) else os.path.join(ROOT, ap)
+        cues = transcribe_audio_whisper(abs_ap, language=str(args.get("language") or "auto"), root=ROOT).get("cues", [])
+    lid = args.get("layerId") or f"sub_{len(sc.get('layers', [])) + 1}"
+    layer = {
+        "id": lid,
+        "name": args.get("name") or "Subtitles (Whisper)",
+        "type": "subtitle",
+        "style": args.get("style") or "karaoke",
+        "fontSize": int(args.get("fontSize") or 48),
+        "maxWordsPerLine": int(args.get("maxWordsPerLine") or 4),
+        "cues": cues or [],
+        "inMs": float(args.get("inMs", 0)),
+        "outMs": float(args["outMs"]) if args.get("outMs") is not None else float(sc.get("durationMs") or 5000),
+    }
+    if args.get("y") is not None:
+        layer["y"] = int(args["y"])
+    sc.setdefault("layers", []).append(layer)
+    _write_json(p, sc)
+    return _text_res({"sceneId": sc["id"], "layerId": lid, "cueCount": len(layer["cues"])})
+
+
+def tool_generate_voiceover_and_captions(args: dict) -> dict:
+    p, sc = _load_scene(args["sceneId"])
+    sid = sc["id"]
+    vo_name = args.get("audioFile") or "voiceover_v9.wav"
+    out_wav = os.path.join(ROOT, "scenes", sid, "assets", vo_name)
+    vo = generate_voiceover_wav(
+        args["text"], out_wav,
+        voice=str(args.get("voice") or "Daniel"),
+        rate_wpm=int(args.get("rateWpm", 175)),
+    )
+    tr = transcribe_audio_whisper(out_wav, language=str(args.get("language") or "en"), root=ROOT)
+    sfx_entry = {"id": "vo_sfx", "file": vo_name, "atMs": float(args.get("atMs", 150.0)), "volume": 0.95}
+    sc.setdefault("sfx", []).append(sfx_entry)
+    sub_layer = {
+        "id": args.get("layerId") or "vo_subtitles",
+        "name": "Voiceover Captions",
+        "type": "subtitle",
+        "style": args.get("style") or "karaoke",
+        "fontSize": int(args.get("fontSize") or 46),
+        "cues": [
+            {
+                **c,
+                "startMs": c["startMs"] + float(args.get("atMs", 150.0)),
+                "endMs": c["endMs"] + float(args.get("atMs", 150.0)),
+                "words": [
+                    {**w, "startMs": w["startMs"] + float(args.get("atMs", 150.0)), "endMs": w["endMs"] + float(args.get("atMs", 150.0))}
+                    for w in c.get("words", [])
+                ],
+            }
+            for c in tr.get("cues", [])
+        ],
+    }
+    sc.setdefault("layers", []).append(sub_layer)
+    _write_json(p, sc)
+    return _text_res({"sceneId": sid, "voiceover": vo, "whisperBackend": tr.get("backend"), "cueCount": len(sub_layer["cues"])})
+
+
+def tool_benchmark_metal_compositor(args: dict) -> dict:
+    return _text_res(benchmark_metal_vs_cpu(
+        ROOT,
+        width=int(args.get("width", 1080)),
+        height=int(args.get("height", 1920)),
+        frames=max(2, min(16, int(args.get("frames", 6)))),
+    ))
 
 
 def tool_generate_video_matte(args: dict) -> dict:
@@ -878,7 +1005,7 @@ def tool_render_action_contact_sheet(args: dict) -> dict:
     return _img_res(img, f"Frame-kontaktark for {cid}/{aid} ({img.size[0]}×{img.size[1]} px)")
 
 
-# ---------- MCP værktøjs-katalog (40 tools) ----------
+# ---------- MCP værktøjs-katalog (46 tools) ----------
 TOOLS = [
     ("list_project", "Vis oversigt over alle karakterer, handlinger, scener og film i CelStudio.",
      {"type": "object", "properties": {}}, tool_list_project),
@@ -910,9 +1037,9 @@ TOOLS = [
          "x": {"type": "number"}, "y": {"type": "number"}, "fontSize": {"type": "integer"},
          "inMs": {"type": "number"}, "outMs": {"type": "number"}, "eyebrow": {"type": "string"},
          "parentLayerId": {"type": "string"}, "popAnim": {"type": "boolean"}, "lineBoil": {"type": ["boolean", "object"]}}}, tool_add_bubble),
-    ("add_layer", "Tilføj lag (image, video, character, particles, mouth, eyeBlink, expression, vectorOverlay, inkPath, titleCard).",
+    ("add_layer", "Tilføj lag (image, video, character, particles, mouth, eyeBlink, expression, vectorOverlay, inkPath, titleCard, subtitle).",
      {"type": "object", "required": ["sceneId", "type"], "properties": {
-         "sceneId": {"type": "string"}, "type": {"type": "string", "enum": ["image", "video", "character", "particles", "mouth", "eyeBlink", "expression", "vectorOverlay", "inkPath", "titleCard"]},
+         "sceneId": {"type": "string"}, "type": {"type": "string", "enum": ["image", "video", "character", "particles", "mouth", "eyeBlink", "expression", "vectorOverlay", "inkPath", "titleCard", "subtitle"]},
          "layerId": {"type": "string"}, "name": {"type": "string"}, "file": {"type": "string"},
          "charId": {"type": "string"}, "actionClips": {"type": "array"}, "config": {"type": "object"},
          "x": {"type": "number"}, "y": {"type": "number"}, "scale": {"type": "number"},
@@ -920,6 +1047,8 @@ TOOLS = [
          "blendMode": {"type": "string"}, "photoStyle": {"type": ["number", "object"]},
          "watercolorMask": {"type": "object"}, "scrapbookFrame": {"type": ["boolean", "object"]},
          "freezeFrame": {"type": "object"}, "fit": {"type": "string"},
+         "depthMap": {"type": "string"}, "depthParallax": {"type": ["boolean", "object"]},
+         "style": {"type": "string"}, "fontSize": {"type": "integer"}, "maxWordsPerLine": {"type": "integer"}, "cues": {"type": "array"},
          "liveActionMatch": {"type": ["boolean", "object"]}, "occlusionMask": {"type": "string"}, "occlusionMatteDir": {"type": ["string", "null"]},
          "inMs": {"type": "number"}, "outMs": {"type": "number"}}}, tool_add_layer),
     ("delete_layer", "Fjern et lag fra en scene.",
@@ -1026,11 +1155,12 @@ TOOLS = [
     ("update_film_audio_sfx", "Opdatér hovedmusik og film-omspændende SFX-spor (preset eller lydfil) i en film.",
      {"type": "object", "required": ["filmId"], "properties": {
          "filmId": {"type": "string"}, "audio": {"type": "object"}, "sfxTracks": {"type": "array"}}}, tool_update_film_audio_sfx),
-    ("render_film_mp4", "Eksportér hel film eller enkelt scene som multi-core H.264 MP4 inkl. multi-track lyd og VideoToolbox GPU-acceleration.",
+    ("render_film_mp4", "Eksportér hel film eller enkelt scene som multi-core H.264 MP4 inkl. VideoToolbox + Metal GPU-acceleration.",
      {"type": "object", "required": ["filmId"], "properties": {
          "filmId": {"type": "string"}, "sceneId": {"type": "string"},
          "outPath": {"type": "string"}, "showEasterEggs": {"type": "boolean"},
-         "workers": {"type": "integer"}, "hwAccel": {"type": "boolean"}}}, tool_render_film_mp4),
+         "workers": {"type": "integer"}, "hwAccel": {"type": "boolean"},
+         "gpuAccel": {"type": "boolean"}, "showSubtitles": {"type": "boolean"}}}, tool_render_film_mp4),
     ("render_scene_preview", "Render et stillbillede af en scene ved tidspunkt tMs (returnerer PNG-billede).",
      {"type": "object", "required": ["sceneId"], "properties": {
          "sceneId": {"type": "string"}, "tMs": {"type": "number"}, "width": {"type": "integer"}}}, tool_render_scene_preview),
@@ -1071,6 +1201,34 @@ TOOLS = [
          "filmId": {"type": "string"}, "enabled": {"type": "boolean"},
          "duckDb": {"type": "number"}, "attackMs": {"type": "integer"},
          "releaseMs": {"type": "integer"}}}, tool_configure_audio_ducking),
+    ("estimate_depth_map", "Beregn ægte 3D-dybdekort (CoreML Depth Anything V2 på ANE/GPU) for et foto.",
+     {"type": "object", "required": ["imagePath"], "properties": {
+         "imagePath": {"type": "string"}, "outPath": {"type": "string"}}}, tool_estimate_depth_map),
+    ("apply_depth_parallax_fx", "Beregn Depth V2 dybdekort og aktivér 3D parallax + dybdeskarphed (depthDof) på et billedlag.",
+     {"type": "object", "required": ["sceneId"], "properties": {
+         "sceneId": {"type": "string"}, "layerId": {"type": "string"},
+         "depthMapPath": {"type": "string"}, "shiftX": {"type": "number"},
+         "shiftY": {"type": "number"}, "focusDepth": {"type": "number"},
+         "maxShiftPx": {"type": "number"}, "dofBlurRadius": {"type": "number"}}}, tool_apply_depth_parallax_fx),
+    ("transcribe_audio_subtitles", "Transskribér tale fra lyd/video lokalt via Whisper.cpp (ggml-base) med ord-tidsstempler.",
+     {"type": "object", "required": ["audioPath"], "properties": {
+         "audioPath": {"type": "string"}, "language": {"type": "string"}}}, tool_transcribe_audio_subtitles),
+    ("add_subtitle_track", "Tilføj karaoke-, kinetic-, comic- eller editorial-undertekster til en scene fra lyd eller cues.",
+     {"type": "object", "required": ["sceneId"], "properties": {
+         "sceneId": {"type": "string"}, "audioPath": {"type": "string"},
+         "language": {"type": "string"}, "cues": {"type": "array"},
+         "style": {"type": "string", "enum": ["karaoke", "kinetic", "comic", "editorial"]},
+         "fontSize": {"type": "integer"}, "maxWordsPerLine": {"type": "integer"},
+         "y": {"type": "integer"}, "inMs": {"type": "number"}, "outMs": {"type": "number"}}}, tool_add_subtitle_track),
+    ("generate_voiceover_and_captions", "Generér lokal macOS voiceover-speak + auto-transskriberede karaoke-undertekster i én kommando.",
+     {"type": "object", "required": ["sceneId", "text"], "properties": {
+         "sceneId": {"type": "string"}, "text": {"type": "string"},
+         "voice": {"type": "string"}, "rateWpm": {"type": "integer"},
+         "language": {"type": "string"}, "style": {"type": "string"},
+         "atMs": {"type": "number"}, "fontSize": {"type": "integer"}}}, tool_generate_voiceover_and_captions),
+    ("benchmark_metal_compositor", "Mål Metal CoreImage GPU-hastighed vs. CPU Pillow/NumPy ved 1080p multi-FX.",
+     {"type": "object", "properties": {
+         "width": {"type": "integer"}, "height": {"type": "integer"}, "frames": {"type": "integer"}}}, tool_benchmark_metal_compositor),
 ]
 
 TOOL_MAP = {name: fn for name, _, _, fn in TOOLS}
@@ -1098,7 +1256,7 @@ def handle_request(req: dict) -> dict | None:
             "result": {
                 "protocolVersion": proto,
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "celstudio", "version": "8.4.0"},
+                "serverInfo": {"name": "celstudio", "version": "9.0.0"},
             },
         }
     if method == "tools/list":

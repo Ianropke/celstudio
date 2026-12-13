@@ -3,3 +3,9 @@ __pycache__/
 frames_rife/
 *.pyc
 .DS_Store
+models/
+bin/
+exports/
+.video_cache/
+.audio_cache/
+

@@ -377,6 +377,15 @@ def validate_scene_qa(root: str, scene_id: str) -> dict:
                         "message": f"Bubble '{lid}' overlaps detected head center of '{hid}'.",
                     })
 
+        # 2b. Subtitle layer Safe-Zone check on 9:16
+        if typ == "subtitle" and aspect == "9:16":
+            sy = float(l.get("y") or round(H * 0.75))
+            if sy < 150 or sy > (H - 320):
+                issues.append({
+                    "severity": "warning", "layerId": lid, "code": "ig_safe_zone",
+                    "message": f"Subtitle vertical position y={int(sy)} sits near Instagram 9:16 danger zone (safe 150..{H - 320}).",
+                })
+
         # 3. Fast lateral motion without motionBlur hint
         kfs = l.get("keyframes") or []
         if typ in ("image", "character") and len(kfs) >= 2 and not l.get("motionBlur"):

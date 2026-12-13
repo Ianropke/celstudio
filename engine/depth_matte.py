@@ -177,6 +177,8 @@ def slice_photo_depth_layers(
     image_path: str,
     out_dir: str,
     mode: str = "foreground",
+    use_neural_depth: bool = False,
+    depth_map_path: str | None = None,
 ) -> dict:
     """Split a real photo into 3 parallax depth planes (bg, mid, fg) + exact ink contour overlay."""
     os.makedirs(out_dir, exist_ok=True)
@@ -189,6 +191,23 @@ def slice_photo_depth_layers(
     subj_arr = np.asarray(subj_soft, dtype=np.float32) / 255.0
     fg_ratio = float((subj_arr > 0.35).mean())
 
+    depth_arr = None
+    depth_backend = None
+    if use_neural_depth or depth_map_path:
+        from engine.neural_depth import estimate_depth_map
+        dpath = depth_map_path or os.path.join(out_dir, "depth_map.png")
+        if not os.path.exists(dpath):
+            dres = estimate_depth_map(image_path, dpath)
+            depth_backend = dres.get("backend")
+        else:
+            depth_backend = "cached"
+        depth_map_path = dpath
+        with Image.open(dpath) as dim:
+            dl = dim.convert("L")
+            if dl.size != (w, h):
+                dl = dl.resize((w, h), Image.Resampling.BILINEAR)
+            depth_arr = np.asarray(dl, dtype=np.float32) / 255.0
+
     rgb_arr = np.asarray(rgb, dtype=np.float32)
 
     # 1. Background layer (far mountains / sky with subtle aerial softness so mid/fg pop)
@@ -199,16 +218,23 @@ def slice_photo_depth_layers(
     bg_path = os.path.join(out_dir, "layer_bg.png")
     bg_im.save(bg_path, optimize=True)
 
-    # 2. Midground layer (terrain/water/buildings below upper sky horizon, excludes sharp Vision subject)
+    # 2. Midground layer (true CoreML depth band or terrain/water below sky horizon)
     yy = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None]
-    horizon_alpha = np.clip((yy - 0.34) / 0.22, 0.0, 1.0)
-    mid_alpha = np.broadcast_to(np.clip(horizon_alpha * (1.0 - subj_arr * 0.85), 0.0, 1.0), (h, w))
+    if depth_arr is not None:
+        mid_alpha = np.clip((depth_arr - 0.30) / 0.16, 0.0, 1.0) * (1.0 - np.clip((depth_arr - 0.62) / 0.14, 0.0, 1.0) * 0.65)
+        mid_alpha = np.clip(mid_alpha * (1.0 - subj_arr * 0.85), 0.0, 1.0)
+    else:
+        horizon_alpha = np.clip((yy - 0.34) / 0.22, 0.0, 1.0)
+        mid_alpha = np.broadcast_to(np.clip(horizon_alpha * (1.0 - subj_arr * 0.85), 0.0, 1.0), (h, w))
     mid_out = np.dstack([rgb_arr.astype(np.uint8), (mid_alpha * 255.0).astype(np.uint8)])
     mid_path = os.path.join(out_dir, "layer_mid.png")
     Image.fromarray(mid_out, mode="RGBA").save(mid_path, optimize=True)
 
-    # 3. Foreground layer (Vision subject + close-up bottom anchor band if subject small)
-    if fg_ratio < 0.06:
+    # 3. Foreground layer (CoreML near depth >= 0.62 or Vision subject + ground anchor)
+    if depth_arr is not None:
+        near_fg = np.clip((depth_arr - 0.62) / 0.14, 0.0, 1.0)
+        fg_alpha = np.clip(np.maximum(subj_arr, near_fg), 0.0, 1.0)
+    elif fg_ratio < 0.06:
         # Pure landscape photo: anchor near-camera ground/rocks + high saliency peaks into foreground
         ground_band = np.clip((yy - 0.66) / 0.16, 0.0, 1.0)
         fg_alpha = np.clip(np.maximum(subj_arr, ground_band * 0.92), 0.0, 1.0)
@@ -227,7 +253,7 @@ def slice_photo_depth_layers(
     ink_path = os.path.join(out_dir, "layer_ink.png")
     ink_im.save(ink_path, optimize=True)
 
-    return {
+    res = {
         "ok": True,
         "backend": backend,
         "width": w,
@@ -239,3 +265,7 @@ def slice_photo_depth_layers(
         "layerFg": fg_path,
         "layerInk": ink_path,
     }
+    if depth_map_path:
+        res["depthMap"] = depth_map_path
+        res["depthBackend"] = depth_backend
+    return res

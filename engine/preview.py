@@ -28,6 +28,7 @@ from engine.compositor import (
     draw_contact_shadow,
     render_ambient_particles,
 )
+from engine.gpu_compositor import get_metal_client, get_metal_info
 from engine.lipsync import draw_vector_blink, draw_vector_mouth, is_blinking_at, pick_viseme_at
 from engine.mixed_media import apply_occlusion_mask, match_layer_lighting
 from engine.motion import (
@@ -39,6 +40,7 @@ from engine.motion import (
     eval_ease,
     eval_keyframes_v8,
 )
+from engine.neural_depth import apply_depth_aware_bokeh, render_depth_parallax_frame
 from engine.rig_landmarks import resolve_layer_anchor_world
 from engine.sketch_fusion import (
     apply_paper_texture_overlay,
@@ -47,9 +49,11 @@ from engine.sketch_fusion import (
     blend_rgba,
     draw_editorial_title_card,
     draw_ink_path_layer,
+    get_paper_tile_rgb,
     get_watercolor_bleed_noise,
     stylize_photo_watercolor,
 )
+from engine.subtitles import draw_subtitle_overlay
 from engine.video_matte import load_matte_manifest, pick_matte_frame_path
 from engine.spiderverse import (
     PALETTE,
@@ -381,7 +385,7 @@ class SceneRenderer:
                 return f
         return frames[-1]
 
-    def render(self, t, out_w=None, use_camera=True, show_easter_eggs=True):
+    def render(self, t, out_w=None, use_camera=True, show_easter_eggs=True, gpu_accel=True, show_subtitles=True):
         sc = self.sc
         W, H = int(sc.get("width", 1280)), int(sc.get("height", 720))
         out_w = out_w or W
@@ -659,6 +663,16 @@ class SceneRenderer:
                 if occ_mask is not None:
                     ov = apply_occlusion_mask(ov, occ_mask)
                 canvas.alpha_composite(ov)
+            elif typ == "subtitle":
+                if show_subtitles:
+                    ov = draw_subtitle_overlay(W, H, layer, t_layer)
+                    if abs(k - 1.0) > 0.01:
+                        ov = ov.resize(canvas.size, Image.Resampling.BILINEAR)
+                    if opacity < 1.0:
+                        ov.putalpha(ov.getchannel("A").point(lambda v: int(v * opacity)))
+                    if occ_mask is not None:
+                        ov = apply_occlusion_mask(ov, occ_mask)
+                    canvas.alpha_composite(ov)
             elif typ == "vectorOverlay":
                 preset = layer.get("preset", "time_cover")
                 if preset == "time_cover":
@@ -677,6 +691,23 @@ class SceneRenderer:
                             self._img_cache[fit_key] = ImageOps.fit(im, (W, H), method=Image.Resampling.BILINEAR)
                         im = self._img_cache[fit_key]
                         fp = f"{fp}#cover{W}x{H}"
+                    dp_cfg = layer.get("depthParallax")
+                    if dp_cfg and layer.get("depthMap") and use_camera:
+                        dp_path = _resolve_asset_path(self.root, sc["id"], layer["depthMap"])
+                        d_im = self._img(dp_path)
+                        if d_im is not None:
+                            dur_ms = max(1.0, float(sc.get("durationMs") or 5000.0))
+                            prog = max(0.0, min(1.0, float(t_layer) / dur_ms))
+                            if isinstance(dp_cfg, dict):
+                                sx = float(dp_cfg.get("shiftX", 0.9)) * (prog * 2.0 - 1.0)
+                                sy = float(dp_cfg.get("shiftY", 0.25)) * (prog * 2.0 - 1.0)
+                                f_d = float(dp_cfg.get("focusDepth", 0.55))
+                                max_px = float(dp_cfg.get("maxShiftPx", 26.0)) * k
+                            else:
+                                sx = 0.9 * (prog * 2.0 - 1.0)
+                                sy = 0.25 * math.sin(prog * math.pi * 2.0)
+                                f_d, max_px = 0.55, 24.0 * k
+                            im = render_depth_parallax_frame(im, d_im, shift_x=sx, shift_y=sy, focus_depth=f_d, max_shift_px=max_px)
                     _maybe_shadow(im.size[0] * 0.65)
                     cb = float(layer.get("clipBottom") or 0)
                     if cb > 0:
@@ -758,30 +789,82 @@ class SceneRenderer:
                 amb = amb.resize(canvas.size, Image.Resampling.BILINEAR)
             canvas.alpha_composite(amb)
 
-        if fx.get("paperTexture") and not is_realism:
-            pt = fx.get("paperTexture")
-            pt_file = _resolve_asset_path(self.root, sc["id"], pt.get("file", "")) if isinstance(pt, dict) and pt.get("file") else None
-            pt_str = float(pt.get("strength", 0.18)) if isinstance(pt, dict) else 0.18
-            pt_mode = str(pt.get("mode", "multiply")) if isinstance(pt, dict) else "multiply"
-            canvas = apply_paper_texture_overlay(canvas, paper_path=pt_file, strength=pt_str, mode=pt_mode)
+        if not is_realism and not speed_lines_drawn and speed_lines_amt > 0.01:
+            step_seed = int(quantize_stepped_time(t, 12) // 80)
+            canvas = draw_ink_speed_lines(
+                canvas,
+                intensity=speed_lines_amt,
+                seed=step_seed,
+                focal_x=float(cam.get("focalX", 0.5)),
+                focal_y=float(cam.get("focalY", 0.5)),
+            )
 
-        if not is_realism:
-            if not speed_lines_drawn and speed_lines_amt > 0.01:
-                step_seed = int(quantize_stepped_time(t, 12) // 80)
-                canvas = draw_ink_speed_lines(
-                    canvas,
-                    intensity=speed_lines_amt,
-                    seed=step_seed,
-                    focal_x=float(cam.get("focalX", 0.5)),
-                    focal_y=float(cam.get("focalY", 0.5)),
+        # Batched Metal GPU post-FX pass (depthDof + paperTexture + cmykSplit + filmGrade) when available
+        ddof = fx.get("depthDof")
+        depth_im = None
+        if isinstance(ddof, dict) and ddof.get("depthMap") and float(ddof.get("blurRadius", 0)) > 0.25:
+            depth_im = self._img(_resolve_asset_path(self.root, sc["id"], ddof["depthMap"]))
+        pt = fx.get("paperTexture") if not is_realism else None
+        fg_cfg = fx.get("filmGrade") if not is_realism else None
+        gpu_handled = False
+
+        if gpu_accel and get_metal_info(self.root).get("metal") and (depth_im is not None or pt or cmyk_offset > 0 or fg_cfg):
+            paper_im = None
+            paper_str = 0.0
+            paper_mode = "multiply"
+            if pt:
+                pt_file = _resolve_asset_path(self.root, sc["id"], pt.get("file", "")) if isinstance(pt, dict) and pt.get("file") else None
+                paper_str = float(pt.get("strength", 0.18)) if isinstance(pt, dict) else 0.18
+                paper_mode = str(pt.get("mode", "multiply")) if isinstance(pt, dict) else "multiply"
+                paper_im = get_paper_tile_rgb(canvas.size[0], canvas.size[1], paper_path=pt_file)
+
+            gpu_params: dict = {}
+            if depth_im is not None:
+                gpu_params["dofRadius"] = float(ddof.get("blurRadius", 7.0)) * k
+                gpu_params["focusDepth"] = float(ddof.get("focusDepth", 0.65))
+                gpu_params["focusBand"] = float(ddof.get("focusBand", 0.16))
+            if paper_im is not None and paper_str > 0.01:
+                gpu_params["paperStrength"] = paper_str
+                gpu_params["paperMode"] = paper_mode
+            if not is_realism and cmyk_offset > 0:
+                gpu_params["cmykOffset"] = max(3, int(round(cmyk_offset * k)))
+            if isinstance(fg_cfg, dict):
+                gpu_params["warmth"] = float(fg_cfg.get("warmth", 0.10))
+                gpu_params["contrast"] = float(fg_cfg.get("contrast", 1.06))
+                gpu_params["saturation"] = float(fg_cfg.get("saturation", 1.08))
+                gpu_params["vignette"] = float(fg_cfg.get("vignette", 0.12))
+            elif fg_cfg:
+                gpu_params.update({"warmth": 0.10, "contrast": 1.06, "saturation": 1.08, "vignette": 0.12})
+
+            if gpu_params:
+                gpu_out, gpu_st = get_metal_client(self.root).process_postfx(
+                    canvas, gpu_params, depth_im=depth_im, paper_im=paper_im
                 )
-            if cmyk_offset > 0:
-                canvas = apply_cmyk_split(canvas, offset_px=max(3, int(round(cmyk_offset * k))))
+                if gpu_st.get("backend") == "metal_gpu":
+                    canvas = gpu_out
+                    gpu_handled = True
 
-        out_rgb = canvas.convert("RGB")
-        if fx.get("filmGrade") and not is_realism:
-            out_rgb = apply_global_film_grade(out_rgb, t, fx.get("filmGrade"))
-        return out_rgb
+        if not gpu_handled:
+            if depth_im is not None:
+                canvas = apply_depth_aware_bokeh(
+                    canvas, depth_im,
+                    focus_depth=float(ddof.get("focusDepth", 0.65)),
+                    blur_radius=float(ddof.get("blurRadius", 7.0)) * k,
+                    focus_band=float(ddof.get("focusBand", 0.16)),
+                )
+            if pt:
+                pt_file = _resolve_asset_path(self.root, sc["id"], pt.get("file", "")) if isinstance(pt, dict) and pt.get("file") else None
+                pt_str = float(pt.get("strength", 0.18)) if isinstance(pt, dict) else 0.18
+                pt_mode = str(pt.get("mode", "multiply")) if isinstance(pt, dict) else "multiply"
+                canvas = apply_paper_texture_overlay(canvas, paper_path=pt_file, strength=pt_str, mode=pt_mode)
+            if not is_realism and cmyk_offset > 0:
+                canvas = apply_cmyk_split(canvas, offset_px=max(3, int(round(cmyk_offset * k))))
+            out_rgb = canvas.convert("RGB")
+            if fg_cfg:
+                out_rgb = apply_global_film_grade(out_rgb, t, fg_cfg)
+            return out_rgb
+
+        return canvas.convert("RGB")
 
 
 # ---------- Match-Cut Transitions ----------
@@ -1048,6 +1131,8 @@ def _render_frame_from_spans(
     H: int,
     fps: int,
     show_easter_eggs: bool,
+    gpu_accel: bool = True,
+    show_subtitles: bool = True,
 ) -> bytes:
     t_ms = (fidx * 1000.0) / fps
     cur_span = clip_spans[-1]
@@ -1074,18 +1159,18 @@ def _render_frame_from_spans(
             sample_t = max(0.0, local_ms - trans_ms)
             if sc_dur > 0:
                 sample_t = min(sc_dur, sample_t)
-            frame_rgb = cur_r.render(sample_t, out_w=W, use_camera=True, show_easter_eggs=show_easter_eggs)
+            frame_rgb = cur_r.render(sample_t, out_w=W, use_camera=True, show_easter_eggs=show_easter_eggs, gpu_accel=gpu_accel, show_subtitles=show_subtitles)
     elif trans != "cut" and trans_ms > 0 and local_ms < trans_ms:
         prev_cl = resolved_clips[idx - 1]
         prev_r = renderers[prev_cl["sceneId"]]
         prev_end_t = min(float(prev_cl["scene"].get("durationMs") or prev_cl["durationMs"]), float(prev_cl["durationMs"]))
-        img_a = prev_r.render(prev_end_t, out_w=W, use_camera=True, show_easter_eggs=show_easter_eggs)
-        img_b = cur_r.render(local_ms, out_w=W, use_camera=True, show_easter_eggs=show_easter_eggs)
+        img_a = prev_r.render(prev_end_t, out_w=W, use_camera=True, show_easter_eggs=show_easter_eggs, gpu_accel=gpu_accel, show_subtitles=show_subtitles)
+        img_b = cur_r.render(local_ms, out_w=W, use_camera=True, show_easter_eggs=show_easter_eggs, gpu_accel=gpu_accel, show_subtitles=show_subtitles)
         frame_rgb = render_transition_frame(img_a, img_b, trans, local_ms / trans_ms, W, H)
     else:
         sc_dur = float(cur_r.sc.get("durationMs") or cl["durationMs"])
         sample_t = min(sc_dur, local_ms) if sc_dur > 0 else local_ms
-        frame_rgb = cur_r.render(sample_t, out_w=W, use_camera=True, show_easter_eggs=show_easter_eggs)
+        frame_rgb = cur_r.render(sample_t, out_w=W, use_camera=True, show_easter_eggs=show_easter_eggs, gpu_accel=gpu_accel, show_subtitles=show_subtitles)
 
     if frame_rgb.size != (W, H):
         frame_rgb = frame_rgb.resize((W, H), Image.Resampling.BILINEAR)
@@ -1096,7 +1181,7 @@ _WORKER_RENDERERS: dict[tuple[str, str], SceneRenderer] = {}
 
 
 def _render_film_chunk_worker(task: tuple) -> list[bytes]:
-    root, resolved_clips, clip_spans, bridge_cache, indices, W, H, fps, show_easter_eggs = task
+    root, resolved_clips, clip_spans, bridge_cache, indices, W, H, fps, show_easter_eggs, gpu_accel, show_subtitles = task
     if not indices:
         return []
     # Keep worker cache bounded cleanly across chunks so _style_cache/_img_cache stay warm without bloating RAM
@@ -1136,7 +1221,7 @@ def _render_film_chunk_worker(task: tuple) -> list[bytes]:
             local_renderers[sid] = r
 
     return [
-        _render_frame_from_spans(local_renderers, resolved_clips, clip_spans, bridge_cache, root, fidx, W, H, fps, show_easter_eggs)
+        _render_frame_from_spans(local_renderers, resolved_clips, clip_spans, bridge_cache, root, fidx, W, H, fps, show_easter_eggs, gpu_accel=gpu_accel, show_subtitles=show_subtitles)
         for fidx in indices
     ]
 
@@ -1167,6 +1252,8 @@ def render_film_mp4(
     show_easter_eggs: bool = True,
     workers: int | None = None,
     hw_accel: bool = True,
+    gpu_accel: bool = True,
+    show_subtitles: bool = True,
 ) -> dict:
     """Deterministic 30 fps frame-by-frame render directly into FFmpeg H.264 MP4."""
     W = int(film.get("width") or 1080)
@@ -1281,7 +1368,7 @@ def render_film_mp4(
                     chunk_size = min(30, max(16, math.ceil(total_frames / (int(n_workers) * 2))))
                     chunks = [list(range(i, min(total_frames, i + chunk_size))) for i in range(0, total_frames, chunk_size)]
                     tasks = [
-                        (root, resolved_clips, clip_spans, bridge_cache, ch, W, H, fps, show_easter_eggs)
+                        (root, resolved_clips, clip_spans, bridge_cache, ch, W, H, fps, show_easter_eggs, gpu_accel, show_subtitles)
                         for ch in chunks
                     ]
                     with concurrent.futures.ProcessPoolExecutor(max_workers=int(n_workers), mp_context=mp_ctx) as pool:
@@ -1294,7 +1381,7 @@ def render_film_mp4(
         if not use_parallel:
             for fidx in range(total_frames):
                 raw_bytes = _render_frame_from_spans(
-                    renderers, resolved_clips, clip_spans, bridge_cache, root, fidx, W, H, fps, show_easter_eggs
+                    renderers, resolved_clips, clip_spans, bridge_cache, root, fidx, W, H, fps, show_easter_eggs, gpu_accel=gpu_accel, show_subtitles=show_subtitles
                 )
                 proc.stdin.write(raw_bytes)
 
@@ -1306,10 +1393,13 @@ def render_film_mp4(
     finally:
         tmp_audio_dir.cleanup()
 
+    m_info = get_metal_info(root)
     return {
         "ok": True,
         "path": out_mp4_path,
         "encoder": "h264_videotoolbox" if use_vt else "libx264",
+        "gpuAccel": bool(gpu_accel and m_info.get("metal")),
+        "metalDevice": m_info.get("device") if (gpu_accel and m_info.get("metal")) else None,
         "width": W,
         "height": H,
         "fps": fps,
@@ -1319,8 +1409,11 @@ def render_film_mp4(
     }
 
 
-def render_scene_frame(root, scene, t_ms, width=640, show_easter_eggs=True):
-    return SceneRenderer(root, scene).render(float(t_ms), out_w=int(width), show_easter_eggs=show_easter_eggs)
+def render_scene_frame(root, scene, t_ms, width=640, show_easter_eggs=True, gpu_accel=True, show_subtitles=True):
+    return SceneRenderer(root, scene).render(
+        float(t_ms), out_w=int(width), show_easter_eggs=show_easter_eggs,
+        gpu_accel=gpu_accel, show_subtitles=show_subtitles,
+    )
 
 
 def _label(img, text):

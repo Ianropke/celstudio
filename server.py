@@ -95,9 +95,12 @@ from engine.agent_tools import (
 from engine.audio_mix import configure_film_audio_ducking
 from engine.beats import analyze_audio_beats, analyze_music_sections
 from engine.depth_matte import extract_ink_contours, slice_photo_depth_layers
+from engine.gpu_compositor import benchmark_metal_vs_cpu, get_metal_info
 from engine.lipsync import analyze_lipsync
 from engine.mixed_media import track_video_planar, track_video_point
+from engine.neural_depth import ensure_depth_binary, estimate_depth_map, find_depth_model
 from engine.rig_landmarks import detect_character_anchors
+from engine.subtitles import find_whisper_cli, find_whisper_model, generate_voiceover_wav, transcribe_audio_whisper
 from engine.video_matte import generate_video_occlusion_matte
 
 
@@ -380,6 +383,15 @@ class CelStudioHandler(BaseHTTPRequestHandler):
                     "ffmpeg": has_ffmpeg(),
                     "rife": find_rife_installation(ROOT),
                     "libraryDir": LIBRARY_DIR,
+                    "metalGpu": get_metal_info(ROOT),
+                    "coremlDepth": {
+                        "binary": bool(ensure_depth_binary(ROOT)),
+                        "model": find_depth_model(ROOT) is not None,
+                    },
+                    "whisper": {
+                        "cli": find_whisper_cli() is not None,
+                        "model": find_whisper_model(ROOT) is not None,
+                    },
                 })
 
             if path == "/api/characters":
@@ -597,7 +609,12 @@ class CelStudioHandler(BaseHTTPRequestHandler):
                 t_ms = float(qs.get("t", ["0"])[0])
                 w = int(qs.get("w", ["800"])[0])
                 show_ee = qs.get("showEasterEggs", ["1"])[0] != "0"
-                img = render_scene_frame(ROOT, read_json(sjson), t_ms, width=w, show_easter_eggs=show_ee)
+                gpu_accel = qs.get("gpu", ["1"])[0] != "0"
+                show_sub = qs.get("showSubtitles", ["1"])[0] != "0"
+                img = render_scene_frame(
+                    ROOT, read_json(sjson), t_ms, width=w,
+                    show_easter_eggs=show_ee, gpu_accel=gpu_accel, show_subtitles=show_sub,
+                )
                 return self._send_bytes(to_png_bytes(img), "image/png")
 
             # GET /api/scenes/<sid>/contact-sheet.png?n=8&w=1600&cols=4
@@ -715,6 +732,14 @@ class CelStudioHandler(BaseHTTPRequestHandler):
             # GET /api/projects/summary — Film/project scene grouping + open pin counts
             if path == "/api/projects/summary":
                 return self._send_json(list_projects_summary(Path(ROOT)))
+
+            # GET /api/tools/benchmark-metal — Measure Metal GPU vs CPU post-FX frame timing
+            if path == "/api/tools/benchmark-metal":
+                qs = urllib.parse.parse_qs(parsed.query)
+                bw = int(qs.get("w", ["1080"])[0])
+                bh = int(qs.get("h", ["1920"])[0])
+                bf = max(2, min(20, int(qs.get("frames", ["6"])[0])))
+                return self._send_json(benchmark_metal_vs_cpu(ROOT, width=bw, height=bh, frames=bf))
 
             # Static files
             rel = "index.html" if path in ("/", "") else path.lstrip("/")
@@ -1555,6 +1580,41 @@ class CelStudioHandler(BaseHTTPRequestHandler):
                     release_ms=int(body.get("releaseMs", 350)),
                 )
                 return self._send_json(res, 200 if res.get("ok") else 404)
+
+            # POST /api/tools/depth-map — Run CoreML Depth Anything V2 on an image
+            if path == "/api/tools/depth-map":
+                img_p = body.get("imagePath") or ""
+                out_p = body.get("outPath") or ""
+                abs_in = img_p if os.path.isabs(img_p) else os.path.join(ROOT, img_p)
+                if not out_p:
+                    stem = os.path.splitext(os.path.basename(abs_in))[0]
+                    abs_out = os.path.join(ROOT, "library", "depth_maps", f"{stem}_depth.png")
+                else:
+                    abs_out = out_p if os.path.isabs(out_p) else os.path.join(ROOT, out_p)
+                return self._send_json(estimate_depth_map(abs_in, abs_out, root=ROOT))
+
+            # POST /api/tools/transcribe — Local Whisper.cpp transcription with word timestamps
+            if path == "/api/tools/transcribe":
+                aud_p = body.get("audioPath") or ""
+                abs_aud = aud_p if os.path.isabs(aud_p) else os.path.join(ROOT, aud_p)
+                lang = str(body.get("language") or "auto")
+                return self._send_json(transcribe_audio_whisper(abs_aud, language=lang, root=ROOT))
+
+            # POST /api/tools/voiceover — Local macOS `say` voiceover WAV + optional Whisper cues
+            if path == "/api/tools/voiceover":
+                txt = body.get("text") or ""
+                out_w = body.get("outPath") or os.path.join(ROOT, ".audio_cache", "voiceover.wav")
+                abs_w = out_w if os.path.isabs(out_w) else os.path.join(ROOT, out_w)
+                vo_res = generate_voiceover_wav(
+                    txt, abs_w,
+                    voice=str(body.get("voice") or "Daniel"),
+                    rate_wpm=int(body.get("rateWpm", 175)),
+                )
+                if body.get("transcribe", True):
+                    tr = transcribe_audio_whisper(abs_w, language=str(body.get("language") or "en"), root=ROOT)
+                    vo_res["cues"] = tr.get("cues", [])
+                    vo_res["whisperBackend"] = tr.get("backend")
+                return self._send_json(vo_res)
 
             return self._send_json({"error": "Not found"}, 404)
         except Exception as exc:

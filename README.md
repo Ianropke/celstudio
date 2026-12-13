@@ -1,6 +1,6 @@
-# CelStudio v8.4 — Video Subject Matting, Smart Director UI & Photo-Sketch Fusion (Mac M1, 0 kr.)
+# CelStudio v9.0 — Neural Depth, Metal GPU & Local Voice/Subtitles (Mac M1, 0 kr.)
 
-CelStudio er et selvstændigt, lokalt 2D-animations- og filmværksted bygget til både **visuel direktion i browseren** og **fuld AI-styret animation via MCP (`mcp_server.py` v8.4.0, 40 værktøjer)** — 100 % lokalt på macOS med Apple Vision, VideoToolbox GPU H.264, NumPy, Pillow og FFmpeg uden betalte runtime-API'er.
+CelStudio er et selvstændigt, lokalt 2D-animations- og filmværksted bygget til både **visuel direktion i browseren** og **fuld AI-styret animation via MCP (`mcp_server.py` v9.0.0, 46 værktøjer)** — 100 % lokalt på macOS med Apple Silicon Metal GPU, CoreML Depth Anything V2, Whisper.cpp, Apple Vision, VideoToolbox H.264, NumPy, Pillow og FFmpeg uden betalte runtime-API'er.
 
 ## 1-klik opstart på Mac (M1 / M2 / M3 / M4)
 
@@ -11,6 +11,14 @@ CelStudio er et selvstændigt, lokalt 2D-animations- og filmværksted bygget til
    ```bash
    brew install ffmpeg
    ```
+
+## Hvad CelStudio v9.0 tilføjer ("Neural Depth, Metal GPU & Local Voice/Subtitles")
+
+- **CoreML Depth Anything V2 (`scripts/depth_anything.swift`, `engine/neural_depth.py`):** Beregner ægte monokulære 3D-dybdekort lokalt på Apple Neural Engine / GPU, driver ægte 3D-dybdeparallakse (`depthParallax`), CoreML-dybdeskarphed (`fx.depthDof`) og Neural 2.5D-slicing (`slice_photo_depth_layers(..., use_neural_depth=True)`).
+- **Persistent Metal / CoreImage GPU Compositor (`scripts/metal_compositor.swift`, `engine/gpu_compositor.py`):** Persistent daemon med delt `CIContext` på Metal GPU til batched post-FX (`depthDof`, `paperTexture`, `cmykSplit`, `filmGrade`) via binær stdio — ca. **5,5× hurtigere** på `1080×1920` end CPU Pillow/NumPy.
+- **Lokal Whisper.cpp Undertekster & macOS Voiceover (`engine/subtitles.py`):** On-device transskribering (`whisper-cli` + `models/ggml-base.bin`) med ord-tidsstempler + macOS `say` voiceover + `karaoke` / `kinetic` / `comic` / `editorial` undertekster i Instagram Safe Zones.
+- **On-Demand Lokale Vægte (`scripts/install_v9_models.sh`):** Downloader `DepthAnythingV2SmallF16.mlpackage` og `ggml-base.bin` idempotent lokalt til `models/` (0 kr., aldrig checket ind i Git).
+- **46 MCP v9.0.0-værktøjer & Live UI-Kontrol (`static/index.html`, `static/scene.js`):** Nye UI-toggles (`Metal GPU`, `Captions`, live hardware-badge `#v9HwBadge`) og 6 nye MCP-værktøjer (`estimate_depth_map`, `apply_depth_parallax_fx`, `transcribe_audio_subtitles`, `add_subtitle_track`, `generate_voiceover_and_captions`, `benchmark_metal_compositor`).
 
 ## Hvad CelStudio v8.4 tilføjer ("Video Matting & Smart Director Platform")
 

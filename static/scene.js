@@ -68,6 +68,8 @@ const sceneState = {
     safeZones: false,
     easterEggs: true,
     smartPreview: true,
+    gpuPreview: true,
+    subtitles: true,
   },
   projectFilter: '',
   projectsSummary: null,
@@ -273,9 +275,24 @@ async function loadProjectsSummary() {
   } catch (_) {}
 }
 
+async function loadV9HwCapabilities() {
+  const badge = $('v9HwBadge');
+  if (!badge) return;
+  try {
+    const sys = await api('/api/system');
+    const parts = [];
+    if (sys.metalGpu?.metal) parts.push(`⚡ ${sys.metalGpu.device || 'Metal'}`);
+    if (sys.coremlDepth?.model) parts.push('Depth V2');
+    if (sys.whisper?.cli && sys.whisper?.model) parts.push('Whisper');
+    badge.textContent = parts.length ? parts.join(' · ') : `v${sys.version || '9.0'} CPU`;
+  } catch (_) {
+    badge.textContent = 'v9.0 Local';
+  }
+}
+
 async function initSceneStudio() {
   try {
-    const [res] = await Promise.all([api('/api/scenes'), loadProjectsSummary()]);
+    const [res] = await Promise.all([api('/api/scenes'), loadProjectsSummary(), loadV9HwCapabilities()]);
     sceneState.scenes = res.scenes || [];
     populateAddCharSelect();
     renderSceneList();
@@ -1352,8 +1369,8 @@ function invalidateSmartPreview() {
   sceneState.smartFrame = null;
 }
 
-function smartPreviewKey(sid, tMs, ee) {
-  return `${sid}:${Math.round(tMs)}:${ee ? 1 : 0}`;
+function smartPreviewKey(sid, tMs, ee, gpu, sub) {
+  return `${sid}:${Math.round(tMs)}:${ee ? 1 : 0}:${gpu ? 1 : 0}:${sub ? 1 : 0}`;
 }
 
 function scheduleSmartPreview() {
@@ -1361,7 +1378,9 @@ function scheduleSmartPreview() {
   const sid = sceneState.sceneId;
   const tRound = Math.round(sceneState.tMs);
   const ee = sceneState.opts.easterEggs !== false;
-  const key = smartPreviewKey(sid, tRound, ee);
+  const gpu = sceneState.opts.gpuPreview !== false;
+  const sub = sceneState.opts.subtitles !== false;
+  const key = smartPreviewKey(sid, tRound, ee, gpu, sub);
   if (sceneState.smartFrame && sceneState.smartFrame.key === key) return;
   if (sceneState.smartTimer) clearTimeout(sceneState.smartTimer);
   sceneState.smartTimer = setTimeout(() => {
@@ -1373,7 +1392,7 @@ function scheduleSmartPreview() {
         sceneState.smartFrame = { key, img };
       }
     };
-    img.src = `/api/scenes/${encodeURIComponent(sid)}/preview.png?t=${tRound}&w=540&showEasterEggs=${ee ? 1 : 0}`;
+    img.src = `/api/scenes/${encodeURIComponent(sid)}/preview.png?t=${tRound}&w=540&showEasterEggs=${ee ? 1 : 0}&gpu=${gpu ? 1 : 0}&showSubtitles=${sub ? 1 : 0}`;
   }, 180);
 }
 
@@ -1395,7 +1414,9 @@ function sceneLoop(ts) {
     if (!sceneState.playing && sceneState.opts.smartPreview && !sceneState.dragging && !sceneState.focalMode
         && !sceneState.opts.safeZones && !sceneState.opts.safe && !sceneState.opts.path) {
       const ee = sceneState.opts.easterEggs !== false;
-      const key = smartPreviewKey(sceneState.sceneId, sceneState.tMs, ee);
+      const gpu = sceneState.opts.gpuPreview !== false;
+      const sub = sceneState.opts.subtitles !== false;
+      const key = smartPreviewKey(sceneState.sceneId, sceneState.tMs, ee, gpu, sub);
       if (sceneState.smartFrame && sceneState.smartFrame.key === key && sceneState.smartFrame.img.complete) {
         sCtx.drawImage(sceneState.smartFrame.img, 0, 0, sCanvas.width, sCanvas.height);
       } else {
@@ -1999,6 +2020,16 @@ $('sOptSmartPreview')?.addEventListener('change', e => {
   sceneState.opts.smartPreview = e.target.checked;
   invalidateSmartPreview();
   if (e.target.checked) scheduleSmartPreview();
+});
+$('sOptGpuPreview')?.addEventListener('change', e => {
+  sceneState.opts.gpuPreview = e.target.checked;
+  invalidateSmartPreview();
+  scheduleSmartPreview();
+});
+$('sOptSubtitles')?.addEventListener('change', e => {
+  sceneState.opts.subtitles = e.target.checked;
+  invalidateSmartPreview();
+  scheduleSmartPreview();
 });
 $('sceneProjectFilter')?.addEventListener('change', e => {
   sceneState.projectFilter = e.target.value || '';

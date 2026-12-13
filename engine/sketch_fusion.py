@@ -196,6 +196,36 @@ def apply_watercolor_bleed_mask(
     return Image.fromarray(out, mode="RGBA")
 
 
+def get_paper_tile_rgb(w: int, h: int, paper_path: str | None = None) -> Image.Image:
+    """Return cached physical or procedural RGB paper texture resized to (w, h)."""
+    cache_id = os.path.abspath(paper_path) if (paper_path and os.path.exists(paper_path)) else "__procedural_paper__"
+    key = (cache_id, int(w), int(h))
+    p_im = _PAPER_IMG_CACHE.get(key)
+    if p_im is not None:
+        return p_im
+    paper_norm = _PAPER_ARR_CACHE.get(key)
+    if paper_norm is None:
+        if paper_path and os.path.exists(paper_path):
+            with Image.open(paper_path) as pim:
+                p_rgb = ImageOps.fit(ImageOps.exif_transpose(pim).convert("RGB"), (w, h), method=Image.Resampling.BILINEAR)
+            arr = np.asarray(p_rgb, dtype=np.float32) / 255.0
+            mean_v = max(0.2, float(arr.mean()))
+            paper_norm = np.clip(arr / mean_v * 0.96, 0.65, 1.05).astype(np.float32)
+        else:
+            grain = get_watercolor_bleed_noise(w, h, seed=91)
+            finer = get_watercolor_bleed_noise(w, h, seed=203)
+            val = 0.91 + (grain * 0.6 + finer * 0.4) * 0.11
+            paper_norm = np.dstack([val * 1.00, val * 0.99, val * 0.95]).astype(np.float32)
+        if len(_PAPER_ARR_CACHE) > 8:
+            _PAPER_ARR_CACHE.clear()
+        _PAPER_ARR_CACHE[key] = paper_norm
+    p_im = Image.fromarray(np.clip(paper_norm * 255.0, 0, 255).astype(np.uint8), mode="RGB")
+    if len(_PAPER_IMG_CACHE) > 8:
+        _PAPER_IMG_CACHE.clear()
+    _PAPER_IMG_CACHE[key] = p_im
+    return p_im
+
+
 def apply_paper_texture_overlay(
     canvas_rgba: Image.Image,
     paper_path: str | None = None,
