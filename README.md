@@ -31,3 +31,25 @@ CelStudio er et selvstændigt, lokalt 2D-animationsstudie til **håndtegnede kar
 - **Sæt flere scener sammen til én sammenhængende film** (fx 30 sek. Instagram Reel) med 5 realtids-overgange: **Hårdt klip**, **Fade**, **Dyk i sort**, **Tegneserie-wipe** og **Klassisk Disney cirkel-iris**.
 - **Reference-lydspor & Beat-markører:** Drop din lokale `.mp3`/`.m4a` ind, lyt i synk, tryk **`B`** for beat-markører, og vælg *"Uden lyd ved eksport"* hvis du lægger sangen på i Instagram.
 - **Eksportér hele filmen i ét klik som Instagram-klar H.264 `.mp4` (eller `.webm`).**
+
+## MCP-server & visuel feedback-løkke (v6.2)
+
+CelStudio indeholder en lokal, gratis MCP-server (`mcp_server.py`, ren Python 3 uden eksterne MCP-pakker), så AI-assistenter (fx Antigravity, Claude Desktop eller Cursor) kan styre scener, kamera, talebobler, timing og se kontaktark direkte som PNG-billeder.
+
+### Opsætning i din AI-klient (Mac)
+```json
+{
+  "mcpServers": {
+    "celstudio": {
+      "command": "/Users/DIT_BRUGERNAVN/CelStudio/.venv/bin/python",
+      "args": ["/Users/DIT_BRUGERNAVN/CelStudio/mcp_server.py"]
+    }
+  }
+}
+```
+
+### Kontaktark via HTTP (mens appen kører)
+- Scene-preview: `http://localhost:8765/api/scenes/<sceneId>/preview.png?t=2500&w=800`
+- Scene-kontaktark: `http://localhost:8765/api/scenes/<sceneId>/contact-sheet.png?n=8&cols=4`
+- Film-storyboard: `http://localhost:8765/api/films/<filmId>/contact-sheet.png?perClip=3`
+- Karakter-frames: `http://localhost:8765/api/characters/<charId>/actions/<actionId>/contact-sheet.png`

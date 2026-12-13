@@ -1,0 +1,503 @@
+#!/usr/bin/env python3
+"""CelStudio MCP Server — lokal Model Context Protocol-server (JSON-RPC 2.0 over stdio).
+
+Ingen eksterne MCP-pakker kræves: ren Python 3 stdlib + CelStudios egen Pillow-motor.
+Kør med:
+  ~/CelStudio/.venv/bin/python ~/CelStudio/mcp_server.py
+
+Giver AI-assistenter (Antigravity, Claude Desktop, Cursor m.fl.) sikre værktøjer til at:
+  - inspicere og redigere scener, keyframes, kamera, talebobler og film-storyboards
+  - køre Gap Detector og timing-presets på karakterhandlinger
+  - SE resultatet direkte via server-side forhåndsvisninger og kontaktark (PNG)
+"""
+
+import base64
+import json
+import os
+import re
+import sys
+
+ROOT = os.path.abspath(os.environ.get("CELSTUDIO_ROOT") or os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+
+from engine.analysis import apply_timing_preset, compute_gap_scores
+from engine.preview import (
+    action_contact_sheet,
+    film_contact_sheet,
+    render_scene_frame,
+    scene_contact_sheet,
+    to_png_bytes,
+)
+
+ASPECT_PRESETS = {
+    "9:16": (1080, 1920),
+    "4:5": (1080, 1350),
+    "1:1": (1080, 1080),
+    "16:9": (1280, 720),
+}
+
+
+def _slug(s: str) -> str:
+    s = re.sub(r"[^a-zA-Z0-9_-]+", "_", (s or "").strip().lower()).strip("_")
+    if not s:
+        raise ValueError("Ugyldigt ID")
+    return s
+
+
+def _safe(base: str, *parts: str) -> str:
+    base_abs = os.path.abspath(os.path.join(ROOT, base))
+    p = os.path.abspath(os.path.join(base_abs, *parts))
+    if not (p == base_abs or p.startswith(base_abs + os.sep)):
+        raise ValueError("Sti uden for projektmappen")
+    return p
+
+
+def _read_json(path: str) -> dict:
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _write_json(path: str, data: dict) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+
+
+def _load_scene(scene_id: str) -> tuple[str, dict]:
+    sid = _slug(scene_id)
+    p = _safe("scenes", sid, "scene.json")
+    if not os.path.exists(p):
+        raise ValueError(f"Scenen '{sid}' findes ikke")
+    return p, _read_json(p)
+
+
+def _text_res(obj) -> dict:
+    txt = obj if isinstance(obj, str) else json.dumps(obj, ensure_ascii=False, indent=2)
+    return {"content": [{"type": "text", "text": txt}]}
+
+
+def _img_res(img, summary: str) -> dict:
+    b64 = base64.b64encode(to_png_bytes(img)).decode("ascii")
+    return {
+        "content": [
+            {"type": "text", "text": summary},
+            {"type": "image", "data": b64, "mimeType": "image/png"},
+        ]
+    }
+
+
+# ---------- Værktøjs-implementationer ----------
+def tool_list_project(_args: dict) -> dict:
+    chars = []
+    lib = os.path.join(ROOT, "library")
+    if os.path.isdir(lib):
+        for cid in sorted(os.listdir(lib)):
+            cjson = os.path.join(lib, cid, "character.json")
+            if not os.path.exists(cjson):
+                continue
+            cd = _read_json(cjson)
+            acts = []
+            adir = os.path.join(lib, cid, "actions")
+            if os.path.isdir(adir):
+                for aid in sorted(os.listdir(adir)):
+                    aj = os.path.join(adir, aid, "action.json")
+                    if os.path.exists(aj):
+                        ad = _read_json(aj)
+                        acts.append({"id": aid, "name": ad.get("name", aid), "frames": len(ad.get("frames", []))})
+            chars.append({"id": cid, "name": cd.get("name", cid), "actions": acts})
+
+    scenes = []
+    sroot = os.path.join(ROOT, "scenes")
+    if os.path.isdir(sroot):
+        for sid in sorted(os.listdir(sroot)):
+            sj = os.path.join(sroot, sid, "scene.json")
+            if os.path.exists(sj):
+                sd = _read_json(sj)
+                scenes.append({
+                    "id": sid,
+                    "name": sd.get("name", sid),
+                    "aspect": sd.get("aspect", "16:9"),
+                    "width": sd.get("width", 1280),
+                    "height": sd.get("height", 720),
+                    "durationMs": sd.get("durationMs", 5000),
+                    "layers": [l.get("id") for l in sd.get("layers", [])],
+                })
+
+    films = []
+    froot = os.path.join(ROOT, "films")
+    if os.path.isdir(froot):
+        for fid in sorted(os.listdir(froot)):
+            fj = os.path.join(froot, fid, "film.json")
+            if os.path.exists(fj):
+                fd = _read_json(fj)
+                films.append({
+                    "id": fid,
+                    "name": fd.get("name", fid),
+                    "aspect": fd.get("aspect", "16:9"),
+                    "clips": len(fd.get("clips", [])),
+                    "beats": len(fd.get("beats", [])),
+                })
+
+    return _text_res({"root": ROOT, "characters": chars, "scenes": scenes, "films": films})
+
+
+def tool_get_scene(args: dict) -> dict:
+    _, sc = _load_scene(args["sceneId"])
+    return _text_res(sc)
+
+
+def tool_create_scene(args: dict) -> dict:
+    sid = _slug(args.get("sceneId") or args["name"])
+    aspect = args.get("aspect", "9:16")
+    if aspect not in ASPECT_PRESETS:
+        raise ValueError(f"Ukendt billedformat '{aspect}' (brug 9:16, 4:5, 1:1 eller 16:9)")
+    w, h = ASPECT_PRESETS[aspect]
+    p = _safe("scenes", sid, "scene.json")
+    if os.path.exists(p):
+        raise ValueError(f"Scenen '{sid}' findes allerede")
+    os.makedirs(_safe("scenes", sid, "assets"), exist_ok=True)
+    dur = int(args.get("durationMs", 5000))
+    sc = {
+        "id": sid,
+        "name": args["name"],
+        "aspect": aspect,
+        "width": w,
+        "height": h,
+        "durationMs": dur,
+        "fps": int(args.get("fps", 24)),
+        "camera": {"keyframes": [{"t": 0, "x": 0, "y": 0, "zoom": 1.0, "ease": "easeInOut"}]},
+        "layers": [],
+        "comments": [],
+    }
+    _write_json(p, sc)
+    return _text_res({"created": sid, "aspect": aspect, "width": w, "height": h, "durationMs": dur})
+
+
+def _upsert_kf(kfs: list, t: float, patch: dict, snap: int = 90) -> dict:
+    kf = next((k for k in kfs if abs(float(k["t"]) - t) <= snap), None)
+    if kf is None:
+        kf = {"t": round(t)}
+        kfs.append(kf)
+    for k, v in patch.items():
+        if v is not None:
+            kf[k] = v
+    kfs.sort(key=lambda k: k["t"])
+    return kf
+
+
+def tool_set_camera_keyframe(args: dict) -> dict:
+    p, sc = _load_scene(args["sceneId"])
+    cam = sc.setdefault("camera", {"keyframes": []})
+    kfs = cam.setdefault("keyframes", [])
+    zoom = args.get("zoom")
+    if zoom is not None and not (0.5 <= float(zoom) <= 3.5):
+        raise ValueError("zoom skal være mellem 0.5 og 3.5")
+    kf = _upsert_kf(kfs, float(args["tMs"]), {
+        "x": args.get("x"),
+        "y": args.get("y"),
+        "zoom": zoom,
+        "ease": args.get("ease"),
+    })
+    _write_json(p, sc)
+    return _text_res({"sceneId": sc["id"], "cameraKeyframe": kf, "totalKeyframes": len(kfs)})
+
+
+def tool_upsert_layer_keyframe(args: dict) -> dict:
+    p, sc = _load_scene(args["sceneId"])
+    layer = next((l for l in sc.get("layers", []) if l["id"] == args["layerId"]), None)
+    if not layer:
+        raise ValueError(f"Laget '{args['layerId']}' findes ikke i '{sc['id']}'")
+    kfs = layer.setdefault("keyframes", [])
+    kf = _upsert_kf(kfs, float(args["tMs"]), {
+        "x": args.get("x"),
+        "y": args.get("y"),
+        "scale": args.get("scale"),
+        "rot": args.get("rot"),
+        "arc": args.get("arc"),
+        "ease": args.get("ease"),
+    })
+    _write_json(p, sc)
+    return _text_res({"sceneId": sc["id"], "layerId": layer["id"], "keyframe": kf, "totalKeyframes": len(kfs)})
+
+
+def tool_add_bubble(args: dict) -> dict:
+    p, sc = _load_scene(args["sceneId"])
+    W, H = sc.get("width", 1280), sc.get("height", 720)
+    lid = _slug(args.get("layerId") or f"bubble_{len(sc.get('layers', [])) + 1}")
+    style = args.get("bubbleStyle", "speech")
+    if style not in ("speech", "thought", "shout", "banner"):
+        raise ValueError("bubbleStyle skal være speech, thought, shout eller banner")
+    layer = {
+        "id": lid,
+        "name": args.get("name") or f"Boble: {args['text'][:24]}",
+        "type": "bubble",
+        "text": args["text"],
+        "bubbleStyle": style,
+        "tailDir": args.get("tailDir", "none" if style == "banner" else "bl"),
+        "fontSize": int(args.get("fontSize", 34)),
+        "maxWidth": int(args.get("maxWidth", 420)),
+        "popAnim": bool(args.get("popAnim", True)),
+        "visible": True,
+        "opacity": 1.0,
+        "parallax": float(args.get("parallax", 1.0)),
+        "inMs": args.get("inMs"),
+        "outMs": args.get("outMs"),
+        "keyframes": [{
+            "t": int(args.get("inMs") or 0),
+            "x": float(args.get("x", W / 2)),
+            "y": float(args.get("y", H * 0.25)),
+            "scale": float(args.get("scale", 1.0)),
+            "rot": 0,
+            "arc": 0,
+            "ease": "easeOut",
+        }],
+    }
+    if args.get("parentLayerId"):
+        layer["parent"] = {"layerId": args["parentLayerId"], "startMs": int(args.get("inMs") or 0)}
+    sc.setdefault("layers", []).append(layer)
+    _write_json(p, sc)
+    return _text_res({"added": lid, "layer": layer})
+
+
+def tool_update_layer(args: dict) -> dict:
+    p, sc = _load_scene(args["sceneId"])
+    layer = next((l for l in sc.get("layers", []) if l["id"] == args["layerId"]), None)
+    if not layer:
+        raise ValueError(f"Laget '{args['layerId']}' findes ikke i '{sc['id']}'")
+    allowed = ("visible", "opacity", "inMs", "outMs", "parallax", "flipX", "text",
+               "bubbleStyle", "tailDir", "fontSize", "popAnim", "parent", "bob")
+    for k in allowed:
+        if k in args:
+            layer[k] = args[k]
+    _write_json(p, sc)
+    return _text_res({"updated": layer["id"], "layer": layer})
+
+
+def tool_get_gap_report(args: dict) -> dict:
+    cid, aid = _slug(args["charId"]), _slug(args["actionId"])
+    adir = _safe("library", cid, "actions", aid)
+    ajson = os.path.join(adir, "action.json")
+    if not os.path.exists(ajson):
+        raise ValueError(f"Handlingen '{cid}/{aid}' findes ikke")
+    gaps = compute_gap_scores(adir, _read_json(ajson))
+    worst = sorted(gaps, key=lambda g: g.get("score", 0), reverse=True)[:5]
+    return _text_res({"charId": cid, "actionId": aid, "topGaps": worst, "allGaps": gaps})
+
+
+def tool_apply_timing_preset(args: dict) -> dict:
+    cid, aid = _slug(args["charId"]), _slug(args["actionId"])
+    ajson = _safe("library", cid, "actions", aid, "action.json")
+    if not os.path.exists(ajson):
+        raise ValueError(f"Handlingen '{cid}/{aid}' findes ikke")
+    action = _read_json(ajson)
+    apply_timing_preset(action, args["preset"])
+    _write_json(ajson, action)
+    return _text_res({"charId": cid, "actionId": aid, "preset": args["preset"], "frames": len(action.get("frames", []))})
+
+
+def tool_update_film_clips(args: dict) -> dict:
+    fid = _slug(args["filmId"])
+    fjson = _safe("films", fid, "film.json")
+    if not os.path.exists(fjson):
+        raise ValueError(f"Filmen '{fid}' findes ikke")
+    film = _read_json(fjson)
+    clips = []
+    for i, c in enumerate(args["clips"], 1):
+        sid = _slug(c["sceneId"])
+        if not os.path.exists(_safe("scenes", sid, "scene.json")):
+            raise ValueError(f"Scenen '{sid}' findes ikke")
+        clips.append({
+            "id": c.get("id") or f"clip_{i}",
+            "sceneId": sid,
+            "durationMs": int(c.get("durationMs", 4000)),
+            "transition": c.get("transition", "cut"),
+            "transitionMs": int(c.get("transitionMs", 450)),
+        })
+    film["clips"] = clips
+    if "aspect" in args and args["aspect"] in ASPECT_PRESETS:
+        film["aspect"] = args["aspect"]
+        film["width"], film["height"] = ASPECT_PRESETS[args["aspect"]]
+    _write_json(fjson, film)
+    return _text_res({"filmId": fid, "clips": clips, "totalDurationMs": sum(c["durationMs"] for c in clips)})
+
+
+def tool_render_scene_preview(args: dict) -> dict:
+    _, sc = _load_scene(args["sceneId"])
+    t = float(args.get("tMs", 0))
+    w = min(1600, max(240, int(args.get("width", 720))))
+    img = render_scene_frame(ROOT, sc, t, width=w)
+    return _img_res(img, f"Scene '{sc['id']}' ved {t/1000:.2f}s ({img.size[0]}×{img.size[1]} px)")
+
+
+def tool_render_scene_contact_sheet(args: dict) -> dict:
+    _, sc = _load_scene(args["sceneId"])
+    n = min(16, max(2, int(args.get("frames", 8))))
+    cols = min(n, max(1, int(args.get("cols", 4))))
+    w = min(1800, max(480, int(args.get("width", 1400))))
+    img = scene_contact_sheet(ROOT, sc, n=n, width=w, cols=cols)
+    return _img_res(img, f"Kontaktark for '{sc['id']}' ({n} billeder over {sc.get('durationMs', 0)/1000:.2f}s)")
+
+
+def tool_render_film_storyboard(args: dict) -> dict:
+    fid = _slug(args["filmId"])
+    fjson = _safe("films", fid, "film.json")
+    if not os.path.exists(fjson):
+        raise ValueError(f"Filmen '{fid}' findes ikke")
+    film = _read_json(fjson)
+    per = min(6, max(1, int(args.get("perClip", 3))))
+    w = min(1800, max(480, int(args.get("width", 1400))))
+    img = film_contact_sheet(ROOT, film, per_clip=per, width=w, cols=min(6, per * max(1, len(film.get("clips", [])))))
+    return _img_res(img, f"Storyboard for filmen '{fid}' ({len(film.get('clips', []))} klip)")
+
+
+def tool_render_action_contact_sheet(args: dict) -> dict:
+    cid, aid = _slug(args["charId"]), _slug(args["actionId"])
+    w = min(1800, max(480, int(args.get("width", 1400))))
+    cols = min(10, max(2, int(args.get("cols", 6))))
+    img = action_contact_sheet(ROOT, cid, aid, width=w, cols=cols)
+    return _img_res(img, f"Frame-kontaktark for {cid}/{aid} ({img.size[0]}×{img.size[1]} px)")
+
+
+# ---------- MCP værktøjs-katalog ----------
+TOOLS = [
+    ("list_project", "Vis oversigt over alle karakterer, handlinger, scener og film i CelStudio.",
+     {"type": "object", "properties": {}}, tool_list_project),
+    ("get_scene", "Hent alle detaljer (lag, keyframes, kamera, billedformat) for en scene.",
+     {"type": "object", "required": ["sceneId"], "properties": {"sceneId": {"type": "string"}}}, tool_get_scene),
+    ("create_scene", "Opret en ny tom scene i valgfrit billedformat (9:16, 4:5, 1:1 eller 16:9).",
+     {"type": "object", "required": ["name"], "properties": {
+         "name": {"type": "string"}, "sceneId": {"type": "string"},
+         "aspect": {"type": "string", "enum": ["9:16", "4:5", "1:1", "16:9"]},
+         "durationMs": {"type": "integer"}, "fps": {"type": "integer"}}}, tool_create_scene),
+    ("set_camera_keyframe", "Sæt eller opdatér et kamera-keyframe (pan x/y og zoom 0.5–3.5× til close-ups).",
+     {"type": "object", "required": ["sceneId", "tMs"], "properties": {
+         "sceneId": {"type": "string"}, "tMs": {"type": "number"},
+         "x": {"type": "number"}, "y": {"type": "number"}, "zoom": {"type": "number"},
+         "ease": {"type": "string", "enum": ["linear", "easeIn", "easeOut", "easeInOut"]}}}, tool_set_camera_keyframe),
+    ("upsert_layer_keyframe", "Sæt eller opdatér bevægelses-keyframe (x, y, scale, rot, hop-bue arc) på et lag.",
+     {"type": "object", "required": ["sceneId", "layerId", "tMs"], "properties": {
+         "sceneId": {"type": "string"}, "layerId": {"type": "string"}, "tMs": {"type": "number"},
+         "x": {"type": "number"}, "y": {"type": "number"}, "scale": {"type": "number"},
+         "rot": {"type": "number"}, "arc": {"type": "number"},
+         "ease": {"type": "string", "enum": ["linear", "easeIn", "easeOut", "easeInOut"]}}}, tool_upsert_layer_keyframe),
+    ("add_bubble", "Tilføj en håndtegnet taleboble, tænkeboble, råb eller magasin-banner til en scene.",
+     {"type": "object", "required": ["sceneId", "text"], "properties": {
+         "sceneId": {"type": "string"}, "text": {"type": "string"}, "layerId": {"type": "string"},
+         "bubbleStyle": {"type": "string", "enum": ["speech", "thought", "shout", "banner"]},
+         "tailDir": {"type": "string", "enum": ["bl", "br", "tl", "tr", "none"]},
+         "x": {"type": "number"}, "y": {"type": "number"}, "fontSize": {"type": "integer"},
+         "inMs": {"type": "number"}, "outMs": {"type": "number"},
+         "parentLayerId": {"type": "string"}, "popAnim": {"type": "boolean"}}}, tool_add_bubble),
+    ("update_layer", "Opdatér synlighed (inMs/outMs), opacity, tekst, parenting eller bob på et lag.",
+     {"type": "object", "required": ["sceneId", "layerId"], "properties": {
+         "sceneId": {"type": "string"}, "layerId": {"type": "string"},
+         "visible": {"type": "boolean"}, "opacity": {"type": "number"},
+         "inMs": {"type": ["number", "null"]}, "outMs": {"type": ["number", "null"]},
+         "parallax": {"type": "number"}, "flipX": {"type": "boolean"},
+         "text": {"type": "string"}, "parent": {"type": ["object", "null"]}, "bob": {"type": "object"}}}, tool_update_layer),
+    ("get_gap_report", "Kør Gap Detector på en karakterhandling for at finde hakkende overgange.",
+     {"type": "object", "required": ["charId", "actionId"], "properties": {
+         "charId": {"type": "string"}, "actionId": {"type": "string"}}}, tool_get_gap_report),
+    ("apply_timing_preset", "Anvend timing-preset (12fps, 24fps, ease, disney) på en karakterhandling.",
+     {"type": "object", "required": ["charId", "actionId", "preset"], "properties": {
+         "charId": {"type": "string"}, "actionId": {"type": "string"},
+         "preset": {"type": "string"}}}, tool_apply_timing_preset),
+    ("update_film_clips", "Sæt rækkefølge, varighed og overgange (cut/fade/wipe/iris) i en samlet film.",
+     {"type": "object", "required": ["filmId", "clips"], "properties": {
+         "filmId": {"type": "string"}, "aspect": {"type": "string", "enum": ["9:16", "4:5", "1:1", "16:9"]},
+         "clips": {"type": "array", "items": {"type": "object", "required": ["sceneId"], "properties": {
+             "sceneId": {"type": "string"}, "durationMs": {"type": "integer"},
+             "transition": {"type": "string", "enum": ["cut", "fade", "wipe", "iris", "slide"]},
+             "transitionMs": {"type": "integer"}}}}}}, tool_update_film_clips),
+    ("render_scene_preview", "Render et stillbillede af en scene ved tidspunkt tMs (returnerer PNG-billede).",
+     {"type": "object", "required": ["sceneId"], "properties": {
+         "sceneId": {"type": "string"}, "tMs": {"type": "number"}, "width": {"type": "integer"}}}, tool_render_scene_preview),
+    ("render_scene_contact_sheet", "Render et kontaktark med N jævnt fordelte billeder af en scene (PNG).",
+     {"type": "object", "required": ["sceneId"], "properties": {
+         "sceneId": {"type": "string"}, "frames": {"type": "integer"},
+         "cols": {"type": "integer"}, "width": {"type": "integer"}}}, tool_render_scene_contact_sheet),
+    ("render_film_storyboard", "Render et storyboard-kontaktark for hele filmen på tværs af klip (PNG).",
+     {"type": "object", "required": ["filmId"], "properties": {
+         "filmId": {"type": "string"}, "perClip": {"type": "integer"}, "width": {"type": "integer"}}}, tool_render_film_storyboard),
+    ("render_action_contact_sheet", "Render et kontaktark over alle tegnede frames i en karakterhandling (PNG).",
+     {"type": "object", "required": ["charId", "actionId"], "properties": {
+         "charId": {"type": "string"}, "actionId": {"type": "string"},
+         "cols": {"type": "integer"}, "width": {"type": "integer"}}}, tool_render_action_contact_sheet),
+]
+
+TOOL_MAP = {name: fn for name, _, _, fn in TOOLS}
+
+
+def _send(msg: dict) -> None:
+    sys.stdout.write(json.dumps(msg, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def handle_request(req: dict) -> dict | None:
+    mid = req.get("id")
+    method = req.get("method", "")
+    params = req.get("params") or {}
+
+    if method == "notifications/initialized" or mid is None:
+        return None
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": mid, "result": {}}
+    if method == "initialize":
+        proto = params.get("protocolVersion") or "2024-11-05"
+        return {
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {
+                "protocolVersion": proto,
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "celstudio", "version": "6.2.0"},
+            },
+        }
+    if method == "tools/list":
+        return {
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {
+                "tools": [
+                    {"name": n, "description": d, "inputSchema": s}
+                    for n, d, s, _ in TOOLS
+                ]
+            },
+        }
+    if method == "tools/call":
+        name = params.get("name")
+        args = params.get("arguments") or {}
+        fn = TOOL_MAP.get(name)
+        if not fn:
+            return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": f"Ukendt værktøj: {name}"}}
+        try:
+            res = fn(args)
+            return {"jsonrpc": "2.0", "id": mid, "result": res}
+        except Exception as e:
+            return {
+                "jsonrpc": "2.0",
+                "id": mid,
+                "result": {"isError": True, "content": [{"type": "text", "text": f"Fejl: {e}"}]},
+            }
+    return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": f"Ukendt metode: {method}"}}
+
+
+def main() -> None:
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+        except json.JSONDecodeError as e:
+            _send({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(e)}})
+            continue
+        resp = handle_request(req)
+        if resp is not None:
+            _send(resp)
+
+
+if __name__ == "__main__":
+    main()

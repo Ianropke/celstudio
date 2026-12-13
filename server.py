@@ -67,6 +67,13 @@ from engine.exporter import (
     has_ffmpeg,
     resolve_playback_frames,
 )
+from engine.preview import (
+    action_contact_sheet,
+    film_contact_sheet,
+    render_scene_frame,
+    scene_contact_sheet,
+    to_png_bytes,
+)
 
 
 def list_scenes() -> list[dict]:
@@ -259,7 +266,7 @@ def apply_update(url):
         os.makedirs(os.path.dirname(dest), exist_ok=True)
         with open(dest, "wb") as f:
             f.write(z.read(info))
-        if rel.endswith(".command") or rel == "server.py":
+        if rel.endswith(".command") or rel in ("server.py", "mcp_server.py"):
             os.chmod(dest, 0o755)
     with open(os.path.join(ROOT, ".appversion"), "w") as f:
         f.write(tag.lstrip("v") + "\n")
@@ -459,6 +466,16 @@ class CelStudioHandler(BaseHTTPRequestHandler):
                     return self._send_bytes(mov, "video/quicktime", filename=f"{cid}_{aid}_prores4444.mov")
                 return self._send_json({"error": f"Unknown export format: {fmt}"}, 400)
 
+            # GET /api/characters/<cid>/actions/<aid>/contact-sheet.png
+            m = re.match(r"^/api/characters/([^/]+)/actions/([^/]+)/contact-sheet\.png$", path)
+            if m:
+                cid, aid = slugify(m.group(1)), slugify(m.group(2))
+                qs = urllib.parse.parse_qs(parsed.query)
+                w = int(qs.get("w", ["1600"])[0])
+                cols = int(qs.get("cols", ["6"])[0])
+                img = action_contact_sheet(ROOT, cid, aid, width=w, cols=cols)
+                return self._send_bytes(to_png_bytes(img), "image/png")
+
             # GET /api/scenes
             if path == "/api/scenes":
                 return self._send_json({"scenes": list_scenes()})
@@ -471,6 +488,33 @@ class CelStudioHandler(BaseHTTPRequestHandler):
                 if not os.path.exists(sjson):
                     return self._send_json({"error": "Scene not found"}, 404)
                 return self._send_json(read_json(sjson))
+
+            # GET /api/scenes/<sid>/preview.png?t=<ms>&w=<px>
+            m = re.match(r"^/api/scenes/([^/]+)/preview\.png$", path)
+            if m:
+                sid = slugify(m.group(1))
+                sjson = safe_join(SCENES_DIR, sid, "scene.json")
+                if not os.path.exists(sjson):
+                    return self._send_json({"error": "Scene not found"}, 404)
+                qs = urllib.parse.parse_qs(parsed.query)
+                t_ms = float(qs.get("t", ["0"])[0])
+                w = int(qs.get("w", ["800"])[0])
+                img = render_scene_frame(ROOT, read_json(sjson), t_ms, width=w)
+                return self._send_bytes(to_png_bytes(img), "image/png")
+
+            # GET /api/scenes/<sid>/contact-sheet.png?n=8&w=1600&cols=4
+            m = re.match(r"^/api/scenes/([^/]+)/contact-sheet\.png$", path)
+            if m:
+                sid = slugify(m.group(1))
+                sjson = safe_join(SCENES_DIR, sid, "scene.json")
+                if not os.path.exists(sjson):
+                    return self._send_json({"error": "Scene not found"}, 404)
+                qs = urllib.parse.parse_qs(parsed.query)
+                n = int(qs.get("n", ["8"])[0])
+                w = int(qs.get("w", ["1600"])[0])
+                cols = int(qs.get("cols", ["4"])[0])
+                img = scene_contact_sheet(ROOT, read_json(sjson), n=n, width=w, cols=cols)
+                return self._send_bytes(to_png_bytes(img), "image/png")
 
             # GET /api/scenes/<sid>/assets/<fname>
             m = re.match(r"^/api/scenes/([^/]+)/assets/([^/]+)$", path)
@@ -503,6 +547,20 @@ class CelStudioHandler(BaseHTTPRequestHandler):
                 if not os.path.exists(fjson):
                     return self._send_json({"error": "Film not found"}, 404)
                 return self._send_json(read_json(fjson))
+
+            # GET /api/films/<fid>/contact-sheet.png?perClip=3&w=1600&cols=6
+            m = re.match(r"^/api/films/([^/]+)/contact-sheet\.png$", path)
+            if m:
+                fid = slugify(m.group(1))
+                fjson = safe_join(FILMS_DIR, fid, "film.json")
+                if not os.path.exists(fjson):
+                    return self._send_json({"error": "Film not found"}, 404)
+                qs = urllib.parse.parse_qs(parsed.query)
+                per = int(qs.get("perClip", ["3"])[0])
+                w = int(qs.get("w", ["1600"])[0])
+                cols = int(qs.get("cols", ["6"])[0])
+                img = film_contact_sheet(ROOT, read_json(fjson), per_clip=per, width=w, cols=cols)
+                return self._send_bytes(to_png_bytes(img), "image/png")
 
             # GET /api/films/<fid>/audio/<fname> (with Range support for smooth audio seeking)
             m = re.match(r"^/api/films/([^/]+)/audio/([^/]+)$", path)
