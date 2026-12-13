@@ -1,41 +1,36 @@
-"""Server-side forhåndsvisning: renderer scener og film til stillbilleder (Pillow).
+"""Server-side preview & deterministic MP4 renderer for CelStudio (Pillow + NumPy + FFmpeg).
 
-Bruges af MCP-serveren og API'et, så en AI (eller du) kan SE resultatet uden browser.
-Er en forenklet Python-port af renderSceneObject i static/scene.js:
-multiplane-parallax, kamera, keyframes med easing/arc, bob, timed parenting,
-lag-synlighed, karakter-actionClips, klippe-bund og taleboble-lag.
-Ikke med: vand-refleksion/glow (kosmetik) og RIFE-mellemframes.
+Supports multiplane parallax, keyframes (easing + parabolic arc), steppedFps ("On 2s/3s"),
+loopPhaseOffset, timed parenting, focal-point camera zoom, Sunlit Spider-Verse grading,
+CMYK 808 misregistration, speed lines, comic bubbles/SFX, vector TIME cover, Easter egg toggling,
+match-cut transitions, and deterministic 30 fps H.264 MP4 rendering.
 """
 
+import hashlib
 import io
 import json
 import math
 import os
+import subprocess
+import numpy as np
+from PIL import Image, ImageDraw, ImageFilter
 
-from PIL import Image, ImageDraw, ImageFont
-
-_FONT_CANDIDATES = [
-    "/System/Library/Fonts/Supplemental/Comic Sans MS Bold.ttf",
-    "/System/Library/Fonts/Supplemental/Chalkboard.ttc",
-    "/System/Library/Fonts/Helvetica.ttc",
-    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-]
+from engine.spiderverse import (
+    PALETTE,
+    apply_cmyk_split,
+    apply_spiderverse_grade,
+    draw_comic_bubble,
+    draw_ink_speed_lines,
+    get_font,
+    render_time_cover_overlay,
+)
 
 
 def _font(size):
-    for p in _FONT_CANDIDATES:
-        if os.path.exists(p):
-            try:
-                return ImageFont.truetype(p, int(size))
-            except OSError:
-                pass
-    try:
-        return ImageFont.load_default(size=int(size))
-    except TypeError:
-        return ImageFont.load_default()
+    return get_font("comic", size)
 
 
-# ---------- Keyframes (spejler scene.js) ----------
+# ---------- Keyframes (mirrors scene.js) ----------
 def _ease(t, kind):
     if kind == "easeIn":
         return t * t
@@ -59,7 +54,7 @@ def eval_keyframes(kfs, t, defaults):
             raw = (t - a["t"]) / max(1, b["t"] - a["t"])
             u = _ease(raw, b.get("ease") or a.get("ease") or "easeInOut")
             out = {**defaults, "ease": b.get("ease", "easeInOut"), "arc": b.get("arc", 0)}
-            for k in ("x", "y", "scale", "rot", "zoom"):
+            for k in ("x", "y", "scale", "rot", "zoom", "focalX", "focalY"):
                 if k in a or k in b:
                     va = a.get(k, defaults.get(k, 0))
                     vb = b.get(k, defaults.get(k, 0))
@@ -71,13 +66,38 @@ def eval_keyframes(kfs, t, defaults):
     return dict(defaults)
 
 
+def quantize_stepped_time(t_ms: float, stepped_fps: float | None) -> float:
+    """Quantize layer time to e.g. 10-15 fps ('On 2s / On 3s') while camera remains 30 fps."""
+    if not stepped_fps or stepped_fps <= 0:
+        return float(t_ms)
+    step = 1000.0 / float(stepped_fps)
+    return math.floor(float(t_ms) / step) * step
+
+
+def resolve_scene_take(scene: dict) -> dict:
+    """Return an effective scene view merged with activeTake if `takes` is defined."""
+    takes = scene.get("takes")
+    if not isinstance(takes, dict) or not takes:
+        return scene
+    active_key = scene.get("activeTake") or "A"
+    take_data = takes.get(active_key) or next(iter(takes.values()), None)
+    if not isinstance(take_data, dict):
+        return scene
+    merged = dict(scene)
+    for k in ("camera", "layers", "fx", "styleMode", "durationMs"):
+        if k in take_data and take_data[k] is not None:
+            merged[k] = take_data[k]
+    return merged
+
+
 def _layer_base(layer, t, sc):
     W, H = sc.get("width", 1280), sc.get("height", 720)
     tr = eval_keyframes(layer.get("keyframes"), t, {"x": W / 2, "y": H / 2, "scale": 1, "rot": 0})
     by = brot = 0.0
     bob = layer.get("bob") or {}
     if float(bob.get("amp") or 0) > 0:
-        ph = (t / 1000.0) * float(bob.get("freq") or 1.6)
+        phase_off = float(layer.get("loopPhaseOffset") or 0) / 1000.0
+        ph = ((t / 1000.0) + phase_off) * (float(bob.get("freq") or 1.6))
         by = math.sin(ph) * float(bob["amp"])
         brot = math.cos(ph * 0.82) * float(bob.get("rotAmp") or float(bob["amp"]) * 0.22)
     return {"x": tr["x"], "y": tr["y"] + by, "scale": tr["scale"], "rot": (tr.get("rot") or 0) + brot}
@@ -100,13 +120,16 @@ def _layer_world(layer, t, sc, depth=0):
     rx = (own["x"] - p0["x"]) * d_scale
     ry = (own["y"] - p0["y"]) * d_scale
     c, s = math.cos(d_rot), math.sin(d_rot)
-    return {"x": pt["x"] + rx * c - ry * s, "y": pt["y"] + rx * s + ry * c,
-            "scale": own["scale"] * d_scale, "rot": own["rot"] + d_rot_deg}
+    return {
+        "x": pt["x"] + rx * c - ry * s,
+        "y": pt["y"] + rx * s + ry * c,
+        "scale": own["scale"] * d_scale,
+        "rot": own["rot"] + d_rot_deg,
+    }
 
 
-# ---------- Affine placering ----------
+# ---------- Affine placement ----------
 def _mul(a, b):
-    # a, b = (m00, m01, tx, m10, m11, ty); resultat = a·b
     return (
         a[0] * b[0] + a[1] * b[3], a[0] * b[1] + a[1] * b[4], a[0] * b[2] + a[1] * b[5] + a[2],
         a[3] * b[0] + a[4] * b[3], a[3] * b[1] + a[4] * b[4], a[3] * b[2] + a[4] * b[5] + a[5],
@@ -137,9 +160,8 @@ def _invert(m):
 
 
 def _paste(canvas, sprite, m, alpha=1.0):
-    """Tegn sprite (centreret om (0,0) i lokale koordinater via m) på canvas."""
     iw, ih = sprite.size
-    full = _mul(m, _translate(-iw / 2, -ih / 2))   # sprite-pixel -> canvas
+    full = _mul(m, _translate(-iw / 2, -ih / 2))
     inv = _invert(full)
     if inv is None:
         return
@@ -150,100 +172,106 @@ def _paste(canvas, sprite, m, alpha=1.0):
     canvas.alpha_composite(warped)
 
 
-# ---------- Taleboble ----------
-def _bubble_sprite(layer, t):
-    text = str(layer.get("text") or "Hej!")
-    style = layer.get("bubbleStyle") or "speech"
-    fs = int(layer.get("fontSize") or 34)
-    max_w = int(layer.get("maxWidth") or 420)
-    padx, pady = round(fs * 0.85), round(fs * 0.6)
-    bg = layer.get("bgColor") or {"shout": "#FDE047", "banner": "#C81E1E"}.get(style, "#FAF4E6")
-    fg = layer.get("textColor") or ("#FFFFFF" if style == "banner" else "#231B15")
-    stroke = layer.get("strokeColor") or "#231B15"
-    font = _font(fs)
-    probe = ImageDraw.Draw(Image.new("RGBA", (4, 4)))
-    lines = []
-    for para in text.replace("\r", "").split("\n"):
-        cur = ""
-        for w in para.split(" "):
-            test = (cur + " " + w) if cur else w
-            if probe.textlength(test, font=font) > max_w - padx * 2 and cur:
-                lines.append(cur)
-                cur = w
-            else:
-                cur = test
-        lines.append(cur)
-    lh = fs * 1.24
-    mlw = max([probe.textlength(l, font=font) for l in lines] + [40])
-    bw = min(max_w, max(120, mlw + padx * 2))
-    bh = max(fs * 1.9, len(lines) * lh + pady * 2)
-    pad = 60
-    img = Image.new("RGBA", (int(bw + pad * 2), int(bh + pad * 2)), (0, 0, 0, 0))
-    d = ImageDraw.Draw(img)
-    cx, cy = img.size[0] / 2, img.size[1] / 2
-    box = (cx - bw / 2, cy - bh / 2, cx + bw / 2, cy + bh / 2)
-    td = layer.get("tailDir") or ("none" if style == "banner" else "bl")
-    if style == "shout":
-        pts = []
-        for i in range(32):
-            ang = i / 32 * math.pi * 2
-            mult = 1.18 if i % 2 == 0 else 0.92
-            pts.append((cx + math.cos(ang) * bw * 0.56 * mult, cy + math.sin(ang) * bh * 0.62 * mult))
-        d.polygon(pts, fill=bg, outline=stroke, width=4)
-    else:
-        rad = 6 if style == "banner" else int(min(44 if style == "thought" else 28, bh * 0.45))
-        d.rounded_rectangle(box, radius=rad, fill=bg, outline=stroke, width=4)
-        sx = 1 if "r" in td else -1
-        sy = -1 if "t" in td else 1
-        if style == "speech" and td != "none":
-            tri = [(cx + sx * bw * 0.14, cy + sy * (bh * 0.5 - 2)), (cx + sx * bw * 0.38, cy + sy * (bh * 0.5 + 30)),
-                   (cx + sx * bw * 0.30, cy + sy * (bh * 0.5 - 2))]
-            d.polygon(tri, fill=bg)
-            d.line([tri[0], tri[1], tri[2]], fill=stroke, width=4)
-        if style == "thought" and td != "none":
-            for (ox, oy, r) in ((0.24, 14, 11), (0.34, 32, 6.5)):
-                px, py = cx + sx * bw * ox, cy + sy * (bh * 0.5 + oy)
-                d.ellipse((px - r, py - r, px + r, py + r), fill=bg, outline=stroke, width=3)
-    y0 = cy - (len(lines) - 1) * lh / 2
-    for i, ln in enumerate(lines):
-        d.text((cx, y0 + i * lh), ln, font=font, fill=fg, anchor="mm")
-    # pop-in
-    if layer.get("popAnim") is not False:
-        dt = t - float(layer.get("inMs") or 0)
-        if 0 <= dt < 240:
-            u = dt / 240
-            k = (u / 0.65) * 1.12 if u < 0.65 else 1.12 - ((u - 0.65) / 0.35) * 0.12
-            img = img.resize((max(1, int(img.size[0] * k)), max(1, int(img.size[1] * k))), Image.BILINEAR)
-    return img
+def _resolve_asset_path(root: str, scene_id: str, file_ref: str) -> str:
+    """Resolve either scene-local assets/ path or library/ relative path."""
+    if not file_ref:
+        return ""
+    if file_ref.startswith(("library/", "raw-media/")):
+        return os.path.join(root, file_ref)
+    cand = os.path.join(root, "scenes", scene_id, "assets", file_ref)
+    if os.path.exists(cand):
+        return cand
+    return os.path.join(root, "library", file_ref)
 
 
-# ---------- Scene-renderer ----------
+# ---------- Scene renderer ----------
 class SceneRenderer:
     def __init__(self, root, scene):
         self.root = root
-        self.sc = scene
+        self.raw_sc = scene
+        self.sc = resolve_scene_take(scene)
         self._img_cache = {}
+        self._graded_cache = {}
         self._act_cache = {}
+        self._video_cache = {}
 
-    def _img(self, path):
-        if path not in self._img_cache:
-            self._img_cache[path] = Image.open(path).convert("RGBA") if os.path.exists(path) else None
-        return self._img_cache[path]
+    def _img(self, path, spiderverse_filter=False):
+        if not path:
+            return None
+        key = (path, bool(spiderverse_filter))
+        if key not in self._img_cache:
+            if not os.path.exists(path):
+                self._img_cache[key] = None
+            else:
+                im = Image.open(path).convert("RGBA")
+                if spiderverse_filter:
+                    im = apply_spiderverse_grade(im, halftone=0.20, grain=0.04, warm_boost=1.08)
+                self._img_cache[key] = im
+        return self._img_cache[key]
 
-    def _action(self, char_id, action_id):
-        key = (char_id, action_id)
+    def _video_frames(self, path, fps=24, out_w=1080, out_h=1920):
+        if not path or not os.path.exists(path):
+            return []
+        fps = max(1, int(fps))
+        out_w = max(2, int(out_w))
+        out_h = max(2, int(out_h))
+        key = (path, fps, out_w, out_h)
+        if key in self._video_cache:
+            return self._video_cache[key]
+        st = os.stat(path)
+        sig = hashlib.sha1(f"{path}:{st.st_size}:{int(st.st_mtime)}:{fps}:{out_w}x{out_h}".encode()).hexdigest()[:12]
+        cache_dir = os.path.join(self.root, ".video_cache", f"{sig}_{out_w}x{out_h}_{fps}")
+        done_flag = os.path.join(cache_dir, ".done")
+        if not os.path.exists(done_flag):
+            os.makedirs(cache_dir, exist_ok=True)
+            for fn in os.listdir(cache_dir):
+                if fn.endswith(".jpg"):
+                    try:
+                        os.remove(os.path.join(cache_dir, fn))
+                    except OSError:
+                        pass
+            vf = f"fps={fps},scale={out_w}:{out_h}:force_original_aspect_ratio=increase,crop={out_w}:{out_h}"
+            cmd = [
+                "ffmpeg", "-y", "-v", "error", "-i", path,
+                "-vf", vf, "-q:v", "2", os.path.join(cache_dir, "frame_%05d.jpg"),
+            ]
+            subprocess.run(cmd, check=True)
+            open(done_flag, "w").write("ok")
+        frames = [
+            os.path.join(cache_dir, fn)
+            for fn in sorted(os.listdir(cache_dir))
+            if fn.startswith("frame_") and fn.endswith(".jpg")
+        ]
+        self._video_cache[key] = frames
+        return frames
+
+    def _action(self, char_id, action_id, use_rife=True):
+        key = (char_id, action_id, bool(use_rife))
         if key not in self._act_cache:
-            p = os.path.join(self.root, "library", char_id, "actions", action_id, "action.json")
-            self._act_cache[key] = json.load(open(p)) if os.path.exists(p) else None
+            adir = os.path.join(self.root, "library", char_id, "actions", action_id)
+            p = os.path.join(adir, "action.json")
+            if not os.path.exists(p):
+                self._act_cache[key] = None
+            else:
+                adata = json.load(open(p, encoding="utf-8"))
+                mp = os.path.join(adir, "frames_rife", "manifest.json")
+                if use_rife and os.path.exists(mp):
+                    try:
+                        mf = json.load(open(mp, encoding="utf-8"))
+                        if mf.get("frames"):
+                            adata = {**adata, "frames": mf["frames"], "_usesRife": True}
+                    except Exception:
+                        pass
+                self._act_cache[key] = adata
         return self._act_cache[key]
 
     @staticmethod
-    def _pick_frame(adata, local_ms, speed, loop):
+    def _pick_frame(adata, local_ms, speed, loop, phase_offset_ms=0.0):
         frames = [f for f in adata.get("frames", []) if f.get("enabled", True) is not False]
         if not frames:
             return None
         total = sum(float(f.get("durationMs") or 100) for f in frames)
-        ms = max(0.0, local_ms * float(speed or 1))
+        ms = max(0.0, (local_ms + float(phase_offset_ms or 0)) * float(speed or 1))
         ms = ms % total if loop and total > 0 else min(ms, max(0, total - 1))
         acc = 0.0
         for f in frames:
@@ -252,59 +280,158 @@ class SceneRenderer:
                 return f
         return frames[-1]
 
-    def render(self, t, out_w=None, use_camera=True):
+    def render(self, t, out_w=None, use_camera=True, show_easter_eggs=True):
         sc = self.sc
         W, H = int(sc.get("width", 1280)), int(sc.get("height", 720))
         out_w = out_w or W
         k = out_w / W
-        canvas = Image.new("RGBA", (int(W * k), int(H * k)), (13, 21, 34, 255))
-        cam = eval_keyframes((sc.get("camera") or {}).get("keyframes"), t, {"x": 0, "y": 0, "zoom": 1.0}) \
-            if use_camera else {"x": 0, "y": 0, "zoom": 1.0}
+        out_h = max(1, int(round(H * k)))
+        style_mode = sc.get("styleMode", "spiderverse" if sc.get("aspect") == "9:16" else "classic")
+        is_realism = style_mode == "realism"
+
+        bg_rgba = (24, 24, 28, 255) if is_realism else ((255, 246, 229, 255) if style_mode == "spiderverse" else (13, 21, 34, 255))
+        canvas = Image.new("RGBA", (int(round(W * k)), out_h), bg_rgba)
+
+        cam_cfg = sc.get("camera") or {}
+        cam = eval_keyframes(
+            cam_cfg.get("keyframes"),
+            t,
+            {"x": 0, "y": 0, "zoom": 1.0, "focalX": cam_cfg.get("focalX", 0.5), "focalY": cam_cfg.get("focalY", 0.5)},
+        ) if use_camera else {"x": 0, "y": 0, "zoom": 1.0, "focalX": 0.5, "focalY": 0.5}
+
+        fx = sc.get("fx") or {}
+        bass_pulse_amt = 0.0
+        shake_dx = shake_dy = 0.0
+        cmyk_offset = 0
+        speed_lines_amt = 0.0
+
+        if not is_realism and use_camera:
+            # Beat-synced bass pulse (decaying bounce on beat hits)
+            bp = float(fx.get("bassPulse") or 0)
+            beat_hits = fx.get("beatHitMs") or fx.get("cmykHitMs") or []
+            if bp > 0 and beat_hits:
+                for hb in beat_hits:
+                    dt = t - float(hb)
+                    if 0 <= dt < 200:
+                        bass_pulse_amt = max(bass_pulse_amt, bp * (1.0 - dt / 200.0))
+            # 3-frame CMYK misregistration (~100ms window around hit)
+            for hb in fx.get("cmykHitMs") or []:
+                dt = t - float(hb)
+                if 0 <= dt < 105:
+                    cmyk_offset = int(round(12 * (1.0 - dt / 105.0)))
+                    break
+            # Camera shake hits
+            for sh in fx.get("shakeHits") or []:
+                dt = t - float(sh.get("t", -999))
+                dur = float(sh.get("durationMs", 220))
+                if 0 <= dt < dur:
+                    amp = float(sh.get("amp", 14)) * (1.0 - dt / dur)
+                    shake_dx += math.sin(dt * 0.27) * amp
+                    shake_dy += math.cos(dt * 0.34) * amp * 0.75
+            speed_lines_amt = float(fx.get("speedLines") or 0)
+
+        piv_x = W * float(cam.get("focalX", 0.5))
+        piv_y = H * float(cam.get("focalY", 0.5))
+
+        # Draw speed lines BEFORE vectorOverlay so TIME cover typography stays razor-sharp!
+        speed_lines_drawn = False
         for layer in sc.get("layers", []):
             if layer.get("visible") is False:
+                continue
+            if not show_easter_eggs and layer.get("role") == "easterEgg":
                 continue
             if layer.get("inMs") is not None and t < float(layer["inMs"]):
                 continue
             if layer.get("outMs") is not None and t > float(layer["outMs"]):
                 continue
+
+            if not is_realism and not speed_lines_drawn and speed_lines_amt > 0.01 and layer.get("type") == "vectorOverlay":
+                step_seed = int(quantize_stepped_time(t, 12) // 80)
+                canvas = draw_ink_speed_lines(
+                    canvas,
+                    intensity=speed_lines_amt,
+                    seed=step_seed,
+                    focal_x=float(cam.get("focalX", 0.5)),
+                    focal_y=float(cam.get("focalY", 0.5)),
+                )
+                speed_lines_drawn = True
+
+            stepped = layer.get("steppedFps")
+            t_layer = quantize_stepped_time(t, stepped) if (stepped and not is_realism) else float(t)
+
             p = float(layer.get("parallax", 1.0))
-            tr = _layer_world(layer, t, sc)
-            z = 1 + (cam["zoom"] - 1) * (0.45 + 0.55 * p)
+            tr = _layer_world(layer, t_layer, sc)
+            eff_zoom = float(cam["zoom"]) + bass_pulse_amt * (0.4 + 0.6 * p)
+            z = 1.0 + (eff_zoom - 1.0) * (0.45 + 0.55 * p)
+
             m = _scale(k, k)
-            m = _mul(m, _translate(W / 2, H / 2))
+            m = _mul(m, _translate(piv_x + shake_dx * p, piv_y + shake_dy * p))
             m = _mul(m, _scale(z, z))
-            m = _mul(m, _translate(-W / 2 - cam["x"] * p, -H / 2 - cam["y"] * p))
+            m = _mul(m, _translate(-piv_x - cam["x"] * p, -piv_y - cam["y"] * p))
             m = _mul(m, _translate(tr["x"], tr["y"]))
             m = _mul(m, _rotate(tr.get("rot") or 0))
             m = _mul(m, _scale((-1 if layer.get("flipX") else 1) * tr["scale"], tr["scale"]))
+
             opacity = float(layer.get("opacity", 1.0))
             typ = layer.get("type")
+
             if typ == "bubble":
-                _paste(canvas, _bubble_sprite(layer, t), m, opacity)
+                # Keep bubbles sharp & crisp regardless of realism drop unless hidden
+                sprite = draw_comic_bubble(layer, t)
+                _paste(canvas, sprite, m, opacity)
+            elif typ == "vectorOverlay":
+                preset = layer.get("preset", "time_cover")
+                if preset == "time_cover":
+                    ov = render_time_cover_overlay(W, H, t, layer.get("config"))
+                    if abs(k - 1.0) > 0.01:
+                        ov = ov.resize(canvas.size, Image.Resampling.BILINEAR)
+                    canvas.alpha_composite(ov)
             elif typ == "image":
-                im = self._img(os.path.join(self.root, "scenes", sc["id"], "assets", layer.get("file", "")))
+                use_sv_filter = (not is_realism) and (layer.get("photoFilter") == "spiderverse")
+                fp = _resolve_asset_path(self.root, sc["id"], layer.get("file", ""))
+                im = self._img(fp, spiderverse_filter=use_sv_filter)
                 if im is not None:
                     cb = float(layer.get("clipBottom") or 0)
                     if cb > 0:
-                        # PIL transform er centreret; behold centrering ved at beskære og flytte op
                         vis_h = int(im.size[1] * (1 - cb))
                         crop = im.crop((0, 0, im.size[0], vis_h))
                         shift = _translate(0, -(im.size[1] - vis_h) / 2)
                         _paste(canvas, crop, _mul(m, shift), opacity)
                     else:
                         _paste(canvas, im, m, opacity)
+            elif typ == "video":
+                fp = _resolve_asset_path(self.root, sc["id"], layer.get("file", ""))
+                vfps = int(layer.get("videoFps") or sc.get("fps") or 24)
+                tw = int(layer.get("targetW") or W)
+                th = int(layer.get("targetH") or H)
+                vframes = self._video_frames(fp, fps=vfps, out_w=tw, out_h=th)
+                if vframes:
+                    trim_ms = float(layer.get("trimStartMs") or 0.0)
+                    rate = float(layer.get("playbackRate") or 1.0)
+                    vloop = bool(layer.get("loop", True))
+                    in_off = float(layer.get("inMs") or 0.0)
+                    v_local = max(0.0, t_layer - in_off + trim_ms) * rate
+                    f_idx = int(round(v_local / 1000.0 * vfps))
+                    f_idx = (f_idx % len(vframes)) if vloop else min(f_idx, len(vframes) - 1)
+                    im = Image.open(vframes[f_idx]).convert("RGBA")
+                    if (not is_realism) and (layer.get("photoFilter") == "spiderverse"):
+                        im = apply_spiderverse_grade(im, halftone=0.20, grain=0.04, warm_boost=1.08)
+                    _paste(canvas, im, m, opacity)
             elif typ == "character":
                 clips = layer.get("actionClips") or []
-                active = next((c for c in clips if c["startMs"] <= t <= c["endMs"]), clips[-1] if clips else None)
+                active = next((c for c in clips if c["startMs"] <= t_layer <= c["endMs"]), clips[-1] if clips else None)
                 if not active:
                     continue
-                adata = self._action(layer.get("charId"), active["actionId"])
+                adata = self._action(layer.get("charId"), active["actionId"], use_rife=bool(active.get("useRife", True)))
                 if not adata:
                     continue
-                f = self._pick_frame(adata, t - active["startMs"], active.get("speed"), active.get("loop"))
+                phase_off = float(layer.get("loopPhaseOffset") or active.get("loopPhaseOffset") or 0)
+                f = self._pick_frame(adata, t_layer - active["startMs"], active.get("speed"), active.get("loop"), phase_off)
                 if not f:
                     continue
-                fp = os.path.join(self.root, "library", layer["charId"], "actions", active["actionId"], "frames", f["file"])
+                sub_dir = "frames_rife" if f.get("rifeFile") else "frames"
+                fname = f.get("rifeFile") or f["file"]
+                fp = os.path.join(self.root, "library", layer["charId"], "actions", active["actionId"], sub_dir, fname)
                 im = self._img(fp)
                 if im is None:
                     continue
@@ -313,16 +440,408 @@ class SceneRenderer:
                 fm = _translate(float(f.get("offsetX") or 0), float(f.get("offsetY") or 0))
                 fm = _mul(fm, _rotate(float(f.get("rotation") or 0)))
                 fm = _mul(fm, _scale(float(f.get("scale") or 1), float(f.get("scale") or 1)))
-                # frame-canvas: (0,0)=top-left; ankerpunkt = (fw/2, gy)
                 fm = _mul(fm, _translate(0, fh / 2 - gy))
                 if im.size != (fw, fh):
-                    im = im.resize((fw, fh), Image.LANCZOS)
+                    im = im.resize((fw, fh), Image.Resampling.LANCZOS)
                 _paste(canvas, im, _mul(m, fm), opacity)
+
+        # Post-composite Spider-Verse FX (stripped completely in realism mode)
+        if not is_realism:
+            if not speed_lines_drawn and speed_lines_amt > 0.01:
+                step_seed = int(quantize_stepped_time(t, 12) // 80)
+                canvas = draw_ink_speed_lines(
+                    canvas,
+                    intensity=speed_lines_amt,
+                    seed=step_seed,
+                    focal_x=float(cam.get("focalX", 0.5)),
+                    focal_y=float(cam.get("focalY", 0.5)),
+                )
+            if cmyk_offset > 0:
+                canvas = apply_cmyk_split(canvas, offset_px=max(3, int(round(cmyk_offset * k))))
+
         return canvas.convert("RGB")
 
 
-def render_scene_frame(root, scene, t_ms, width=640):
-    return SceneRenderer(root, scene).render(float(t_ms), out_w=int(width))
+# ---------- Match-Cut Transitions ----------
+def render_transition_frame(
+    img_a: Image.Image,
+    img_b: Image.Image,
+    trans_type: str,
+    u: float,
+    W: int,
+    H: int,
+) -> Image.Image:
+    """Render code-driven match-cut & classic transitions at progress u in [0, 1]."""
+    u = max(0.0, min(1.0, float(u)))
+    ease_u = 2 * u * u if u < 0.5 else 1 - ((-2 * u + 2) ** 2) / 2
+
+    if trans_type == "cut":
+        return img_b
+
+    if trans_type == "fade":
+        return Image.blend(img_a, img_b, ease_u)
+
+    if trans_type == "fadeBlack":
+        black = Image.new("RGB", (W, H), (0, 0, 0))
+        if ease_u < 0.5:
+            return Image.blend(img_a, black, ease_u * 2)
+        return Image.blend(black, img_b, (ease_u - 0.5) * 2)
+
+    if trans_type == "wipeLeft":
+        split_x = int(round(W * (1.0 - ease_u)))
+        out = img_a.copy()
+        out.paste(img_b.crop((split_x, 0, W, H)), (split_x, 0))
+        d = ImageDraw.Draw(out)
+        d.line([(split_x, 0), (split_x, H)], fill=(20, 20, 24), width=8)
+        return out
+
+    if trans_type == "iris":
+        max_r = math.hypot(W / 2, H / 2) * 1.05
+        r = max_r * ease_u
+        mask = Image.new("L", (W, H), 0)
+        md = ImageDraw.Draw(mask)
+        md.ellipse((W / 2 - r, H / 2 - r, W / 2 + r, H / 2 + r), fill=255)
+        out = Image.composite(img_b, img_a, mask)
+        d = ImageDraw.Draw(out)
+        d.ellipse((W / 2 - r, H / 2 - r, W / 2 + r, H / 2 + r), outline=(20, 20, 24), width=8)
+        return out
+
+    if trans_type == "whip-pan":
+        # Fast lateral pan with horizontal smear blur peak in the middle
+        dx = int(round(W * ease_u))
+        out = Image.new("RGB", (W, H), (255, 246, 229))
+        out.paste(img_a, (-dx, 0))
+        out.paste(img_b, (W - dx, 0))
+        blur_r = math.sin(u * math.pi) * 6.0
+        if blur_r > 1.0:
+            out = out.filter(ImageFilter.BoxBlur(blur_r))
+        return out
+
+    if trans_type == "object-drop-cut":
+        # Incoming scene slams straight down behind a bold comic falling-disc motion streak
+        out = img_a.copy()
+        if u < 0.72:
+            drop_u = (u / 0.72) ** 2
+            y_off = int(round(-H + H * drop_u))
+            out.paste(img_b, (0, y_off))
+            d = ImageDraw.Draw(out)
+            seam_y = y_off + H
+            if 0 <= seam_y < H:
+                d.rectangle((0, max(0, seam_y - 14), W, min(H, seam_y + 6)), fill=(20, 20, 24))
+                # Sweeping falling lid/plate silhouette at the cut line
+                pw, ph = int(W * 0.44), int(H * 0.032)
+                d.rectangle((W // 2 - pw // 2, max(0, seam_y - 120), W // 2 + pw // 2, seam_y), fill=(255, 216, 77))
+                d.ellipse((W // 2 - pw // 2, seam_y - ph, W // 2 + pw // 2, seam_y + ph), fill=(20, 20, 24), outline=(255, 246, 229), width=6)
+        else:
+            imp_u = (u - 0.72) / 0.28
+            shake_y = int(round(math.sin(imp_u * math.pi * 3) * 22 * (1.0 - imp_u)))
+            out.paste(img_b, (0, shake_y))
+        return out
+
+    if trans_type == "zoom-through":
+        if u < 0.5:
+            z = 1.0 + (u * 2.0) ** 2 * 1.1
+            cw, ch = max(4, int(W / z)), max(4, int(H / z))
+            x0, y0 = (W - cw) // 2, (H - ch) // 2
+            res = img_a.crop((x0, y0, x0 + cw, y0 + ch)).resize((W, H), Image.Resampling.BILINEAR)
+            if u > 0.3:
+                return Image.blend(res, img_b, (u - 0.3) / 0.2 * 0.35)
+            return res
+        z = 1.45 - ((u - 0.5) * 2.0) * 0.45
+        cw, ch = max(4, int(W / z)), max(4, int(H / z))
+        x0, y0 = (W - cw) // 2, (H - ch) // 2
+        return img_b.crop((x0, y0, x0 + cw, y0 + ch)).resize((W, H), Image.Resampling.BILINEAR)
+
+    if trans_type == "comic-slash":
+        # Crisp diagonal Spider-Verse yellow/ink blade wipe across frame
+        mask = Image.new("L", (W, H), 0)
+        md = ImageDraw.Draw(mask)
+        sweep = -0.35 + ease_u * 1.7
+        x_top = int(round(W * sweep))
+        x_bot = int(round(W * (sweep - 0.35)))
+        md.polygon([(0, 0), (x_top, 0), (x_bot, H), (0, H)], fill=255)
+        out = Image.composite(img_b, img_a, mask)
+        if 0.04 < ease_u < 0.96:
+            d = ImageDraw.Draw(out)
+            d.line([(x_top, 0), (x_bot, H)], fill=(255, 216, 77), width=26)
+            d.line([(x_top - 12, 0), (x_bot - 12, H)], fill=(20, 20, 24), width=8)
+            d.line([(x_top + 12, 0), (x_bot + 12, H)], fill=(56, 217, 245), width=6)
+        return out
+
+    if trans_type == "smoke-wipe":
+        # Billowing comic ink & cream smoke cloud sweeping from bottom/center across frame
+        mask = Image.new("L", (W, H), 0)
+        md = ImageDraw.Draw(mask)
+        sweep_y = H * (1.15 - ease_u * 1.45)
+        for idx in range(9):
+            cx = (idx / 8.0) * W
+            rad = (0.28 + 0.16 * math.sin(idx * 1.7 + u * 5)) * W * (0.4 + ease_u * 1.35)
+            cy = sweep_y + math.sin(idx * 2.1) * H * 0.09
+            md.ellipse((cx - rad, cy - rad, cx + rad, cy + rad), fill=255)
+        if ease_u > 0.85:
+            md.rectangle((0, 0, W, H), fill=255)
+        out = Image.composite(img_b, img_a, mask)
+        # Draw crisp comic smoke puff outline along the leading wave
+        if 0.08 < ease_u < 0.88:
+            d = ImageDraw.Draw(out)
+            for idx in range(9):
+                cx = (idx / 8.0) * W
+                rad = (0.28 + 0.16 * math.sin(idx * 1.7 + u * 5)) * W * (0.4 + ease_u * 1.35)
+                cy = sweep_y + math.sin(idx * 2.1) * H * 0.09
+                d.arc((cx - rad, cy - rad, cx + rad, cy + rad), start=190, end=350, fill=(20, 20, 24), width=6)
+        return out
+
+    if trans_type == "snap-zoom":
+        if u < 0.5:
+            z = 1.0 + (u * 2.0) * 0.55
+            cw, ch = int(W / z), int(H / z)
+            x0, y0 = (W - cw) // 2, (H - ch) // 2
+            return img_a.crop((x0, y0, x0 + cw, y0 + ch)).resize((W, H), Image.Resampling.BILINEAR)
+        z = 1.25 - ((u - 0.5) * 2.0) * 0.25
+        cw, ch = int(W / z), int(H / z)
+        x0, y0 = (W - cw) // 2, (H - ch) // 2
+        return img_b.crop((x0, y0, x0 + cw, y0 + ch)).resize((W, H), Image.Resampling.BILINEAR)
+
+    if trans_type == "beat-flash":
+        flash_col = Image.new("RGB", (W, H), (255, 216, 77))
+        if u < 0.35:
+            return Image.blend(img_a, flash_col, u / 0.35)
+        return Image.blend(flash_col, img_b, (u - 0.35) / 0.65)
+
+    if trans_type == "mango-pan-drop":
+        # Track upward with mango in img_a, then slam downward into close-up of descending copper pan in img_b
+        if u < 0.36:
+            p = u / 0.36
+            z = 1.0 + p * 0.28
+            cw, ch = max(4, int(W / z)), max(4, int(H / z))
+            x0 = (W - cw) // 2
+            y0 = max(0, int((H - ch) * (0.35 * (1.0 - p))))
+            return img_a.crop((x0, y0, x0 + cw, y0 + ch)).resize((W, H), Image.Resampling.BILINEAR)
+        p = (u - 0.36) / 0.64
+        ease_p = 1.0 - (1.0 - p) ** 2
+        z_b = 1.38 - 0.38 * ease_p
+        cw, ch = max(4, int(W / z_b)), max(4, int(H / z_b))
+        # Target upper-left copper pan zone in Dinner, relaxing back to full center
+        x0 = int(max(0, min(W - cw, (W - cw) * 0.22 * (1.0 - ease_p) + (W - cw) * 0.5 * ease_p)))
+        y0 = int(max(0, min(H - ch, (H - ch) * 0.26 * (1.0 - ease_p) + (H - ch) * 0.5 * ease_p)))
+        zoomed_b = img_b.crop((x0, y0, x0 + cw, y0 + ch)).resize((W, H), Image.Resampling.BILINEAR)
+        if p < 0.55:
+            drop_u = (p / 0.55) ** 2
+            y_slide = int(round(-H + H * drop_u))
+            out = img_a.copy()
+            out.paste(zoomed_b, (0, y_slide))
+            seam = y_slide + H
+            if 0 <= seam < H:
+                d = ImageDraw.Draw(out)
+                d.rectangle((0, max(0, seam - 12), W, min(H, seam + 6)), fill=(20, 20, 24))
+                # Glowing orange mango / copper-pan rim silhouette leading the downward wipe
+                d.ellipse((int(W * 0.26), max(0, seam - 34), int(W * 0.74), min(H, seam + 22)), fill=(255, 140, 36), outline=(20, 20, 24), width=5)
+            return out
+        return zoomed_b
+
+    if trans_type == "glint-lightning-cut":
+        # Bright glint flash from pot-lid/pan on img_a -> jagged electric cyan/yellow lightning bolt wiping into PureGym img_b
+        out = img_a.copy()
+        if u < 0.28:
+            p = u / 0.28
+            d = ImageDraw.Draw(out, "RGBA")
+            gx, gy = int(W * 0.28), int(H * 0.34)
+            r = int(20 + 180 * p)
+            d.polygon([(gx - r * 2, gy), (gx, gy - r // 3), (gx + r * 2, gy), (gx, gy + r // 3)], fill=(255, 250, 210, int(235 * p)))
+            d.polygon([(gx, gy - r * 2), (gx + r // 3, gy), (gx, gy + r * 2), (gx - r // 3, gy)], fill=(255, 250, 210, int(235 * p)))
+            return out.convert("RGB")
+        p = (u - 0.28) / 0.72
+        sweep = min(1.0, p * 1.15)
+        zig = [
+            (int(W * (0.28 + 0.55 * sweep)), 0),
+            (int(W * (0.14 + 0.72 * sweep)), int(H * 0.28)),
+            (int(W * (0.42 + 0.55 * sweep)), int(H * 0.52)),
+            (int(W * (0.18 + 0.75 * sweep)), int(H * 0.78)),
+            (int(W * (0.36 + 0.65 * sweep)), H),
+        ]
+        mask = Image.new("L", (W, H), 0)
+        md = ImageDraw.Draw(mask)
+        if sweep > 0.92:
+            md.rectangle((0, 0, W, H), fill=255)
+        else:
+            md.polygon([(0, 0), *zig, (0, H)], fill=255)
+        res = Image.composite(img_b, img_a, mask)
+        if 0.05 < sweep < 0.94:
+            d = ImageDraw.Draw(res)
+            d.line(zig, fill=(56, 217, 245), width=26)
+            d.line(zig, fill=(255, 246, 229), width=10)
+        return res
+
+    if trans_type == "brow-match-zoom":
+        # Tight close-up match cut from furrowed brow (PureGym) -> thoughtful brow (Book Club) -> smooth pull-back
+        if u < 0.45:
+            p = (u / 0.45) ** 1.6
+            z = 1.0 + 0.68 * p
+            cw, ch = max(4, int(W / z)), max(4, int(H / z))
+            x0, y0 = (W - cw) // 2, max(0, int((H - ch) * 0.28))
+            return img_a.crop((x0, y0, x0 + cw, y0 + ch)).resize((W, H), Image.Resampling.BILINEAR)
+        if u < 0.62:
+            b_u = (u - 0.45) / 0.17
+            za, zb = 1.68, 1.55
+            cwa, cha = max(4, int(W / za)), max(4, int(H / za))
+            cwb, chb = max(4, int(W / zb)), max(4, int(H / zb))
+            crop_a = img_a.crop(((W - cwa) // 2, max(0, int((H - cha) * 0.28)), (W + cwa) // 2, max(0, int((H - cha) * 0.28)) + cha)).resize((W, H), Image.Resampling.BILINEAR)
+            xb = max(0, int((W - cwb) * 0.68))
+            yb = max(0, int((H - chb) * 0.34))
+            crop_b = img_b.crop((xb, yb, xb + cwb, yb + chb)).resize((W, H), Image.Resampling.BILINEAR)
+            return Image.blend(crop_a, crop_b, b_u)
+        p = (u - 0.62) / 0.38
+        ease_p = 1.0 - (1.0 - p) ** 2
+        z = 1.55 - 0.55 * ease_p
+        cw, ch = max(4, int(W / z)), max(4, int(H / z))
+        x0 = max(0, int((W - cw) * (0.68 * (1.0 - ease_p) + 0.5 * ease_p)))
+        y0 = max(0, int((H - ch) * (0.34 * (1.0 - ease_p) + 0.5 * ease_p)))
+        return img_b.crop((x0, y0, x0 + cw, y0 + ch)).resize((W, H), Image.Resampling.BILINEAR)
+
+    return img_b
+
+
+def render_film_mp4(
+    root: str,
+    film: dict,
+    out_mp4_path: str,
+    scene_id: str | None = None,
+    show_easter_eggs: bool = True,
+) -> dict:
+    """Deterministic 30 fps frame-by-frame render directly into FFmpeg H.264 MP4."""
+    W = int(film.get("width") or 1080)
+    H = int(film.get("height") or 1920)
+    fps = int(film.get("fps") or 30)
+
+    clips = list(film.get("clips") or [])
+    if scene_id:
+        match = [c for c in clips if c.get("sceneId") == scene_id]
+        if match:
+            clips = [match[0]]
+        else:
+            clips = [{"id": "quick", "sceneId": scene_id, "durationMs": None, "transition": "cut", "transitionMs": 0}]
+
+    if not clips:
+        raise ValueError("No clips to render")
+
+    renderers: dict[str, SceneRenderer] = {}
+    resolved_clips = []
+    for cl in clips:
+        sid = cl.get("sceneId")
+        sp = os.path.join(root, "scenes", sid, "scene.json")
+        if not os.path.exists(sp):
+            raise FileNotFoundError(f"Scene not found: {sid}")
+        sc = json.load(open(sp, encoding="utf-8"))
+        if sid not in renderers:
+            renderers[sid] = SceneRenderer(root, sc)
+        dur_ms = int(cl.get("durationMs") or resolve_scene_take(sc).get("durationMs") or 5000)
+        resolved_clips.append({
+            **cl,
+            "scene": sc,
+            "durationMs": dur_ms,
+        })
+
+    total_ms = sum(c["durationMs"] for c in resolved_clips)
+    total_frames = max(1, int(round((total_ms / 1000.0) * fps)))
+
+    # Optional audio muxing (respects muteOnExport + audioCutMs for hard silence cut)
+    aud = film.get("audio") or {}
+    audio_path = None
+    if not scene_id and not aud.get("muteOnExport", True) and aud.get("file"):
+        cand = os.path.join(root, "films", film["id"], "audio", os.path.basename(aud["file"]))
+        if not os.path.exists(cand):
+            cand2 = os.path.join(root, aud["file"])
+            if os.path.exists(cand2):
+                cand = cand2
+        if os.path.exists(cand):
+            audio_path = cand
+
+    os.makedirs(os.path.dirname(os.path.abspath(out_mp4_path)), exist_ok=True)
+    cmd = [
+        "ffmpeg", "-y", "-v", "error",
+        "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", str(fps), "-i", "pipe:0",
+    ]
+    if audio_path:
+        off_ms = float(aud.get("offsetMs") or 0)
+        if off_ms > 0:
+            cmd += ["-ss", f"{off_ms / 1000.0:.3f}"]
+        cmd += ["-i", audio_path]
+        total_s = total_ms / 1000.0
+        vol = float(aud.get("volume", 1.0))
+        cut_ms = aud.get("audioCutMs")
+        if cut_ms:
+            cut_s = float(cut_ms) / 1000.0
+            af = f"volume={vol:.3f},atrim=end={cut_s:.3f},asetpts=PTS-STARTPTS,apad=whole_dur={total_s:.3f}"
+        else:
+            af = f"volume={vol:.3f},apad=whole_dur={total_s:.3f}"
+        cmd += ["-af", af, "-t", f"{total_s:.3f}", "-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-b:a", "192k", "-shortest"]
+    else:
+        cmd += ["-an"]
+
+    cmd += [
+        "-c:v", "libx264", "-preset", "medium", "-crf", "18",
+        "-pix_fmt", "yuv420p", "-movflags", "+faststart", out_mp4_path,
+    ]
+
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert proc.stdin is not None
+
+    # Precompute clip start times
+    clip_spans = []
+    acc = 0
+    for idx, cl in enumerate(resolved_clips):
+        clip_spans.append((idx, acc, acc + cl["durationMs"], cl))
+        acc += cl["durationMs"]
+
+    for fidx in range(total_frames):
+        t_ms = (fidx * 1000.0) / fps
+        cur_span = clip_spans[-1]
+        for sp in clip_spans:
+            if t_ms < sp[2]:
+                cur_span = sp
+                break
+        idx, start_ms, _, cl = cur_span
+        local_ms = max(0.0, t_ms - start_ms)
+        trans = cl.get("transition", "cut") if idx > 0 else "cut"
+        trans_ms = 0 if trans == "cut" else min(cl["durationMs"] * 0.6, float(cl.get("transitionMs") or 420))
+
+        cur_r = renderers[cl["sceneId"]]
+        if trans != "cut" and trans_ms > 0 and local_ms < trans_ms:
+            prev_cl = resolved_clips[idx - 1]
+            prev_r = renderers[prev_cl["sceneId"]]
+            prev_end_t = min(float(prev_cl["scene"].get("durationMs") or prev_cl["durationMs"]), float(prev_cl["durationMs"]))
+            img_a = prev_r.render(prev_end_t, out_w=W, use_camera=True, show_easter_eggs=show_easter_eggs)
+            img_b = cur_r.render(local_ms, out_w=W, use_camera=True, show_easter_eggs=show_easter_eggs)
+            frame_rgb = render_transition_frame(img_a, img_b, trans, local_ms / trans_ms, W, H)
+        else:
+            sc_dur = float(cur_r.sc.get("durationMs") or cl["durationMs"])
+            sample_t = min(sc_dur, local_ms) if sc_dur > 0 else local_ms
+            frame_rgb = cur_r.render(sample_t, out_w=W, use_camera=True, show_easter_eggs=show_easter_eggs)
+
+        if frame_rgb.size != (W, H):
+            frame_rgb = frame_rgb.resize((W, H), Image.Resampling.BILINEAR)
+        proc.stdin.write(frame_rgb.tobytes())
+
+    proc.stdin.close()
+    stderr = proc.stderr.read().decode("utf-8", "ignore") if proc.stderr else ""
+    rc = proc.wait(timeout=180)
+    if rc != 0 or not os.path.exists(out_mp4_path):
+        raise RuntimeError(f"ffmpeg render failed (exit {rc}): {stderr[-300:]}")
+
+    return {
+        "ok": True,
+        "path": out_mp4_path,
+        "width": W,
+        "height": H,
+        "fps": fps,
+        "frames": total_frames,
+        "durationMs": total_ms,
+        "sizeBytes": os.path.getsize(out_mp4_path),
+    }
+
+
+def render_scene_frame(root, scene, t_ms, width=640, show_easter_eggs=True):
+    return SceneRenderer(root, scene).render(float(t_ms), out_w=int(width), show_easter_eggs=show_easter_eggs)
 
 
 def _label(img, text):
@@ -334,8 +853,7 @@ def _label(img, text):
 
 
 def scene_contact_sheet(root, scene, n=8, width=1600, cols=4):
-    """n jævnt fordelte billeder over scenens varighed, i et gitter med tidsstempel."""
-    dur = float(scene.get("durationMs") or 5000)
+    dur = float(resolve_scene_take(scene).get("durationMs") or 5000)
     n = max(1, min(int(n), 24))
     cols = max(1, min(cols, n))
     rows = math.ceil(n / cols)
@@ -355,18 +873,17 @@ def scene_contact_sheet(root, scene, n=8, width=1600, cols=4):
 
 
 def film_contact_sheet(root, film, per_clip=3, width=1600, cols=6):
-    """Storyboard: per_clip billeder pr. klip (start/midt/slut) med klip-nummer og overgang."""
     cells = []
     for ci, clip in enumerate(film.get("clips", []), 1):
         sp = os.path.join(root, "scenes", clip.get("sceneId", ""), "scene.json")
         if not os.path.exists(sp):
             continue
-        sc = json.load(open(sp))
+        sc = json.load(open(sp, encoding="utf-8"))
         r = SceneRenderer(root, sc)
         dur = float(clip.get("durationMs") or sc.get("durationMs") or 3000)
         for j in range(per_clip):
             t = dur * j / max(1, per_clip - 1)
-            cells.append((r, t, f"Klip {ci} · {t/1000:.1f}s" + (f" → {clip.get('transition')}" if j == per_clip - 1 else "")))
+            cells.append((r, t, f"Clip {ci} · {t/1000:.1f}s" + (f" -> {clip.get('transition')}" if j == per_clip - 1 else "")))
     if not cells:
         return Image.new("RGB", (400, 100), (20, 18, 15))
     cols = max(1, min(cols, len(cells)))
@@ -385,12 +902,11 @@ def film_contact_sheet(root, film, per_clip=3, width=1600, cols=6):
 
 
 def action_contact_sheet(root, char_id, action_id, width=1600, cols=6):
-    """Kontaktark over alle frames i en karakterhandling med frame-nr., label og ms."""
     adir = os.path.join(root, "library", char_id, "actions", action_id)
     ajson = os.path.join(adir, "action.json")
     if not os.path.exists(ajson):
         return Image.new("RGB", (400, 100), (20, 18, 15))
-    action = json.load(open(ajson))
+    action = json.load(open(ajson, encoding="utf-8"))
     frames = [f for f in action.get("frames", []) if f.get("enabled", True) is not False]
     if not frames:
         return Image.new("RGB", (400, 100), (20, 18, 15))
@@ -404,7 +920,7 @@ def action_contact_sheet(root, char_id, action_id, width=1600, cols=6):
         fp = os.path.join(adir, "frames", f["file"])
         cell = Image.new("RGBA", (cell_w, cell_h), (244, 239, 230, 255))
         if os.path.exists(fp):
-            im = Image.open(fp).convert("RGBA").resize((cell_w, cell_h), Image.LANCZOS)
+            im = Image.open(fp).convert("RGBA").resize((cell_w, cell_h), Image.Resampling.LANCZOS)
             cell.alpha_composite(im)
         rgb = cell.convert("RGB")
         _label(rgb, f"#{i+1} {f.get('durationMs', 100)}ms")

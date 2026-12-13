@@ -1,10 +1,10 @@
 <!DOCTYPE html>
-<html lang="da">
+<html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>CelStudio — Lokalt 2D Tegnefilmsværksted</title>
-  <meta name="description" content="Lokalt 2D-animationsstudie til håndtegnede karakterer i klassisk Disney-kvalitet med Nano Banana 3, kommentarer, X-sheet timing og eksport til web, video og spil." />
+  <title>CelStudio — Local 2D Animation &amp; Director's Studio</title>
+  <meta name="description" content="Local 2D animation studio for hand-inked characters, multiplane scenes, beat-synced reels, and deterministic H.264 MP4 export." />
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23e59a38'/%3E%3Ctext x='16' y='22' text-anchor='middle' font-family='sans-serif' font-weight='800' font-size='15' fill='%23171410'%3ECS%3C/text%3E%3C/svg%3E" />
   <link rel="stylesheet" href="/styles.css" />
 </head>
@@ -16,29 +16,29 @@
         <div class="brand-mark">CS</div>
         <div>
           <div class="brand-title">CelStudio</div>
-          <div class="brand-sub">Lokalt 2D-tegnefilmsværksted · 0 kr.</div>
+          <div class="brand-sub">Director's Studio v7 · Local Mac Engine</div>
         </div>
       </div>
 
       <div class="topbar-center">
-        <div class="mode-switch" role="tablist" aria-label="Arbejdsområde">
-          <button id="modeCharBtn" class="mode-btn active" data-mode="character">Karakter-studie</button>
-          <button id="modeSceneBtn" class="mode-btn" data-mode="scene">Scene-studie</button>
-          <button id="modeFilmBtn" class="mode-btn" data-mode="film">🎬 Samlet film</button>
+        <div class="mode-switch" role="tablist" aria-label="Workspace">
+          <button id="modeCharBtn" class="mode-btn active" data-mode="character">Character Studio</button>
+          <button id="modeSceneBtn" class="mode-btn" data-mode="scene">Scene Studio</button>
+          <button id="modeFilmBtn" class="mode-btn" data-mode="film">🎬 Storyboard Film</button>
         </div>
-        <input id="actionNameInput" class="action-title-input" type="text" value="Indlæser..." aria-label="Navn" />
-        <span id="savePill" class="save-pill">Gemt lokalt</span>
+        <input id="actionNameInput" class="action-title-input" type="text" value="Loading..." aria-label="Title" />
+        <span id="savePill" class="save-pill">Saved locally</span>
       </div>
 
       <div class="topbar-right">
-        <button id="btnUpdate" class="btn btn-sm btn-update hidden" title="Ny version klar">⬆ Opdatér</button>
-        <button id="btnUndo" class="btn btn-sm" title="Fortryd (Cmd+Z / Ctrl+Z)" disabled>↶</button>
-        <button id="btnRedo" class="btn btn-sm" title="Gendan (Cmd+Shift+Z / Ctrl+Shift+Z)" disabled>↷</button>
-        <button id="btnPinMode" class="btn btn-sm" title="Klik direkte på billedet for at sætte en kommentar-nål">
-          ✎ Kommentér på billede
+        <button id="btnUpdate" class="btn btn-sm btn-update hidden" title="Update available">⬆ Update</button>
+        <button id="btnUndo" class="btn btn-sm" title="Undo (Cmd+Z / Ctrl+Z)" disabled>↶</button>
+        <button id="btnRedo" class="btn btn-sm" title="Redo (Cmd+Shift+Z / Ctrl+Shift+Z)" disabled>↷</button>
+        <button id="btnPinMode" class="btn btn-sm" title="Click on canvas to drop a review pin">
+          ✎ Pin Comment
         </button>
         <button id="btnQuickExport" class="btn btn-primary btn-sm">
-          Eksportér
+          Export
         </button>
       </div>
     </header>
@@ -434,32 +434,32 @@
       <aside class="sidebar-left">
         <div>
           <div class="section-header">
-            <span class="section-label">Scener</span>
-            <button id="btnNewScene" class="btn btn-xs">+ Ny scene</button>
+            <span class="section-label">Scenes</span>
+            <button id="btnNewScene" class="btn btn-xs">+ New Scene</button>
           </div>
           <div id="sceneList" class="list-stack"></div>
         </div>
 
         <div>
           <div class="section-header">
-            <span class="section-label">Lag-stak (Øverst = Forgrund)</span>
+            <span class="section-label">Layer Stack (Top = Foreground)</span>
           </div>
           <div id="layerStack" class="list-stack"></div>
         </div>
 
         <div class="panel-box" style="padding:10px;gap:8px;">
-          <span class="section-label">Tilføj lag til scenen</span>
+          <span class="section-label">Add Layer to Scene</span>
           <div class="grid-2">
             <select id="addCharLayerSel" class="select" style="padding:5px 7px;font-size:12px;"></select>
-            <button id="btnAddCharLayer" class="btn btn-sm">+ Karakter</button>
+            <button id="btnAddCharLayer" class="btn btn-sm">+ Character</button>
           </div>
-          <button id="btnAddBubbleLayer" class="btn btn-sm btn-block">💬 + Taleboble / Skilt</button>
+          <button id="btnAddBubbleLayer" class="btn btn-sm btn-block">💬 + Bubble / SFX / Badge</button>
           <div id="sceneAssetDrop" class="dropzone" style="padding:10px 8px;">
-            <div style="font-size:12px;font-weight:600;">+ Træk baggrund / skib / forgrund ind</div>
+            <div style="font-size:12px;font-weight:600;">+ Drop background / prop / cutout</div>
             <input id="sceneAssetInput" type="file" accept="image/*" style="display:none;" />
           </div>
           <label class="toggle-chip" style="justify-content:center;">
-            <input id="sceneUploadAlpha" type="checkbox" checked /> Fjern hvid baggrund (CAPS-alpha)
+            <input id="sceneUploadAlpha" type="checkbox" checked /> Remove white background (CAPS-alpha)
           </label>
         </div>
       </aside>
@@ -468,29 +468,44 @@
       <section class="stage-column">
         <div class="stage-toolbar">
           <div class="toolbar-group">
-            <select id="sFormatSelect" class="select" style="width:auto;padding:4px 8px;font-size:12px;" title="Billedformat for scenen">
+            <select id="sFormatSelect" class="select" style="width:auto;padding:4px 8px;font-size:12px;" title="Scene aspect ratio">
               <option value="16:9">16:9 Widescreen (1280×720)</option>
               <option value="9:16">9:16 Instagram Reels (1080×1920)</option>
               <option value="4:5">4:5 Instagram Feed (1080×1350)</option>
-              <option value="1:1">1:1 Kvadrat (1080×1080)</option>
+              <option value="1:1">1:1 Square (1080×1080)</option>
             </select>
-            <label class="toggle-chip"><input id="sOptCamera" type="checkbox" checked /> 2D-kamera</label>
-            <label class="toggle-chip"><input id="sOptPath" type="checkbox" checked /> Sti &amp; bue</label>
+            <button id="sBtnLock" class="btn btn-sm" title="Lock scene to protect from batch overwrites">🔓 Unlocked</button>
+            <div class="take-pill" title="Switch non-destructive A/B Takes">
+              <span>Take</span>
+              <select id="sTakeSel" class="select" style="width:auto;padding:2px 6px;font-size:11.5px;">
+                <option value="A">A</option>
+                <option value="B">B</option>
+              </select>
+              <button id="sBtnCloneTake" class="btn btn-xs" title="Clone current take to B">Clone→B</button>
+            </div>
+            <label class="toggle-chip"><input id="sOptCamera" type="checkbox" checked /> 2D Cam</label>
+            <label class="toggle-chip"><input id="sOptPath" type="checkbox" checked /> Path</label>
             <label class="toggle-chip"><input id="sOptPins" type="checkbox" checked /> Pins</label>
-            <label class="toggle-chip"><input id="sOptSafe" type="checkbox" /> Ramme</label>
+            <label class="toggle-chip"><input id="sOptSafe" type="checkbox" /> Frame</label>
+            <label class="toggle-chip"><input id="sOptSafeZones" type="checkbox" /> IG Safe Zones</label>
+            <label class="toggle-chip"><input id="sOptEasterEggs" type="checkbox" checked /> Easter Eggs</label>
           </div>
           <div class="toolbar-group">
-            <span class="small-muted">Træk direkte i valgt lag for at flytte</span>
+            <button id="sBtnFocalMode" class="btn btn-xs" title="Click on canvas to set zoom focal point (X/Y)">🎯 Set Focal Point</button>
+            <button id="sBtnQuickRender" class="btn btn-primary btn-xs" title="Fast MP4 render of this scene only">⚡ Quick Render</button>
           </div>
         </div>
 
         <div class="viewport-area">
-          <div id="scenePinBanner" class="pin-banner hidden">Klik på scenen for at sætte en kommentar-nål ved dette tidspunkt (Esc for afbryd)</div>
+          <div id="scenePinBanner" class="pin-banner hidden">Click anywhere on scene to drop a comment pin (Esc to cancel)</div>
+          <div id="sFocalBanner" class="pin-banner hidden">Click on a face or object to set the zoom focal point (Esc to cancel)</div>
+          <div id="sWarnStrip" class="warn-strip hidden"></div>
           <div id="sceneCanvasFrame" class="scene-canvas-frame drag-ready">
             <canvas id="sceneCanvas" width="1280" height="720"></canvas>
             <div id="scenePinLayer" class="pin-layer"></div>
+            <textarea id="inlineBubbleInput" class="inline-bubble-input hidden" rows="2"></textarea>
             <div class="hud-overlay">
-              <span id="sHudLayer" class="hud-chip">Valgt lag: Arthur</span>
+              <span id="sHudLayer" class="hud-chip">Selected: —</span>
               <span id="sHudTime" class="hud-chip">0.00s / 7.20s</span>
             </div>
           </div>
@@ -502,32 +517,32 @@
               <button id="sBtnPlay" class="btn btn-primary btn-sm" style="min-width:74px;">Pause</button>
               <button id="sBtnBack" class="btn btn-sm" title="-100 ms">◀</button>
               <button id="sBtnFwd" class="btn btn-sm" title="+100 ms">▶</button>
-              <button id="sBtnAddKfQuick" class="btn btn-sm">◆ + Keyframe her</button>
+              <button id="sBtnAddKfQuick" class="btn btn-sm">◆ + Keyframe</button>
             </div>
             <div class="toolbar-group">
               <label class="range-inline">
-                Varighed
-                <input id="sDurInput" class="input mono" type="number" min="2" max="60" step="0.5" value="7.2" style="width:66px;padding:3px 6px;" />
-                <span>sek.</span>
+                Duration
+                <input id="sDurInput" class="input mono" type="number" min="1" max="60" step="0.1" value="7.2" style="width:66px;padding:3px 6px;" />
+                <span>s</span>
               </label>
               <label class="range-inline">
-                Tid
+                Time
                 <input id="sScrubSlider" type="range" min="0" max="7200" step="20" value="0" style="width:140px;" />
               </label>
             </div>
           </div>
 
-          <div id="multiTrack" class="multitrack" aria-label="Multiplane tidslinje"></div>
+          <div id="multiTrack" class="multitrack" aria-label="Multiplane timeline"></div>
         </div>
       </section>
 
       <!-- Right Scene Inspector (4 Tabs) -->
       <aside class="sidebar-right">
         <div class="inspector-tabs" role="tablist">
-          <button class="tab-btn s-tab-btn active" data-stab="layer">Lag &amp; Sti</button>
-          <button class="tab-btn s-tab-btn" data-stab="camera">Kamera</button>
-          <button class="tab-btn s-tab-btn" data-stab="sreview">Kommentarer</button>
-          <button class="tab-btn s-tab-btn" data-stab="sexport">Eksport &amp; NB3</button>
+          <button class="tab-btn s-tab-btn active" data-stab="layer">Layer &amp; Path</button>
+          <button class="tab-btn s-tab-btn" data-stab="camera">Camera &amp; FX</button>
+          <button class="tab-btn s-tab-btn" data-stab="sreview">Notes</button>
+          <button class="tab-btn s-tab-btn" data-stab="sexport">Export</button>
         </div>
 
         <div class="inspector-body">
@@ -535,105 +550,120 @@
           <div id="stab-layer" class="tab-pane s-tab-pane active">
             <div class="panel-box">
               <div class="section-header" style="margin:0;">
-                <span class="section-label">Valgt lag</span>
-                <span id="slTypeBadge" class="badge">Karakter</span>
+                <span class="section-label">Selected Layer</span>
+                <span id="slTypeBadge" class="badge">Character</span>
               </div>
               <div class="field">
-                <label>Lagnavn</label>
+                <label>Layer Name</label>
                 <input id="slName" class="input" type="text" />
               </div>
               <div class="field">
-                <label>Multiplane Parallax (dybde) <span id="slParallaxVal" class="mono">1.00×</span></label>
+                <label>Multiplane Parallax <span id="slParallaxVal" class="mono">1.00×</span></label>
                 <input id="slParallax" type="range" min="0.2" max="1.6" step="0.02" value="1.0" style="accent-color:var(--accent);" />
               </div>
               <div class="field">
-                <label>Gennemsigtighed <span id="slOpacityVal" class="mono">100%</span></label>
+                <label>Opacity <span id="slOpacityVal" class="mono">100%</span></label>
                 <input id="slOpacity" type="range" min="0.05" max="1.0" step="0.05" value="1.0" style="accent-color:var(--accent);" />
               </div>
+              <div class="grid-3">
+                <label class="toggle-chip" style="justify-content:center;font-size:11px;"><input id="slIsEasterEgg" type="checkbox" /> Easter Egg</label>
+                <div class="field">
+                  <label>Step FPS</label>
+                  <input id="slSteppedFps" class="input mono" type="number" min="0" max="30" step="1" placeholder="30" style="padding:3px 5px;font-size:11.5px;" />
+                </div>
+                <div class="field">
+                  <label>Phase (ms)</label>
+                  <input id="slPhaseOff" class="input mono" type="number" min="0" max="2000" step="50" placeholder="0" style="padding:3px 5px;font-size:11.5px;" />
+                </div>
+              </div>
 
-              <!-- v5: Layer Visibility (In / Out time range) -->
+              <!-- Layer Visibility (In / Out time range) -->
               <div class="field" style="padding-top:4px;border-top:1px solid var(--border);">
                 <div class="section-header" style="margin:0;">
-                  <label style="margin:0;">Synlig på tidslinjen (sek.)</label>
+                  <label style="margin:0;">Visible on timeline (s)</label>
                   <div style="display:flex;gap:4px;">
-                    <button id="btnLayerInNow" class="btn btn-xs" title="Sæt ind-tidspunkt til playhead">Ind her</button>
-                    <button id="btnLayerOutNow" class="btn btn-xs" title="Sæt ud-tidspunkt til playhead">Ud her</button>
+                    <button id="btnLayerInNow" class="btn btn-xs" title="Set In time to playhead">In here</button>
+                    <button id="btnLayerOutNow" class="btn btn-xs" title="Set Out time to playhead">Out here</button>
                   </div>
                 </div>
                 <div class="grid-2">
-                  <input id="slInSec" class="input mono" type="number" min="0" max="60" step="0.1" value="0.0" placeholder="Fra (s)" style="padding:4px 6px;font-size:12px;" />
-                  <input id="slOutSec" class="input mono" type="number" min="0" max="60" step="0.1" value="" placeholder="Til slut" style="padding:4px 6px;font-size:12px;" />
+                  <input id="slInSec" class="input mono" type="number" min="0" max="60" step="0.1" value="0.0" placeholder="From (s)" style="padding:4px 6px;font-size:12px;" />
+                  <input id="slOutSec" class="input mono" type="number" min="0" max="60" step="0.1" value="" placeholder="Until end" style="padding:4px 6px;font-size:12px;" />
                 </div>
               </div>
 
               <div id="slCharFlags" class="grid-2">
-                <label class="toggle-chip" style="justify-content:center;"><input id="slFlipX" type="checkbox" /> Spejlvend</label>
-                <label class="toggle-chip" style="justify-content:center;"><input id="slGlow" type="checkbox" checked /> Lysglød</label>
+                <label class="toggle-chip" style="justify-content:center;"><input id="slFlipX" type="checkbox" /> Flip X</label>
+                <label class="toggle-chip" style="justify-content:center;"><input id="slGlow" type="checkbox" checked /> Rim Glow</label>
               </div>
               <div id="slWaterBox" class="field" style="display:none;">
-                <label>Vandlinje-klip (skib i vand) <span id="slClipBVal" class="mono">0%</span></label>
+                <label>Bottom Clip <span id="slClipBVal" class="mono">0%</span></label>
                 <input id="slClipB" type="range" min="0" max="0.45" step="0.005" value="0" style="accent-color:var(--accent);" />
                 <div class="grid-2" style="margin-top:6px;">
                   <div class="field">
-                    <label>Bølge-gyngen <span id="slBobAmpVal" class="mono">0 px</span></label>
+                    <label>Bob Amp <span id="slBobAmpVal" class="mono">0 px</span></label>
                     <input id="slBobAmp" type="range" min="0" max="18" step="0.5" value="0" style="accent-color:var(--accent);" />
                   </div>
                   <div class="field">
-                    <label>Frekvens <span id="slBobFreqVal" class="mono">1.6</span></label>
+                    <label>Freq <span id="slBobFreqVal" class="mono">1.6</span></label>
                     <input id="slBobFreq" type="range" min="0.3" max="4.0" step="0.1" value="1.6" style="accent-color:var(--accent);" />
                   </div>
                 </div>
-                <label class="toggle-chip" style="margin-top:6px;justify-content:center;"><input id="slWaterReflect" type="checkbox" /> Blød vand-spejling</label>
+                <label class="toggle-chip" style="margin-top:6px;justify-content:center;"><input id="slWaterReflect" type="checkbox" /> Water Reflection</label>
               </div>
             </div>
 
-            <!-- v5: Built-in Hand-Drawn Speech Bubble / Banner Editor -->
+            <!-- Built-in Hand-Drawn Comic Bubble / SFX / FactBox Editor -->
             <div id="slBubbleBox" class="panel-box" style="display:none;">
               <div class="section-header" style="margin:0;">
-                <span class="section-label">💬 Taleboble / Tegneserie-skilt</span>
+                <span class="section-label">💬 Comic Bubble / SFX</span>
                 <label class="toggle-chip" style="padding:2px 6px;"><input id="slBubblePop" type="checkbox" checked /> Pop-in</label>
               </div>
+              <div id="slReadWarnBadge" class="warn-badge hidden"></div>
               <div class="field">
-                <label>Tekst (brug Enter til linjeskift)</label>
-                <textarea id="slBubbleText" class="textarea" style="min-height:54px;" placeholder="Mig?! Man of the Year?!"></textarea>
+                <label>Text (double-click bubble on canvas to edit inline)</label>
+                <textarea id="slBubbleText" class="textarea" style="min-height:54px;" placeholder="Did he just catch that blind?!"></textarea>
               </div>
               <div class="grid-2">
                 <div class="field">
-                  <label>Stil</label>
+                  <label>Style</label>
                   <select id="slBubbleStyle" class="select" style="padding:4px 6px;font-size:12px;">
-                    <option value="speech">💬 Taleboble</option>
-                    <option value="thought">💭 Tænkeboble</option>
-                    <option value="shout">💥 Råbe-boble</option>
-                    <option value="banner">📰 Magasin-skilt</option>
+                    <option value="speech">💬 Speech Bubble</option>
+                    <option value="thought">💭 Thought Bubble</option>
+                    <option value="shout">💥 Shout Burst</option>
+                    <option value="comicSfx">⚡ Comic SFX</option>
+                    <option value="factBox">📋 Fact Box</option>
+                    <option value="badge">🏷 Status Ticker</option>
+                    <option value="banner">📰 Magazine Banner</option>
                   </select>
                 </div>
                 <div class="field">
-                  <label>Hale-retning</label>
+                  <label>Tail Direction</label>
                   <select id="slBubbleTail" class="select" style="padding:4px 6px;font-size:12px;">
-                    <option value="bl">↙ Nederst venstre</option>
-                    <option value="br">↘ Nederst højre</option>
-                    <option value="tl">↖ Øverst venstre</option>
-                    <option value="tr">↗ Øverst højre</option>
-                    <option value="none">Ingen hale</option>
+                    <option value="bl">↙ Bottom Left</option>
+                    <option value="br">↘ Bottom Right</option>
+                    <option value="tl">↖ Top Left</option>
+                    <option value="tr">↗ Top Right</option>
+                    <option value="none">No Tail</option>
                   </select>
                 </div>
               </div>
               <div class="grid-2">
                 <div class="field">
-                  <label>Tekststr. <span id="slBubbleSizeVal" class="mono">34 px</span></label>
-                  <input id="slBubbleSize" type="range" min="18" max="82" step="2" value="34" style="accent-color:var(--accent);" />
+                  <label>Font Size <span id="slBubbleSizeVal" class="mono">34 px</span></label>
+                  <input id="slBubbleSize" type="range" min="14" max="96" step="2" value="34" style="accent-color:var(--accent);" />
                 </div>
                 <div class="field">
-                  <label>Bredde <span id="slBubbleWidthVal" class="mono">420 px</span></label>
-                  <input id="slBubbleWidth" type="range" min="200" max="860" step="20" value="420" style="accent-color:var(--accent);" />
+                  <label>Max Width <span id="slBubbleWidthVal" class="mono">420 px</span></label>
+                  <input id="slBubbleWidth" type="range" min="180" max="920" step="20" value="420" style="accent-color:var(--accent);" />
                 </div>
               </div>
               <div class="grid-2">
                 <label style="display:flex;align-items:center;justify-content:space-between;font-size:11.5px;color:var(--ink-secondary);">
-                  Baggrund <input id="slBubbleBg" type="color" value="#faf4e6" style="width:42px;height:24px;border:none;background:none;cursor:pointer;" />
+                  Fill <input id="slBubbleBg" type="color" value="#fff6e5" style="width:42px;height:24px;border:none;background:none;cursor:pointer;" />
                 </label>
                 <label style="display:flex;align-items:center;justify-content:space-between;font-size:11.5px;color:var(--ink-secondary);">
-                  Tekstfarve <input id="slBubbleFg" type="color" value="#231b15" style="width:42px;height:24px;border:none;background:none;cursor:pointer;" />
+                  Ink <input id="slBubbleFg" type="color" value="#141418" style="width:42px;height:24px;border:none;background:none;cursor:pointer;" />
                 </label>
               </div>
             </div>
@@ -712,30 +742,51 @@
             </div>
           </div>
 
-          <!-- SCENE TAB 2: 2D Multiplane Camera (Up to 3.5x Face Close-Up!) -->
+          <!-- SCENE TAB 2: 2D Multiplane Camera & Style FX -->
           <div id="stab-camera" class="tab-pane s-tab-pane">
             <div class="panel-box">
               <div class="section-header" style="margin:0;">
-                <span class="section-label">2D Multiplane Kamera (<span id="camKfTime" class="mono">0.00s</span>)</span>
+                <span class="section-label">2D Multiplane Camera (<span id="camKfTime" class="mono">0.00s</span>)</span>
                 <div style="display:flex;gap:4px;">
-                  <button id="btnAddCamKf" class="btn btn-xs">◆ Gem her</button>
-                  <button id="btnDelCamKf" class="btn btn-xs" style="color:#f49b87;">Slet</button>
+                  <button id="btnAddCamKf" class="btn btn-xs">◆ Save</button>
+                  <button id="btnDelCamKf" class="btn btn-xs" style="color:#f49b87;">Delete</button>
                 </div>
               </div>
               <p class="small-muted" style="margin:0;">
-                Zoom helt op til <strong>350 %</strong> for dramatiske close-ups på ansigt eller detaljer — med fuld Multiplane-dybde.
+                Zoom up to <strong>350%</strong> around a custom focal point. Use <strong>Set Focal Point</strong> above the canvas to click directly on a face or prop.
               </p>
               <div class="field">
-                <label>Panorering X <span id="camXVal" class="mono">0 px</span></label>
+                <label>Zoom Focal Point (X / Y) <span id="camFocalLabel" class="mono">0.50, 0.50</span></label>
+              </div>
+              <div class="field">
+                <label>Pan X <span id="camXVal" class="mono">0 px</span></label>
                 <input id="camX" type="range" min="-900" max="900" step="4" value="0" style="accent-color:var(--accent);" />
               </div>
               <div class="field">
-                <label>Panorering Y <span id="camYVal" class="mono">0 px</span></label>
+                <label>Pan Y <span id="camYVal" class="mono">0 px</span></label>
                 <input id="camY" type="range" min="-1100" max="1100" step="4" value="0" style="accent-color:var(--accent);" />
               </div>
               <div class="field">
-                <label>Kamera-zoom <span id="camZoomVal" class="mono">100%</span></label>
+                <label>Camera Zoom <span id="camZoomVal" class="mono">100%</span></label>
                 <input id="camZoom" type="range" min="0.60" max="3.50" step="0.02" value="1.0" style="accent-color:var(--accent);" />
+              </div>
+              <div class="field" style="padding-top:6px;border-top:1px solid var(--border);">
+                <label>Visual Style Mode</label>
+                <select id="sStyleMode" class="select">
+                  <option value="spiderverse">Sunlit Spider-Verse / Pop Comic</option>
+                  <option value="realism">Flat Evening Realism (Stinger)</option>
+                  <option value="classic">Classic 2D</option>
+                </select>
+              </div>
+              <div class="grid-2">
+                <div class="field">
+                  <label>Bass Pulse <span id="sBassPulseVal" class="mono">0%</span></label>
+                  <input id="sBassPulse" type="range" min="0" max="0.12" step="0.01" value="0" style="accent-color:var(--accent);" />
+                </div>
+                <div class="field">
+                  <label>Speed Lines <span id="sSpeedLinesVal" class="mono">0%</span></label>
+                  <input id="sSpeedLines" type="range" min="0" max="1" step="0.05" value="0" style="accent-color:var(--accent);" />
+                </div>
               </div>
             </div>
           </div>
@@ -809,20 +860,20 @@
       </aside>
     </main>
 
-    <!-- VIEW 3: Samlet film / Storyboard Sequencer (Multi-scene 30s Reel + Transitions + Beat Audio) -->
+    <!-- VIEW 3: Storyboard Film / Sequencer (Multi-scene Reel + Match-Cut Transitions + Beat Audio) -->
     <main id="filmView" class="studio-body view-hidden">
       <!-- Left Sidebar: Films & Available Scenes to Add -->
       <aside class="sidebar-left">
         <div>
           <div class="section-header">
-            <span class="section-label">Mine film (Reels / Kortfilm)</span>
-            <button id="btnNewFilm" class="btn btn-xs">+ Ny film</button>
+            <span class="section-label">Films (Reels &amp; Shorts)</span>
+            <button id="btnNewFilm" class="btn btn-xs">+ New Film</button>
           </div>
           <div id="filmList" class="list-stack"></div>
         </div>
 
         <div class="panel-box" style="padding:10px;gap:8px;">
-          <span class="section-label">Tilføj scene til filmen</span>
+          <span class="section-label">Add Scene to Film</span>
           <div id="filmScenePool" class="list-stack"></div>
         </div>
       </aside>
@@ -831,17 +882,20 @@
       <section class="stage-column">
         <div class="stage-toolbar">
           <div class="toolbar-group">
-            <select id="fFormatSelect" class="select" style="width:auto;padding:4px 8px;font-size:12px;" title="Filmformat">
+            <select id="fFormatSelect" class="select" style="width:auto;padding:4px 8px;font-size:12px;" title="Film format">
               <option value="9:16">9:16 Instagram Reels (1080×1920)</option>
               <option value="4:5">4:5 Instagram Feed (1080×1350)</option>
-              <option value="1:1">1:1 Kvadrat (1080×1080)</option>
+              <option value="1:1">1:1 Square (1080×1080)</option>
               <option value="16:9">16:9 Widescreen (1280×720)</option>
             </select>
-            <button id="fBtnMarkBeat" class="btn btn-sm" title="Sæt musik-beat markør ved playhead (tast B)">♪ Markér beat (B)</button>
-            <button id="fBtnClearBeats" class="btn btn-xs" title="Ryd alle beat-markører">Ryd beats</button>
+            <button id="fBtnMarkBeat" class="btn btn-sm" title="Add beat marker at playhead (key B)">♪ Mark Beat (B)</button>
+            <button id="fBtnAnalyzeBeats" class="btn btn-sm" title="Auto-detect downbeats & 808 accents from audio">⚡ Analyze Beats</button>
+            <button id="fBtnClearBeats" class="btn btn-xs" title="Clear beat markers">Clear</button>
+            <label class="toggle-chip"><input id="fOptSafeZones" type="checkbox" /> IG Safe Zones</label>
+            <label class="toggle-chip"><input id="fOptEasterEggs" type="checkbox" checked /> Easter Eggs</label>
           </div>
           <div class="toolbar-group">
-            <span id="fAudioStatusChip" class="badge">Ingen reference-musik</span>
+            <span id="fAudioStatusChip" class="badge">No reference audio</span>
           </div>
         </div>
 
@@ -849,7 +903,7 @@
           <div id="filmCanvasFrame" class="scene-canvas-frame">
             <canvas id="filmCanvas" width="1080" height="1920"></canvas>
             <div class="hud-overlay">
-              <span id="fHudClip" class="hud-chip">Klip 1</span>
+              <span id="fHudClip" class="hud-chip">Clip 1</span>
               <span id="fHudTime" class="hud-chip">0.00s / 0.00s</span>
             </div>
           </div>
@@ -858,10 +912,10 @@
         <div class="timeline-dock">
           <div class="transport-row">
             <div class="toolbar-group">
-              <button id="fBtnPlay" class="btn btn-primary btn-sm" style="min-width:74px;">Afspil</button>
-              <button id="fBtnStart" class="btn btn-sm" title="Til start">⏮</button>
-              <button id="fBtnPrevClip" class="btn btn-sm" title="Forrige klip">◀</button>
-              <button id="fBtnNextClip" class="btn btn-sm" title="Næste klip">▶</button>
+              <button id="fBtnPlay" class="btn btn-primary btn-sm" style="min-width:74px;">Play</button>
+              <button id="fBtnStart" class="btn btn-sm" title="Go to start">⏮</button>
+              <button id="fBtnPrevClip" class="btn btn-sm" title="Previous clip">◀</button>
+              <button id="fBtnNextClip" class="btn btn-sm" title="Next clip">▶</button>
             </div>
             <div class="toolbar-group">
               <span id="fTotalLabel" class="mono small-muted">Total: 0.0s</span>
@@ -869,8 +923,8 @@
             </div>
           </div>
 
-          <div id="filmBeatBar" class="beat-ruler" title="Klik for at spole — gule prikker er musik-beats (tast B)"></div>
-          <div id="filmStoryboard" class="storyboard-strip" aria-label="Film Storyboard klip"></div>
+          <div id="filmBeatBar" class="beat-ruler" title="Click to seek — yellow dots are music beats (Shift+click to remove)"></div>
+          <div id="filmStoryboard" class="storyboard-strip" aria-label="Film Storyboard clips"></div>
         </div>
       </section>
 
@@ -879,80 +933,85 @@
         <div class="inspector-body" style="padding-top:14px;">
           <div id="fClipInspector" class="panel-box">
             <div class="section-header" style="margin:0;">
-              <span class="section-label">Valgt klip &amp; overgang</span>
+              <span class="section-label">Selected Clip &amp; Transition</span>
               <div style="display:flex;gap:4px;">
-                <button id="fClipLeft" class="btn btn-xs" title="Flyt klip tidligere">◀</button>
-                <button id="fClipRight" class="btn btn-xs" title="Flyt klip senere">▶</button>
-                <button id="fClipDel" class="btn btn-xs" style="color:#f49b87;" title="Fjern klip">✕</button>
+                <button id="fClipLeft" class="btn btn-xs" title="Move clip earlier">◀</button>
+                <button id="fClipRight" class="btn btn-xs" title="Move clip later">▶</button>
+                <button id="fClipDel" class="btn btn-xs" style="color:#f49b87;" title="Remove clip">✕</button>
               </div>
             </div>
-            <div id="fClipSceneTitle" style="font-size:13px;font-weight:600;">Intet klip valgt</div>
+            <div id="fClipSceneTitle" style="font-size:13px;font-weight:600;">No clip selected</div>
             <div class="grid-2">
               <div class="field">
-                <label>Klip-varighed (s)</label>
+                <label>Duration (s)</label>
                 <input id="fClipDur" class="input mono" type="number" min="0.5" max="60" step="0.1" value="7.2" style="padding:5px 6px;font-size:12px;" />
               </div>
               <div class="field">
-                <label>Overgangstid (ms)</label>
-                <input id="fClipTransMs" class="input mono" type="number" min="0" max="2000" step="50" value="450" style="padding:5px 6px;font-size:12px;" />
+                <label>Transition (ms)</label>
+                <input id="fClipTransMs" class="input mono" type="number" min="0" max="2000" step="50" value="420" style="padding:5px 6px;font-size:12px;" />
               </div>
             </div>
             <div class="field">
-              <label>Overgang ind i dette klip</label>
+              <label>Transition into this clip</label>
               <select id="fClipTrans" class="select">
-                <option value="cut">✂ Hårdt klip (ingen overgang)</option>
-                <option value="fade">🌫 Blød krydsblænding (Fade)</option>
-                <option value="fadeBlack">🌑 Hurtigt dyk i sort</option>
-                <option value="wipeLeft">➡ Tegneserie-wipe mod venstre</option>
-                <option value="iris">◎ Klassisk Disney cirkel-iris</option>
+                <option value="cut">✂ Hard Cut</option>
+                <option value="whip-pan">💨 Whip-Pan</option>
+                <option value="object-drop-cut">🍳 Object-Drop Cut</option>
+                <option value="smoke-wipe">☁ Smoke-Wipe</option>
+                <option value="snap-zoom">🔎 Snap-Zoom</option>
+                <option value="beat-flash">⚡ Beat-Flash</option>
+                <option value="fade">🌫 Crossfade</option>
+                <option value="fadeBlack">🌑 Dip to Black</option>
+                <option value="wipeLeft">➡ Comic Wipe Left</option>
+                <option value="iris">◎ Circle Iris</option>
               </select>
             </div>
-            <button id="fBtnEditScene" class="btn btn-sm btn-block">✎ Åbn denne scene i Scene-studiet</button>
+            <button id="fBtnEditScene" class="btn btn-sm btn-block">✎ Open Scene in Scene Studio</button>
           </div>
 
           <div class="panel-box">
             <div class="section-header" style="margin:0;">
-              <span class="section-label">🎵 Reference-lydspor (Beat-timing)</span>
+              <span class="section-label">🎵 Reference Audio (Beat Sync)</span>
             </div>
             <p class="small-muted" style="margin:0;">
-              Drop din sang (fx <em>Man of the Year</em> som <code>.mp3</code> / <code>.m4a</code>) for at time klip, zoom og talebobler til musikken. Tryk <strong>B</strong> under afspilning for beat-markører!
+              Drop your local song or iPhone screen recording (<code>.mp3</code> / <code>.m4a</code> / <code>.mov</code>) to analyze downbeats and 808 accents. Press <strong>B</strong> during playback for manual markers.
             </p>
             <div id="filmAudioDrop" class="dropzone" style="padding:10px 8px;">
-              <div id="filmAudioDropLabel" style="font-size:12px;font-weight:600;">+ Træk .mp3 / .m4a / .wav lydspor ind</div>
-              <input id="filmAudioInput" type="file" accept="audio/*" style="display:none;" />
+              <div id="filmAudioDropLabel" style="font-size:12px;font-weight:600;">+ Drop .mp3 / .m4a / .wav / .mov audio</div>
+              <input id="filmAudioInput" type="file" accept="audio/*,video/mp4,video/quicktime" style="display:none;" />
             </div>
             <div class="grid-2">
               <div class="field">
-                <label>Start i sang (s)</label>
-                <input id="fAudioOffset" class="input mono" type="number" min="0" max="300" step="0.1" value="0.0" style="padding:4px 6px;font-size:12px;" />
+                <label>Start Offset (s)</label>
+                <input id="fAudioOffset" class="input mono" type="number" min="0" max="300" step="0.05" value="0.0" style="padding:4px 6px;font-size:12px;" />
               </div>
               <div class="field">
-                <label>Volumen <span id="fAudioVolVal" class="mono">85%</span></label>
+                <label>Volume <span id="fAudioVolVal" class="mono">85%</span></label>
                 <input id="fAudioVol" type="range" min="0" max="1" step="0.05" value="0.85" style="accent-color:var(--accent);" />
               </div>
             </div>
             <label class="toggle-chip" style="justify-content:center;">
-              <input id="fAudioMuteExport" type="checkbox" checked /> Uden lyd ved eksport (tilføjes i Instagram)
+              <input id="fAudioMuteExport" type="checkbox" checked /> Mute reference audio on export
             </label>
             <audio id="filmAudioEl" preload="auto" style="display:none;"></audio>
           </div>
 
           <div class="export-card">
             <div class="export-card-head">
-              <strong>Eksportér samlet film</strong>
+              <strong>Export Film</strong>
               <span id="fExportAspectBadge" class="badge badge-ok">9:16 Reels</span>
             </div>
             <div class="field">
-              <label>Billedhastighed (FPS)</label>
+              <label>Frame Rate (FPS)</label>
               <select id="fExpFps" class="select" style="padding:5px 8px;font-size:12px;">
-                <option value="24">24 fps (Klassisk biograffilm)</option>
-                <option value="30" selected>30 fps (Instagram Reels standard)</option>
-                <option value="60">60 fps (Ekstra blød bevægelse)</option>
+                <option value="24">24 fps</option>
+                <option value="30" selected>30 fps (Instagram Reels)</option>
+                <option value="60">60 fps</option>
               </select>
             </div>
             <div class="grid-2" style="margin-top:4px;">
-              <button id="fExpMp4" class="btn btn-primary btn-sm">Instagram MP4 (H.264)</button>
-              <button id="fExpWebm" class="btn btn-sm">Optag Video (WebM)</button>
+              <button id="fExpMp4" class="btn btn-primary btn-sm">Render MP4 (H.264)</button>
+              <button id="fExpWebm" class="btn btn-sm">Record WebM</button>
             </div>
           </div>
         </div>

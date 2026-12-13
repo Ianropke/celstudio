@@ -65,7 +65,10 @@ const sceneState = {
     path: true,
     pins: true,
     safe: false,
+    safeZones: false,
+    easterEggs: true,
   },
+  focalMode: false,
   // Caches (shared with film.js!)
   assetImgs: new Map(), // sceneId/file -> Image
   actionData: new Map(), // charId/actionId -> playback JSON (RIFE-aware)
@@ -267,6 +270,10 @@ function populateAddCharSelect() {
 
 function scheduleSceneSave() {
   if (!sceneState.sceneId || !sceneState.scene) return;
+  if (sceneState.scene.locked) {
+    toast('Scene is locked. Unlock before saving changes.');
+    return;
+  }
   setSaveStatus('saving');
   clearTimeout(sceneState.saveTimer);
   sceneState.saveTimer = setTimeout(async () => {
@@ -280,6 +287,10 @@ function scheduleSceneSave() {
           aspect: sceneState.scene.aspect || window.detectAspectKey(sceneState.scene.width, sceneState.scene.height),
           durationMs: sceneState.scene.durationMs,
           fps: sceneState.scene.fps,
+          styleMode: sceneState.scene.styleMode,
+          fx: sceneState.scene.fx,
+          activeTake: sceneState.scene.activeTake,
+          takes: sceneState.scene.takes,
           camera: sceneState.scene.camera,
           layers: sceneState.scene.layers,
           comments: sceneState.scene.comments,
@@ -290,24 +301,45 @@ function scheduleSceneSave() {
       sceneState.scenes = r.scenes || [];
       renderSceneList();
     } catch (e) {
-      toast('Kunne ikke gemme scene: ' + e.message);
+      toast('Could not save scene: ' + e.message);
     }
   }, 350);
 }
 
+window.resolveSceneTake = function resolveSceneTake(sc) {
+  if (!sc || !sc.takes) return sc;
+  const key = sc.activeTake || 'A';
+  const tk = sc.takes[key];
+  if (!tk) return sc;
+  return { ...sc, ...tk };
+};
+
 window.preloadSceneResources = async function preloadSceneResources(scene) {
-  if (!scene) return;
+  const eff = window.resolveSceneTake(scene);
+  if (!eff) return;
   const jobs = [];
-  for (const layer of scene.layers || []) {
-    if (layer.type === 'image' && layer.file) {
-      const key = `${scene.id}/${layer.file}`;
+  for (const layer of eff.layers || []) {
+    if ((layer.type === 'image' || layer.type === 'video') && layer.file) {
+      const key = `${eff.id}/${layer.file}`;
       if (!sceneState.assetImgs.has(key)) {
-        jobs.push(new Promise(resolve => {
-          const im = new Image();
-          im.onload = () => { sceneState.assetImgs.set(key, im); resolve(); };
-          im.onerror = () => resolve();
-          im.src = `/api/scenes/${scene.id}/assets/${encodeURIComponent(layer.file)}`;
-        }));
+        const srcUrl = layer.file.startsWith('library/')
+          ? `/api/${layer.file}`
+          : `/api/scenes/${eff.id}/assets/${encodeURIComponent(layer.file)}`;
+        if (layer.type === 'video') {
+          const vid = document.createElement('video');
+          vid.muted = true;
+          vid.playsInline = true;
+          vid.preload = 'metadata';
+          vid.src = srcUrl;
+          sceneState.assetImgs.set(key, vid);
+        } else {
+          jobs.push(new Promise(resolve => {
+            const im = new Image();
+            im.onload = () => { sceneState.assetImgs.set(key, im); resolve(); };
+            im.onerror = () => resolve();
+            im.src = srcUrl;
+          }));
+        }
       }
     } else if (layer.type === 'character' && layer.charId) {
       for (const clip of layer.actionClips || []) {
@@ -350,6 +382,27 @@ async function selectScene(sceneId) {
 
   window.applyFrameAspect($('sceneCanvasFrame'), sCanvas, sc.width, sc.height);
   if ($('sFormatSelect')) $('sFormatSelect').value = sc.aspect;
+  if ($('sBtnLock')) {
+    $('sBtnLock').textContent = sc.locked ? '🔒 Locked' : '🔓 Unlocked';
+    $('sBtnLock').classList.toggle('btn-locked', !!sc.locked);
+  }
+  if ($('sTakeSel')) {
+    const sel = $('sTakeSel');
+    const keys = Object.keys(sc.takes || {});
+    sel.innerHTML = (keys.length ? keys : ['A', 'B']).map(k => `<option value="${k}">${k}</option>`).join('');
+    sel.value = sc.activeTake || 'A';
+  }
+  if ($('sStyleMode')) $('sStyleMode').value = sc.styleMode || (sc.aspect === '9:16' ? 'spiderverse' : 'classic');
+  if ($('sBassPulse')) {
+    const bp = Number(sc.fx?.bassPulse || 0);
+    $('sBassPulse').value = bp;
+    if ($('sBassPulseVal')) $('sBassPulseVal').textContent = `${Math.round(bp * 100)}%`;
+  }
+  if ($('sSpeedLines')) {
+    const sl = Number(sc.fx?.speedLines || 0);
+    $('sSpeedLines').value = sl;
+    if ($('sSpeedLinesVal')) $('sSpeedLinesVal').textContent = `${Math.round(sl * 100)}%`;
+  }
 
   $('sBtnPlay').textContent = 'Pause';
   $('actionNameInput').value = sc.name || sceneId;
@@ -428,11 +481,11 @@ function upsertKeyframe(kfs, tMs, patch, defaults) {
   return kf;
 }
 
-function pickActionFrame(adata, localMs, speed, loop) {
+function pickActionFrame(adata, localMs, speed, loop, phaseOffsetMs = 0) {
   const frames = (adata.frames || []).filter(f => f.enabled !== false);
   if (!frames.length) return null;
   const total = frames.reduce((s, f) => s + (Number(f.durationMs) || 100), 0);
-  let ms = Math.max(0, localMs * (Number(speed) || 1));
+  let ms = Math.max(0, (localMs + Number(phaseOffsetMs || 0)) * (Number(speed) || 1));
   if (loop && total > 0) ms = ms % total;
   else ms = Math.min(ms, Math.max(0, total - 1));
   let acc = 0;
@@ -449,7 +502,8 @@ function evalLayerBase(layer, tMs, sc = sceneState.scene) {
   const tr = evalKeyframes(layer.keyframes, tMs, { x: W / 2, y: H / 2, scale: 1, rot: 0 });
   let by = 0, brot = 0;
   if (layer.bob && Number(layer.bob.amp) > 0) {
-    const ph = (tMs / 1000) * (Number(layer.bob.freq) || 1.6);
+    const phOff = Number(layer.loopPhaseOffset || 0) / 1000;
+    const ph = ((tMs / 1000) + phOff) * (Number(layer.bob.freq) || 1.6);
     by = Math.sin(ph) * Number(layer.bob.amp);
     brot = Math.cos(ph * 0.82) * (Number(layer.bob.rotAmp) || Number(layer.bob.amp) * 0.22);
   }
@@ -481,24 +535,23 @@ function evalLayerWorld(layer, tMs, sc = sceneState.scene, depth = 0) {
 
 /* === v5: Hand-Drawn Comic Speech Bubble / Thought / Shout / Magazine Banner === */
 window.drawBubbleLayer = function drawBubbleLayer(c, layer, tMs) {
-  const text = String(layer.text || 'Hej!');
+  const text = String(layer.text || 'Hey!');
   const style = layer.bubbleStyle || 'speech';
-  const fontSize = Number(layer.fontSize || 34);
-  const maxW = Number(layer.maxWidth || 420);
+  const fontSize = Number(layer.fontSize || (style === 'comicSfx' ? 58 : 34));
+  const maxW = Number(layer.maxWidth || (style === 'comicSfx' ? 720 : 480));
   const padX = Math.round(fontSize * 0.85);
   const padY = Math.round(fontSize * 0.6);
-  const bg = layer.bgColor || (style === 'shout' ? '#FDE047' : style === 'banner' ? '#C81E1E' : '#FAF4E6');
-  const fg = layer.textColor || (style === 'banner' ? '#FFFFFF' : '#231B15');
-  const stroke = layer.strokeColor || '#231B15';
+  const bg = layer.bgColor || (style === 'shout' || style === 'comicSfx' ? '#FFD84D' : style === 'banner' ? '#D71920' : style === 'badge' ? '#141418' : '#FFF6E5');
+  const fg = layer.textColor || (style === 'banner' ? '#FFFFFF' : style === 'badge' ? '#FFD84D' : '#141418');
+  const stroke = layer.strokeColor || '#141418';
 
-  // Disney-style overshoot squash & stretch pop-in / pop-out
   let sX = 1, sY = 1;
-  if (layer.popAnim !== false) {
+  if (layer.popAnim !== false && style !== 'badge') {
     const inT = Number(layer.inMs || 0);
     const dtIn = tMs - inT;
     if (dtIn >= 0 && dtIn < 240) {
       const u = dtIn / 240;
-      const over = u < 0.65 ? (u / 0.65) * 1.12 : 1.12 - ((u - 0.65) / 0.35) * 0.12;
+      const over = u < 0.65 ? (u / 0.65) * 1.14 : 1.14 - ((u - 0.65) / 0.35) * 0.14;
       sX = over;
       sY = over * (u < 0.65 ? 0.94 : 1.0);
     }
@@ -514,100 +567,168 @@ window.drawBubbleLayer = function drawBubbleLayer(c, layer, tMs) {
 
   c.save();
   c.scale(Math.max(0.01, sX), Math.max(0.01, sY));
-  c.font = (style === 'banner' ? '900 ' : '700 ') + fontSize + 'px ' + (
-    style === 'banner'
-      ? 'Georgia, "Times New Roman", serif'
-      : '"Comic Sans MS", "Chalkboard SE", "Marker Felt", -apple-system, sans-serif'
-  );
   c.textAlign = 'center';
   c.textBaseline = 'middle';
 
-  // Word-wrap respecting explicit newlines
+  if (style === 'comicSfx') {
+    const rotDeg = Number(layer.sfxTilt ?? -7);
+    c.rotate((rotDeg * Math.PI) / 180);
+    c.font = `900 ${fontSize}px Impact, "Arial Black", sans-serif`;
+    const lines = text.toUpperCase().split('\n');
+    const lh = fontSize * 1.06;
+    const startY = -((lines.length - 1) * lh) / 2;
+    lines.forEach((ln, i) => {
+      const yy = startY + i * lh;
+      c.fillStyle = stroke;
+      c.fillText(ln, 7, yy + 7);
+      c.fillStyle = layer.accentColor || '#FF4D5A';
+      c.fillText(ln, -4, yy - 3);
+      c.lineWidth = 8;
+      c.strokeStyle = stroke;
+      c.lineJoin = 'round';
+      c.strokeText(ln, 0, yy);
+      c.fillStyle = bg;
+      c.fillText(ln, 0, yy);
+    });
+    c.restore();
+    return;
+  }
+
+  if (style === 'badge') {
+    c.font = `700 ${fontSize}px "SF Mono", Menlo, monospace`;
+    const tw = c.measureText(text).width;
+    const bw = tw + 28, bh = fontSize + 16;
+    c.fillStyle = bg;
+    c.strokeStyle = '#FFF6E5';
+    c.lineWidth = 2;
+    c.beginPath();
+    c.roundRect(-bw / 2, -bh / 2, bw, bh, 6);
+    c.fill();
+    c.stroke();
+    c.fillStyle = fg;
+    c.fillText(text, 0, 0);
+    c.restore();
+    return;
+  }
+
+  if (style === 'comicTitle') {
+    const titleTxt = text.toUpperCase();
+    const eyebrow = String(layer.eyebrow || '').trim().toUpperCase();
+    const tSize = Number(layer.fontSize || 38);
+    const eSize = Math.max(14, Math.round(tSize * 0.44));
+    c.font = `900 ${tSize}px Impact, "Arial Black", sans-serif`;
+    const tw = c.measureText(titleTxt).width;
+    c.font = `700 ${eSize}px "SF Mono", Menlo, monospace`;
+    const ew = eyebrow ? c.measureText(eyebrow).width : 0;
+    const bw = Math.min(Number(layer.maxWidth || 860), Math.max(tw, ew) + 64);
+    const eh = eyebrow ? (eSize + 10) : 0;
+    const bh = Math.round(tSize * 1.45 + eh + 24);
+    const skew = 16;
+    c.rotate((Number(layer.titleTilt ?? -2.5) * Math.PI) / 180);
+    const drawSlab = (ox, oy, fill, strk, lw) => {
+      c.beginPath();
+      c.moveTo(-bw / 2 + skew + ox, -bh / 2 + oy);
+      c.lineTo(bw / 2 + skew + ox, -bh / 2 + oy);
+      c.lineTo(bw / 2 - skew + ox, bh / 2 + oy);
+      c.lineTo(-bw / 2 - skew + ox, bh / 2 + oy);
+      c.closePath();
+      if (fill) { c.fillStyle = fill; c.fill(); }
+      if (strk) { c.strokeStyle = strk; c.lineWidth = lw; c.stroke(); }
+    };
+    drawSlab(8, 8, layer.accentColor2 || '#FF4D5A', null, 0);
+    drawSlab(0, 0, '#141418', layer.accentColor || '#FFD84D', 5);
+    c.beginPath();
+    c.moveTo(-bw / 2 + skew, -bh / 2);
+    c.lineTo(-bw / 2 + skew + 18, -bh / 2);
+    c.lineTo(-bw / 2 - skew + 18, bh / 2);
+    c.lineTo(-bw / 2 - skew, bh / 2);
+    c.closePath();
+    c.fillStyle = layer.accentColor || '#FFD84D';
+    c.fill();
+    if (eyebrow) {
+      c.font = `700 ${eSize}px "SF Mono", Menlo, monospace`;
+      c.fillStyle = '#38D9F5';
+      c.fillText(eyebrow, 8, -tSize * 0.45);
+      c.font = `900 ${tSize}px Impact, "Arial Black", sans-serif`;
+      c.fillStyle = '#FFFFFF';
+      c.fillText(titleTxt, 6, eh * 0.45);
+    } else {
+      c.font = `900 ${tSize}px Impact, "Arial Black", sans-serif`;
+      c.fillStyle = '#FFFFFF';
+      c.fillText(titleTxt, 6, 0);
+    }
+    c.restore();
+    return;
+  }
+
+  c.font = (style === 'banner' ? '900 ' : style === 'factBox' ? '800 ' : '700 ') + fontSize + 'px ' + (
+    style === 'banner'
+      ? 'Georgia, "Times New Roman", serif'
+      : style === 'factBox'
+        ? '"Arial Black", Arial, sans-serif'
+        : '"Chalkboard SE", "Comic Sans MS", "Marker Felt", sans-serif'
+  );
+
   const paras = text.replace(/\r/g, '').split('\n');
   const lines = [];
   for (const para of paras) {
     let cur = '';
     for (const w of para.split(' ')) {
       const test = cur ? cur + ' ' + w : w;
-      if (c.measureText(test).width > maxW - padX * 2 && cur) {
-        lines.push(cur);
-        cur = w;
-      } else {
-        cur = test;
-      }
+      if (c.measureText(test).width > maxW - padX * 2 && cur) { lines.push(cur); cur = w; }
+      else cur = test;
     }
     lines.push(cur);
   }
-
   const lh = fontSize * 1.24;
   const maxLineW = Math.max(...lines.map(l => c.measureText(l).width), 40);
   const bw = Math.min(maxW, Math.max(120, maxLineW + padX * 2));
   const bh = Math.max(fontSize * 1.9, lines.length * lh + padY * 2);
   const rx = -bw / 2, ry = -bh / 2;
-  const r = style === 'banner' ? 6 : Math.min(28, bh * 0.42);
+  const r = style === 'banner' || style === 'factBox' ? 4 : Math.min(28, bh * 0.42);
 
-  c.shadowColor = 'rgba(0,0,0,0.34)';
-  c.shadowBlur = 14;
-  c.shadowOffsetY = 5;
-  c.fillStyle = bg;
+  c.fillStyle = stroke;
   c.strokeStyle = stroke;
-  c.lineWidth = style === 'banner' ? 4 : 4.5;
+  c.lineWidth = 4.5;
   c.lineJoin = 'round';
 
   if (style === 'shout') {
     const spikes = 16;
-    c.beginPath();
-    for (let i = 0; i < spikes * 2; i++) {
-      const ang = (i / (spikes * 2)) * Math.PI * 2;
-      const mult = i % 2 === 0 ? 1.18 : 0.92;
-      const px = Math.cos(ang) * (bw * 0.56) * mult;
-      const py = Math.sin(ang) * (bh * 0.62) * mult;
-      if (i === 0) c.moveTo(px, py);
-      else c.lineTo(px, py);
-    }
-    c.closePath();
-    c.fill();
-    c.shadowColor = 'transparent';
-    c.stroke();
+    const drawBurst = (ox, oy) => {
+      c.beginPath();
+      for (let i = 0; i < spikes * 2; i++) {
+        const ang = (i / (spikes * 2)) * Math.PI * 2;
+        const mult = i % 2 === 0 ? 1.18 : 0.90;
+        const px = ox + Math.cos(ang) * (bw * 0.56) * mult;
+        const py = oy + Math.sin(ang) * (bh * 0.62) * mult;
+        if (i === 0) c.moveTo(px, py); else c.lineTo(px, py);
+      }
+      c.closePath();
+    };
+    drawBurst(6, 6); c.fill();
+    c.fillStyle = bg;
+    drawBurst(0, 0); c.fill(); c.stroke();
   } else if (style === 'thought') {
-    c.beginPath();
-    c.roundRect(rx, ry, bw, bh, Math.min(44, bh * 0.48));
-    c.fill();
-    c.shadowColor = 'transparent';
-    c.stroke();
+    c.beginPath(); c.roundRect(rx + 6, ry + 6, bw, bh, Math.min(44, bh * 0.48)); c.fill();
+    c.fillStyle = bg;
+    c.beginPath(); c.roundRect(rx, ry, bw, bh, Math.min(44, bh * 0.48)); c.fill(); c.stroke();
     const td = layer.tailDir || 'bl';
     if (td !== 'none') {
-      const sx = td.includes('r') ? 1 : -1;
-      const sy = td.includes('t') ? -1 : 1;
+      const sx = td.includes('r') ? 1 : -1, sy = td.includes('t') ? -1 : 1;
       [[sx * bw * 0.24, sy * (bh * 0.5 + 14), 11], [sx * bw * 0.34, sy * (bh * 0.5 + 32), 6.5]].forEach(([cx, cy, cr]) => {
-        c.beginPath();
-        c.arc(cx, cy, cr, 0, Math.PI * 2);
-        c.fill();
-        c.stroke();
+        c.beginPath(); c.arc(cx, cy, cr, 0, Math.PI * 2); c.fill(); c.stroke();
       });
     }
   } else {
-    c.beginPath();
-    c.roundRect(rx, ry, bw, bh, r);
-    c.fill();
-    c.shadowColor = 'transparent';
-    c.stroke();
-    const td = layer.tailDir || (style === 'banner' ? 'none' : 'bl');
+    c.beginPath(); c.roundRect(rx + 6, ry + 6, bw, bh, r); c.fill();
+    c.fillStyle = bg;
+    c.beginPath(); c.roundRect(rx, ry, bw, bh, r); c.fill(); c.stroke();
+    const td = layer.tailDir || (style === 'banner' || style === 'factBox' ? 'none' : 'bl');
     if (style === 'speech' && td !== 'none') {
-      const sx = td.includes('r') ? 1 : -1;
-      const sy = td.includes('t') ? -1 : 1;
+      const sx = td.includes('r') ? 1 : -1, sy = td.includes('t') ? -1 : 1;
       const bx1 = sx * bw * 0.14, bx2 = sx * bw * 0.30, by = sy * (bh * 0.5 - 2);
-      c.beginPath();
-      c.moveTo(bx1, by);
-      c.lineTo(sx * bw * 0.38, sy * (bh * 0.5 + 30));
-      c.lineTo(bx2, by);
-      c.closePath();
-      c.fill();
-      c.beginPath();
-      c.moveTo(bx1, by);
-      c.lineTo(sx * bw * 0.38, sy * (bh * 0.5 + 30));
-      c.lineTo(bx2, by);
-      c.stroke();
+      c.beginPath(); c.moveTo(bx1, by); c.lineTo(sx * bw * 0.38, sy * (bh * 0.5 + 30)); c.lineTo(bx2, by); c.closePath(); c.fill();
+      c.beginPath(); c.moveTo(bx1, by); c.lineTo(sx * bw * 0.38, sy * (bh * 0.5 + 30)); c.lineTo(bx2, by); c.stroke();
     }
   }
 
@@ -617,48 +738,198 @@ window.drawBubbleLayer = function drawBubbleLayer(c, layer, tMs) {
   c.restore();
 };
 
-/* === Reusable Multi-Aspect Multiplane Renderer (used by BOTH Scene-studie & Samlet film!) === */
-window.renderSceneObject = function renderSceneObject(c, sc, tMs, opts = {}) {
+function drawTimeCoverOverlay(c, W, H, tMs, cfg = {}) {
+  const part = cfg.part || 'all';
+  const slamIn = Number(cfg.slamInMs || 0);
+  const dt = tMs - slamIn;
+  if (dt < 0) return;
+
+  c.save();
+  if (dt < 180) {
+    const u = dt / 180;
+    const sc = 1.24 - 0.24 * (1 - Math.pow(1 - u, 2));
+    if (part === 'all' || part === 'back') {
+      c.fillStyle = `rgba(255,255,255,${(0.38 * (1 - u)).toFixed(3)})`;
+      c.fillRect(0, 0, W, H);
+    }
+    c.translate(W / 2, H / 2);
+    c.scale(sc, sc);
+    c.translate(-W / 2, -H / 2);
+  }
+
+  const border = Math.max(24, Math.round(W * 0.044));
+  const red = '#D71920', ink = '#141418', cream = '#FFF6E5';
+
+  if (part === 'all' || part === 'back') {
+    c.fillStyle = red;
+    c.fillRect(0, 0, W, border);
+    c.fillRect(0, H - border, W, border);
+    c.fillRect(0, 0, border, H);
+    c.fillRect(W - border, 0, border, H);
+    c.strokeStyle = '#FFFFFF'; c.lineWidth = Math.max(3, border / 10);
+    c.strokeRect(border, border, W - border * 2, H - border * 2);
+
+    const hdrY = border + H * 0.018;
+    c.fillStyle = ink;
+    c.fillRect(border + 18, hdrY - 6, W - border * 2 - 36, W * 0.042);
+    c.fillStyle = '#FFD84D';
+    c.font = `800 ${Math.round(W * 0.021)}px "Arial Black", sans-serif`;
+    c.textAlign = 'center'; c.textBaseline = 'middle';
+    c.fillText(cfg.header || 'DECEMBER 2026  ·  THE FREDERIKSBERG EDITION  ·  VOL. 50', W / 2, hdrY + W * 0.014);
+
+    c.font = `900 ${Math.round(W * 0.23)}px Georgia, "Times New Roman", serif`;
+    const mastY = border + H * 0.135;
+    c.fillStyle = ink; c.fillText('TIME', W / 2 + 4, mastY + 4);
+    c.strokeStyle = '#FFFFFF'; c.lineWidth = 4; c.strokeText('TIME', W / 2, mastY);
+    c.fillStyle = red; c.fillText('TIME', W / 2, mastY);
+  }
+
+  if (part === 'all' || part === 'front') {
+    const callouts = cfg.callouts || ['50 YEARS IN BETA', 'Pooja: The real CEO.', 'Coco declined to comment.'];
+    c.font = `800 ${Math.round(W * 0.025)}px Arial, sans-serif`;
+    c.textAlign = 'center'; c.textBaseline = 'middle';
+    callouts.forEach((txt, idx) => {
+      const by = H * 0.34 + idx * H * 0.062;
+      const tw = c.measureText(txt).width;
+      const bx2 = W - border - 26, bx1 = bx2 - tw - 28;
+      c.fillStyle = ink; c.fillRect(bx1 + 4, by + 4, bx2 - bx1, 40);
+      c.fillStyle = cream; c.strokeStyle = ink; c.lineWidth = 3;
+      c.fillRect(bx1, by, bx2 - bx1, 40); c.strokeRect(bx1, by, bx2 - bx1, 40);
+      c.fillStyle = ink; c.fillText(txt, (bx1 + bx2) / 2, by + 20);
+    });
+
+    const banY2 = H - border - H * 0.175, banH = H * 0.105, banY1 = banY2 - banH;
+    c.fillStyle = ink; c.fillRect(border + 22, banY1 + 6, W - border * 2 - 38, banH);
+    c.fillStyle = red; c.strokeStyle = ink; c.lineWidth = 5;
+    c.fillRect(border + 18, banY1, W - border * 2 - 40, banH);
+    c.strokeRect(border + 18, banY1, W - border * 2 - 40, banH);
+    c.font = `900 ${Math.round(W * 0.072)}px Impact, "Arial Black", sans-serif`;
+    c.fillStyle = '#FFFFFF'; c.strokeStyle = ink; c.lineWidth = 4;
+    c.strokeText(cfg.banner || 'MAN OF THE YEAR 2026', W / 2, banY1 + banH * 0.40);
+    c.fillText(cfg.banner || 'MAN OF THE YEAR 2026', W / 2, banY1 + banH * 0.40);
+    c.font = `700 ${Math.round(W * 0.029)}px Arial, sans-serif`;
+    c.fillStyle = '#FFD84D';
+    c.fillText(cfg.subline || 'Still optimising everything.', W / 2, banY1 + banH * 0.78);
+
+    const bcX = border + 26, bcY = banY2 + 18, bcW = W * 0.24, bcH = H * 0.058;
+    c.fillStyle = '#FFFFFF'; c.strokeStyle = ink; c.lineWidth = 3;
+    c.fillRect(bcX, bcY, bcW, bcH); c.strokeRect(bcX, bcY, bcW, bcH);
+    c.fillStyle = ink;
+    for (let bx = bcX + 10; bx < bcX + bcW - 14; bx += 7) {
+      c.fillRect(bx, bcY + 8, (bx % 3 === 0 ? 4 : 2), bcH - 22);
+    }
+    c.font = `700 ${Math.round(W * 0.018)}px monospace`;
+    c.fillText('18-02-1976', bcX + bcW / 2, bcY + bcH - 11);
+
+    const nx = bcX + bcW + 22;
+    const nextTxt = cfg.nextIssue || 'NEXT ISSUE: TUSCANY · MAY 16, 2027';
+    c.font = `700 ${Math.round(W * 0.021)}px monospace`;
+    const ntw = c.measureText(nextTxt).width;
+    c.fillStyle = ink; c.strokeStyle = '#FFFFFF'; c.lineWidth = 2;
+    c.fillRect(nx, bcY + 12, ntw + 22, 40); c.strokeRect(nx, bcY + 12, ntw + 22, 40);
+    c.fillStyle = cream; c.textAlign = 'left';
+    c.fillText(nextTxt, nx + 11, bcY + 32);
+  }
+  c.restore();
+}
+
+/* === Reusable Multi-Aspect Multiplane Renderer (used by BOTH Scene Studio & Storyboard Film!) === */
+window.renderSceneObject = function renderSceneObject(c, rawSc, tMs, opts = {}) {
+  const sc = window.resolveSceneTake ? window.resolveSceneTake(rawSc) : rawSc;
   if (!sc) return;
   const W = Number(sc.width || 1280);
   const H = Number(sc.height || 720);
   const outW = Number(opts.targetW || W);
   const outH = Number(opts.targetH || H);
   const useCam = opts.useCamera !== undefined ? opts.useCamera : true;
+  const showEasterEggs = opts.showEasterEggs !== undefined ? opts.showEasterEggs : sceneState.opts.easterEggs;
+  const styleMode = sc.styleMode || (sc.aspect === '9:16' ? 'spiderverse' : 'classic');
+  const isRealism = styleMode === 'realism';
 
   c.save();
   c.clearRect(0, 0, outW, outH);
-  c.fillStyle = '#0d1522';
+  c.fillStyle = isRealism ? '#18181c' : (styleMode === 'spiderverse' ? '#FFF6E5' : '#0d1522');
   c.fillRect(0, 0, outW, outH);
 
-  // If rendering inside a Samlet film with a different aspect ratio, cover-fit cleanly centered!
   if (outW !== W || outH !== H) {
     const scale = Math.max(outW / W, outH / H);
     c.translate((outW - W * scale) / 2, (outH - H * scale) / 2);
     c.scale(scale, scale);
   }
 
+  const camCfg = sc.camera || {};
   const cam = useCam
-    ? evalKeyframes(sc.camera?.keyframes, tMs, { x: 0, y: 0, zoom: 1.0 })
+    ? evalKeyframes(camCfg.keyframes, tMs, { x: 0, y: 0, zoom: 1.0 })
     : { x: 0, y: 0, zoom: 1.0 };
+  const fx = sc.fx || {};
+  let bassPulse = 0, shakeX = 0, shakeY = 0;
+  if (!isRealism && useCam) {
+    const bp = Number(fx.bassPulse || 0);
+    const hits = fx.beatHitMs || fx.cmykHitMs || [];
+    if (bp > 0 && hits.length) {
+      for (const hb of hits) {
+        const dt = tMs - Number(hb);
+        if (dt >= 0 && dt < 200) bassPulse = Math.max(bassPulse, bp * (1 - dt / 200));
+      }
+    }
+    for (const sh of fx.shakeHits || []) {
+      const dt = tMs - Number(sh.t || -999), dur = Number(sh.durationMs || 220);
+      if (dt >= 0 && dt < dur) {
+        const amp = Number(sh.amp || 14) * (1 - dt / dur);
+        shakeX += Math.sin(dt * 0.27) * amp;
+        shakeY += Math.cos(dt * 0.34) * amp * 0.75;
+      }
+    }
+  }
+  const pivX = W * Number(camCfg.focalX ?? 0.5);
+  const pivY = H * Number(camCfg.focalY ?? 0.5);
+
+  function drawSpeedLinesIfNeeded() {
+    if (!isRealism && Number(fx.speedLines || 0) > 0.01) {
+      const inten = Number(fx.speedLines);
+      const n = Math.round(22 + inten * 42);
+      const minR = Math.min(W, H) * (0.44 - Math.min(0.18, inten * 0.16));
+      const maxR = Math.hypot(W, H) * 0.72;
+      c.save();
+      for (let i = 0; i < n; i++) {
+        const ang = (i / n) * Math.PI * 2 + Math.sin(i * 3.1 + Math.floor(tMs / 80)) * 0.04;
+        c.strokeStyle = i % 6 === 0 ? 'rgba(56,217,245,0.65)' : i % 7 === 0 ? 'rgba(255,77,90,0.6)' : 'rgba(20,20,24,0.72)';
+        c.lineWidth = 3 + (i % 3) * 2;
+        c.beginPath();
+        c.moveTo(pivX + Math.cos(ang) * minR, pivY + Math.sin(ang) * minR);
+        c.lineTo(pivX + Math.cos(ang) * maxR, pivY + Math.sin(ang) * maxR);
+        c.stroke();
+      }
+      c.restore();
+    }
+  }
+  let speedLinesDrawn = false;
 
   for (const layer of sc.layers || []) {
     if (layer.visible === false) continue;
-    // v5: Layer in/out visibility range
+    if (!showEasterEggs && layer.role === 'easterEgg') continue;
     if (layer.inMs != null && tMs < Number(layer.inMs)) continue;
     if (layer.outMs != null && tMs > Number(layer.outMs)) continue;
 
+    if (!speedLinesDrawn && layer.type === 'vectorOverlay') {
+      drawSpeedLinesIfNeeded();
+      speedLinesDrawn = true;
+    }
+
+    const sfps = Number(layer.steppedFps || 0);
+    const tLayer = (!isRealism && sfps > 0) ? Math.floor(tMs / (1000 / sfps)) * (1000 / sfps) : tMs;
+
     const p = Number(layer.parallax ?? 1.0);
-    const tr = evalLayerWorld(layer, tMs, sc);
+    const tr = evalLayerWorld(layer, tLayer, sc);
 
     c.save();
     c.globalAlpha = layer.opacity ?? 1.0;
 
-    // Multiplane parallax transform (supports up to 3.5x face close-ups!)
-    const z = 1 + (cam.zoom - 1) * (0.45 + 0.55 * p);
-    c.translate(W / 2, H / 2);
+    const effZoom = cam.zoom + bassPulse * (0.4 + 0.6 * p);
+    const z = 1 + (effZoom - 1) * (0.45 + 0.55 * p);
+    c.translate(pivX + shakeX * p, pivY + shakeY * p);
     c.scale(z, z);
-    c.translate(-W / 2 - cam.x * p, -H / 2 - cam.y * p);
+    c.translate(-pivX - cam.x * p, -pivY - cam.y * p);
 
     c.translate(tr.x, tr.y);
     c.rotate((tr.rot || 0) * Math.PI / 180);
@@ -666,6 +937,26 @@ window.renderSceneObject = function renderSceneObject(c, sc, tMs, opts = {}) {
 
     if (layer.type === 'bubble') {
       window.drawBubbleLayer(c, layer, tMs);
+    } else if (layer.type === 'vectorOverlay') {
+      c.restore();
+      if ((layer.preset || 'time_cover') === 'time_cover') {
+        drawTimeCoverOverlay(c, W, H, tMs, layer.config || {});
+      }
+      continue;
+    } else if (layer.type === 'video') {
+      const vid = sceneState.assetImgs.get(`${sc.id}/${layer.file}`);
+      if (vid && vid.tagName === 'VIDEO' && vid.readyState >= 2 && vid.videoWidth) {
+        const rate = Number(layer.playbackRate || 1.0);
+        const trimSec = Number(layer.trimStartMs || 0) / 1000.0;
+        const inSec = Number(layer.inMs || 0) / 1000.0;
+        let tSec = Math.max(0, (tLayer / 1000.0) - inSec + trimSec) * rate;
+        if (layer.loop !== false && vid.duration > 0) tSec = tSec % vid.duration;
+        if (Math.abs((vid.currentTime || 0) - tSec) > 0.08 && !vid.seeking) {
+          try { vid.currentTime = tSec; } catch (_) {}
+        }
+        const vw = layer.targetW || vid.videoWidth, vh = layer.targetH || vid.videoHeight;
+        try { c.drawImage(vid, -vw / 2, -vh / 2, vw, vh); } catch (_) {}
+      }
     } else if (layer.type === 'image') {
       const im = sceneState.assetImgs.get(`${sc.id}/${layer.file}`);
       if (im && im.complete && im.naturalWidth) {
@@ -673,86 +964,30 @@ window.renderSceneObject = function renderSceneObject(c, sc, tMs, opts = {}) {
         const clipB = Number(layer.clipBottom || 0);
         if (clipB > 0) {
           const visH = ih * (1 - clipB);
-          if (layer.waterReflect) {
-            c.save();
-            c.globalAlpha = (layer.opacity ?? 1) * 0.22;
-            c.translate(0, -ih / 2 + visH);
-            c.scale(1, -0.34);
-            c.drawImage(im, 0, ih * 0.35, iw, visH - ih * 0.35, -iw / 2, 0, iw, visH - ih * 0.35);
-            c.restore();
-          }
           c.drawImage(im, 0, 0, iw, visH, -iw / 2, -ih / 2, iw, visH);
-          if (layer.waterReflect) {
-            const ripY = -ih / 2 + visH;
-            const ripW = iw * 0.44;
-            const shift = Math.sin(tMs * 0.005) * 14;
-            const g = c.createLinearGradient(-ripW + shift, ripY, ripW + shift, ripY);
-            g.addColorStop(0, 'rgba(255,214,150,0)');
-            g.addColorStop(0.5, 'rgba(255,214,150,0.42)');
-            g.addColorStop(1, 'rgba(255,214,150,0)');
-            c.strokeStyle = g;
-            c.lineWidth = 2.5;
-            c.beginPath();
-            c.moveTo(-ripW + shift, ripY);
-            c.lineTo(ripW + shift, ripY);
-            c.stroke();
-          }
         } else {
           c.drawImage(im, -iw / 2, -ih / 2, iw, ih);
         }
       }
     } else if (layer.type === 'character') {
       const clips = layer.actionClips || [];
-      const activeClip = clips.find(cl => tMs >= cl.startMs && tMs <= cl.endMs) || clips[clips.length - 1];
+      const activeClip = clips.find(cl => tLayer >= cl.startMs && tLayer <= cl.endMs) || clips[clips.length - 1];
       if (activeClip) {
         const adata = sceneState.actionData.get(`${layer.charId}/${activeClip.actionId}`);
         if (adata) {
-          const f = pickActionFrame(adata, tMs - activeClip.startMs, activeClip.speed, activeClip.loop);
+          const phaseOff = Number(layer.loopPhaseOffset || activeClip.loopPhaseOffset || 0);
+          const f = pickActionFrame(adata, tLayer - activeClip.startMs, activeClip.speed, activeClip.loop, phaseOff);
           if (f) {
             const url = f.url || `/api/characters/${layer.charId}/actions/${activeClip.actionId}/frames/${encodeURIComponent(f.file)}`;
             const fim = sceneState.actionImgs.get(url);
             if (fim && fim.complete) {
               const fw = adata.canvasW || 440, fh = adata.canvasH || 620, gy = adata.groundY || 592;
-              const fox = Number(f.offsetX || 0);
-              const foy = Number(f.offsetY || 0);
-              const fsc = Number(f.scale || 1.0);
+              const fox = Number(f.offsetX || 0), foy = Number(f.offsetY || 0), fsc = Number(f.scale || 1.0);
               const frot = (Number(f.rotation || 0) * Math.PI) / 180;
-
-              const sg = c.createRadialGradient(0, 2, 8, 0, 2, 92);
-              sg.addColorStop(0, 'rgba(10,12,18,0.44)');
-              sg.addColorStop(1, 'rgba(10,12,18,0)');
-              c.fillStyle = sg;
-              c.beginPath();
-              c.ellipse(0, 2, 92, 14, 0, 0, Math.PI * 2);
-              c.fill();
-
-              if (layer.glow && f.glowAnchor) {
-                const gx = f.glowAnchor.x + fox - fw / 2;
-                const gyOff = f.glowAnchor.y + foy - gy;
-                const rad = 115 + 8 * Math.sin(tMs * 0.011);
-                const gl = c.createRadialGradient(gx, gyOff, 4, gx, gyOff, rad);
-                gl.addColorStop(0, 'rgba(255,224,120,0.48)');
-                gl.addColorStop(0.5, 'rgba(255,180,60,0.18)');
-                gl.addColorStop(1, 'rgba(255,160,40,0)');
-                c.save();
-                c.globalCompositeOperation = 'screen';
-                c.fillStyle = gl;
-                c.beginPath();
-                c.arc(gx, gyOff, rad, 0, Math.PI * 2);
-                c.fill();
-                c.restore();
-              }
-
-              let byS = 1, bxS = 1;
-              if (f.isHold) {
-                const wv = Math.sin(tMs * 0.0033);
-                byS = 1 + 0.005 * wv;
-                bxS = 1 - 0.0025 * wv;
-              }
               c.save();
               c.translate(fox, foy);
               c.rotate(frot);
-              c.scale(fsc * bxS, fsc * byS);
+              c.scale(fsc, fsc);
               c.drawImage(fim, -fw / 2, -gy, fw, fh);
               c.restore();
             }
@@ -762,8 +997,63 @@ window.renderSceneObject = function renderSceneObject(c, sc, tMs, opts = {}) {
     }
     c.restore();
   }
+
+  // Ink speed lines in Spider-Verse mode (if not already drawn before vectorOverlay)
+  if (!speedLinesDrawn) drawSpeedLinesIfNeeded();
   c.restore();
 };
+
+window.drawIgSafeZones = function drawIgSafeZones(c, W, H, layers = [], tMs = 0) {
+  const topH = Math.round(H * (150 / 1920));
+  const botH = Math.round(H * (320 / 1920));
+  const rightW = Math.round(W * (120 / 1080));
+  c.save();
+  c.fillStyle = 'rgba(255, 77, 90, 0.16)';
+  c.fillRect(0, 0, W, topH);
+  c.fillRect(0, H - botH, W, botH);
+  c.fillRect(W - rightW, topH, rightW, H - topH - botH);
+  c.strokeStyle = 'rgba(255, 77, 90, 0.85)';
+  c.lineWidth = 2;
+  c.setLineDash([8, 6]);
+  c.strokeRect(1, 1, W - 2, topH);
+  c.strokeRect(1, H - botH, W - 2, botH - 1);
+  c.strokeRect(W - rightW, topH, rightW - 1, H - topH - botH);
+  c.setLineDash([]);
+  c.fillStyle = 'rgba(255,255,255,0.88)';
+  c.font = '700 22px sans-serif';
+  c.fillText('IG TOP DANGER (~150px)', 24, 38);
+  c.fillText('IG CAPTION / NAV DANGER (~320px)', 24, H - botH + 36);
+
+  // Detect active bubble overlap with danger zones
+  const warnings = [];
+  for (const l of layers) {
+    if (l.visible === false || l.type !== 'bubble') continue;
+    if (l.inMs != null && tMs < Number(l.inMs)) continue;
+    if (l.outMs != null && tMs > Number(l.outMs)) continue;
+    const tr = evalKeyframes(l.keyframes, tMs, { x: W / 2, y: H / 2 });
+    const halfH = 55;
+    const halfW = Math.min(Number(l.maxWidth || 420), 480) * 0.45;
+    if (tr.y - halfH < topH || tr.y + halfH > H - botH || tr.x + halfW > W - rightW) {
+      warnings.push(l.name || 'Bubble');
+    }
+  }
+  c.restore();
+  return warnings;
+};
+
+function checkReadingSpeed(layer, sc) {
+  if (!layer || layer.type !== 'bubble') return null;
+  const words = String(layer.text || '').trim().split(/\s+/).filter(Boolean).length;
+  const inMs = Number(layer.inMs || 0);
+  const outMs = layer.outMs != null ? Number(layer.outMs) : Number(sc?.durationMs || 5000);
+  const durS = (outMs - inMs) / 1000;
+  if (words > 8 && durS < 2.2) return `Reading speed warning: ${words} words in ${durS.toFixed(1)}s (>8 words & <2.2s)`;
+  if (words > 8) return `Long bubble: ${words} words (aim for <= 8 words)`;
+  if (durS < 2.2 && layer.bubbleStyle !== 'comicSfx' && layer.bubbleStyle !== 'badge') {
+    return `Short hold: ${durS.toFixed(1)}s (aim for >= 2.2s)`;
+  }
+  return null;
+}
 
 function renderSceneTo(c, tMs, forExport = false) {
   const sc = sceneState.scene;
@@ -844,6 +1134,23 @@ function renderSceneTo(c, tMs, forExport = false) {
     c.setLineDash([6, 6]);
     c.strokeRect(W * 0.05, H * 0.05, W * 0.9, H * 0.9);
     c.restore();
+  }
+
+  // Instagram 9:16 Safe Zone Overlay + Overlap Warning
+  if (!forExport && sceneState.opts.safeZones) {
+    const eff = window.resolveSceneTake ? window.resolveSceneTake(sc) : sc;
+    const overlapNames = window.drawIgSafeZones(c, W, H, eff.layers || [], tMs);
+    const ws = $('sWarnStrip');
+    if (ws) {
+      if (overlapNames.length) {
+        ws.textContent = `⚠ Safe Zone Overlap: ${overlapNames.join(', ')}`;
+        ws.classList.remove('hidden');
+      } else {
+        ws.classList.add('hidden');
+      }
+    }
+  } else if (!forExport && $('sWarnStrip')) {
+    $('sWarnStrip').classList.add('hidden');
   }
 }
 
@@ -1092,12 +1399,15 @@ function seekScene(ms) {
 function syncLayerInspector() {
   const l = getSelectedLayer();
   if (!l) return;
-  $('slTypeBadge').textContent = l.type === 'character' ? 'Karakter' : (l.type === 'bubble' ? 'Taleboble' : 'Billed-lag');
+  $('slTypeBadge').textContent = l.type === 'character' ? 'Character' : (l.type === 'bubble' ? 'Comic Bubble' : l.type === 'vectorOverlay' ? 'Vector Overlay' : 'Image');
   $('slName').value = l.name || '';
   $('slParallax').value = l.parallax ?? 1.0;
   $('slParallaxVal').textContent = `${Number(l.parallax ?? 1.0).toFixed(2)}×`;
   $('slOpacity').value = l.opacity ?? 1.0;
   $('slOpacityVal').textContent = `${Math.round((l.opacity ?? 1.0) * 100)}%`;
+  if ($('slIsEasterEgg')) $('slIsEasterEgg').checked = l.role === 'easterEgg';
+  if ($('slSteppedFps')) $('slSteppedFps').value = l.steppedFps || '';
+  if ($('slPhaseOff')) $('slPhaseOff').value = l.loopPhaseOffset || '';
 
   // v5: Layer visibility (inMs / outMs)
   if ($('slInSec')) $('slInSec').value = ((Number(l.inMs) || 0) / 1000).toFixed(1);
@@ -1123,6 +1433,11 @@ function syncLayerInspector() {
     $('slBubbleBg').value = l.bgColor || '#faf4e6';
     $('slBubbleFg').value = l.textColor || '#231b15';
     $('slBubblePop').checked = l.popAnim !== false;
+    if ($('slReadWarnBadge')) {
+      const rw = checkReadingSpeed(l, sceneState.scene);
+      $('slReadWarnBadge').textContent = rw || '';
+      $('slReadWarnBadge').classList.toggle('hidden', !rw);
+    }
   } else {
     $('slClipB').value = l.clipBottom || 0;
     $('slClipBVal').textContent = `${Math.round((l.clipBottom || 0) * 100)}%`;
@@ -1218,6 +1533,11 @@ function syncCameraInspector() {
   $('camX').value = Math.round(cam.x); $('camXVal').textContent = `${Math.round(cam.x)} px`;
   $('camY').value = Math.round(cam.y); $('camYVal').textContent = `${Math.round(cam.y)} px`;
   $('camZoom').value = cam.zoom; $('camZoomVal').textContent = `${Math.round(cam.zoom * 100)}%`;
+  if ($('camFocalLabel')) {
+    const fx = Number(sc.camera?.focalX ?? 0.5).toFixed(2);
+    const fy = Number(sc.camera?.focalY ?? 0.5).toFixed(2);
+    $('camFocalLabel').textContent = `${fx}, ${fy}`;
+  }
 }
 
 /* === Scene Comments & Pins === */
@@ -1307,9 +1627,30 @@ function renderSceneComments() {
   });
 }
 
-/* === Direct Canvas Dragging & Pin Placement === */
+/* === Direct Canvas Dragging, Focal Point Click, Inline Bubble Edit & Pin Placement === */
+function setFocalMode(on) {
+  sceneState.focalMode = on;
+  $('sceneCanvasFrame')?.classList.toggle('focal-mode', on);
+  $('sFocalBanner')?.classList.toggle('hidden', !on);
+  $('sBtnFocalMode')?.classList.toggle('btn-pin-active', on);
+}
+
 $('sceneCanvasFrame').addEventListener('mousedown', e => {
+  if (e.target && e.target.id === 'inlineBubbleInput') return;
   const rect = $('sceneCanvasFrame').getBoundingClientRect();
+  if (sceneState.focalMode && sceneState.scene) {
+    const fx = Math.max(0.05, Math.min(0.95, (e.clientX - rect.left) / rect.width));
+    const fy = Math.max(0.05, Math.min(0.95, (e.clientY - rect.top) / rect.height));
+    pushSceneUndo();
+    sceneState.scene.camera = sceneState.scene.camera || { keyframes: [] };
+    sceneState.scene.camera.focalX = Number(fx.toFixed(3));
+    sceneState.scene.camera.focalY = Number(fy.toFixed(3));
+    setFocalMode(false);
+    syncCameraInspector();
+    scheduleSceneSave();
+    toast(`Zoom focal point set (${fx.toFixed(2)}, ${fy.toFixed(2)}) 🎯`);
+    return;
+  }
   if (sceneState.pinMode) {
     const x = Math.max(0.03, Math.min(0.97, (e.clientX - rect.left) / rect.width));
     const y = Math.max(0.03, Math.min(0.97, (e.clientY - rect.top) / rect.height));
@@ -1318,15 +1659,15 @@ $('sceneCanvasFrame').addEventListener('mousedown', e => {
     renderScenePins();
     const info = $('sPendingPinInfo');
     info.style.display = 'block';
-    info.textContent = `📍 Nål sat ved ${(sceneState.tMs / 1000).toFixed(2)}s — skriv din kommentar og gem!`;
+    info.textContent = `📍 Pin dropped at ${(sceneState.tMs / 1000).toFixed(2)}s — write note & save!`;
     $('sCommentInput').focus();
     return;
   }
 
   const sel = getSelectedLayer();
-  if (!sel) return;
+  if (!sel || sceneState.scene?.locked) return;
   sceneState.playing = false;
-  $('sBtnPlay').textContent = 'Afspil';
+  $('sBtnPlay').textContent = 'Play';
   sceneState.dragging = true;
   sceneState.dragMoved = false;
   $('sceneCanvasFrame').classList.add('dragging');
@@ -1394,9 +1735,146 @@ $('sOptCamera').addEventListener('change', e => sceneState.opts.camera = e.targe
 $('sOptPath').addEventListener('change', e => sceneState.opts.path = e.target.checked);
 $('sOptPins').addEventListener('change', e => { sceneState.opts.pins = e.target.checked; renderScenePins(); });
 $('sOptSafe').addEventListener('change', e => sceneState.opts.safe = e.target.checked);
+$('sOptSafeZones')?.addEventListener('change', e => sceneState.opts.safeZones = e.target.checked);
+$('sOptEasterEggs')?.addEventListener('change', e => sceneState.opts.easterEggs = e.target.checked);
+$('sBtnFocalMode')?.addEventListener('click', () => setFocalMode(!sceneState.focalMode));
+
+// Scene Lock & A/B Takes & Quick Render
+$('sBtnLock')?.addEventListener('click', async () => {
+  const sc = sceneState.scene;
+  if (!sc) return;
+  const nextLocked = !sc.locked;
+  try {
+    const res = await api(`/api/scenes/${sc.id}`, {
+      method: 'PUT',
+      body: JSON.stringify({ locked: nextLocked, force: true }),
+    });
+    sceneState.scene = res.scene;
+    $('sBtnLock').textContent = nextLocked ? '🔒 Locked' : '🔓 Unlocked';
+    $('sBtnLock').classList.toggle('btn-locked', nextLocked);
+    const r = await api('/api/scenes');
+    sceneState.scenes = r.scenes || [];
+    renderSceneList();
+    toast(nextLocked ? 'Scene locked (protected from batch edits)' : 'Scene unlocked');
+  } catch (e) {
+    toast('Lock error: ' + e.message);
+  }
+});
+
+$('sTakeSel')?.addEventListener('change', async e => {
+  const sc = sceneState.scene;
+  if (!sc) return;
+  try {
+    const res = await api(`/api/scenes/${sc.id}/takes`, {
+      method: 'POST',
+      body: JSON.stringify({ action: 'switch', take: e.target.value }),
+    });
+    sceneState.scene = res.scene;
+    await window.preloadSceneResources(sceneState.scene);
+    renderLayerStack(); renderMultiTrack(); syncLayerInspector(); syncCameraInspector();
+    toast(`Switched to Take ${e.target.value}`);
+  } catch (err) {
+    e.target.value = sc.activeTake || 'A';
+    toast(err.message);
+  }
+});
+
+$('sBtnCloneTake')?.addEventListener('click', async () => {
+  const sc = sceneState.scene;
+  if (!sc) return;
+  const from = sc.activeTake || 'A';
+  const to = from === 'A' ? 'B' : 'A';
+  try {
+    const res = await api(`/api/scenes/${sc.id}/takes`, {
+      method: 'POST',
+      body: JSON.stringify({ action: 'clone', from, to }),
+    });
+    sceneState.scene = res.scene;
+    if ($('sTakeSel')) {
+      const keys = Object.keys(res.scene.takes || {});
+      $('sTakeSel').innerHTML = keys.map(k => `<option value="${k}">${k}</option>`).join('');
+      $('sTakeSel').value = to;
+    }
+    toast(`Cloned Take ${from} -> Take ${to}`);
+  } catch (err) {
+    toast(err.message);
+  }
+});
+
+$('sBtnQuickRender')?.addEventListener('click', async () => {
+  const sc = sceneState.scene;
+  if (!sc) return;
+  toast(`Quick-rendering '${sc.name}' to MP4...`);
+  try {
+    const res = await api(`/api/scenes/${sc.id}/quick-render`, {
+      method: 'POST',
+      body: JSON.stringify({ showEasterEggs: sceneState.opts.easterEggs }),
+    });
+    if (res.downloadUrl) {
+      const a = document.createElement('a');
+      a.href = res.downloadUrl;
+      a.download = res.filename || `quick_${sc.id}.mp4`;
+      a.click();
+    }
+    toast(`Quick Render complete (${(res.durationMs / 1000).toFixed(1)}s MP4) ✓`);
+  } catch (err) {
+    toast('Quick Render failed: ' + err.message);
+  }
+});
+
+// Inline Double-Click Bubble Text Edit on Canvas
+$('sceneCanvasFrame')?.addEventListener('dblclick', e => {
+  const sc = sceneState.scene;
+  if (!sc || sc.locked) return;
+  const eff = window.resolveSceneTake ? window.resolveSceneTake(sc) : sc;
+  const rect = $('sceneCanvasFrame').getBoundingClientRect();
+  const W = Number(eff.width || 1280), H = Number(eff.height || 720);
+  const cx = ((e.clientX - rect.left) / rect.width) * W;
+  const cy = ((e.clientY - rect.top) / rect.height) * H;
+  const bubbles = (eff.layers || []).filter(l => l.type === 'bubble' && l.visible !== false && (l.inMs == null || sceneState.tMs >= l.inMs) && (l.outMs == null || sceneState.tMs <= l.outMs));
+  let hit = null, bestDist = 260;
+  for (const b of bubbles) {
+    const pos = evalLayerWorld(b, sceneState.tMs, eff);
+    const d = Math.hypot(pos.x - cx, pos.y - cy);
+    if (d < bestDist) { bestDist = d; hit = { layer: b, pos }; }
+  }
+  if (!hit) return;
+  sceneState.selectedLayerId = hit.layer.id;
+  renderLayerStack(); syncLayerInspector();
+  const inp = $('inlineBubbleInput');
+  if (!inp) return;
+  inp.value = hit.layer.text || '';
+  inp.style.left = `${(hit.pos.x / W) * 100}%`;
+  inp.style.top = `${(hit.pos.y / H) * 100}%`;
+  inp.classList.remove('hidden');
+  inp.focus();
+  inp.select();
+  const commit = () => {
+    if (inp.classList.contains('hidden')) return;
+    inp.classList.add('hidden');
+    if (inp.value !== hit.layer.text) {
+      pushSceneUndo();
+      hit.layer.text = inp.value;
+      syncLayerInspector();
+      scheduleSceneSave();
+    }
+    inp.removeEventListener('blur', commit);
+  };
+  inp.addEventListener('blur', commit);
+  inp.onkeydown = ke => {
+    if (ke.key === 'Enter' && !ke.shiftKey) { ke.preventDefault(); commit(); }
+    if (ke.key === 'Escape') { inp.classList.add('hidden'); }
+  };
+});
 
 // Layer property editors
 $('slName').addEventListener('input', e => { const l = getSelectedLayer(); if (l) { pushSceneUndo('sl_name'); l.name = e.target.value; renderLayerStack(); renderMultiTrack(); scheduleSceneSave(); } });
+$('slIsEasterEgg')?.addEventListener('change', e => { const l = getSelectedLayer(); if (l) { pushSceneUndo(); l.role = e.target.checked ? 'easterEgg' : 'main'; renderLayerStack(); scheduleSceneSave(); } });
+$('slSteppedFps')?.addEventListener('change', e => { const l = getSelectedLayer(); if (l) { pushSceneUndo(); const v = parseInt(e.target.value || '0', 10); l.steppedFps = v > 0 ? v : null; scheduleSceneSave(); } });
+$('slPhaseOff')?.addEventListener('change', e => { const l = getSelectedLayer(); if (l) { pushSceneUndo(); const v = parseInt(e.target.value || '0', 10); l.loopPhaseOffset = v > 0 ? v : 0; scheduleSceneSave(); } });
+$('sStyleMode')?.addEventListener('change', e => { if (sceneState.scene) { pushSceneUndo(); sceneState.scene.styleMode = e.target.value; scheduleSceneSave(); } });
+$('sBassPulse')?.addEventListener('input', e => { if (sceneState.scene) { pushSceneUndo('fx_bp'); sceneState.scene.fx = sceneState.scene.fx || {}; sceneState.scene.fx.bassPulse = parseFloat(e.target.value); if ($('sBassPulseVal')) $('sBassPulseVal').textContent = `${Math.round(sceneState.scene.fx.bassPulse * 100)}%`; scheduleSceneSave(); } });
+$('sSpeedLines')?.addEventListener('input', e => { if (sceneState.scene) { pushSceneUndo('fx_sl'); sceneState.scene.fx = sceneState.scene.fx || {}; sceneState.scene.fx.speedLines = parseFloat(e.target.value); if ($('sSpeedLinesVal')) $('sSpeedLinesVal').textContent = `${Math.round(sceneState.scene.fx.speedLines * 100)}%`; scheduleSceneSave(); } });
 $('slParallax').addEventListener('input', e => { const l = getSelectedLayer(); if (l) { pushSceneUndo('sl_par'); l.parallax = parseFloat(e.target.value); $('slParallaxVal').textContent = `${l.parallax.toFixed(2)}×`; renderLayerStack(); scheduleSceneSave(); } });
 $('slOpacity').addEventListener('input', e => { const l = getSelectedLayer(); if (l) { pushSceneUndo('sl_op'); l.opacity = parseFloat(e.target.value); $('slOpacityVal').textContent = `${Math.round(l.opacity * 100)}%`; scheduleSceneSave(); } });
 $('slFlipX').addEventListener('change', e => { const l = getSelectedLayer(); if (l) { pushSceneUndo(); l.flipX = e.target.checked; scheduleSceneSave(); } });
@@ -1880,6 +2358,27 @@ if ($('sExpMp4')) {
 window.addEventListener('keydown', e => {
   if (!sceneState.active) return;
   if (e.key === 'Escape' && sceneState.pinMode) { setScenePinMode(false); return; }
+  if (e.key === 'Escape' && sceneState.focalMode) { setFocalMode(false); return; }
   if (['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName)) return;
   if (e.code === 'Space') { e.preventDefault(); $('sBtnPlay').click(); }
 });
+
+// Live Hot-Reload via Server-Sent Events (/api/events)
+(function initHotReload() {
+  if (typeof EventSource === 'undefined') return;
+  try {
+    const es = new EventSource('/api/events');
+    es.addEventListener('reload', async () => {
+      if (sceneState.dragging || sceneState.saveTimer) return;
+      if (sceneState.active && sceneState.sceneId) {
+        sceneState.assetImgs.clear();
+        await selectScene(sceneState.sceneId);
+        toast('Hot-reloaded from disk ↻');
+      } else if (typeof filmState !== 'undefined' && filmState.active && filmState.filmId) {
+        sceneState.assetImgs.clear();
+        await window.initOrRefreshFilmStudio();
+        toast('Film hot-reloaded from disk ↻');
+      }
+    });
+  } catch (_) {}
+})();

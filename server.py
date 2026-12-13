@@ -24,9 +24,15 @@ STATIC_DIR = os.path.join(ROOT, "static")
 LIBRARY_DIR = os.path.join(ROOT, "library")
 SCENES_DIR = os.path.join(ROOT, "scenes")
 FILMS_DIR = os.path.join(ROOT, "films")
+RAW_MEDIA_DIR = os.path.join(ROOT, "raw-media")
+EXPORTS_DIR = os.path.join(ROOT, "exports")
+SCRIPTS_DIR = os.path.join(ROOT, "scripts")
+PROJECT_JSON = os.path.join(ROOT, "project.json")
 os.makedirs(LIBRARY_DIR, exist_ok=True)
 os.makedirs(SCENES_DIR, exist_ok=True)
 os.makedirs(FILMS_DIR, exist_ok=True)
+os.makedirs(RAW_MEDIA_DIR, exist_ok=True)
+os.makedirs(EXPORTS_DIR, exist_ok=True)
 
 ASPECT_PRESETS = {
     "16:9": (1280, 720),
@@ -70,10 +76,34 @@ from engine.exporter import (
 from engine.preview import (
     action_contact_sheet,
     film_contact_sheet,
+    render_film_mp4,
     render_scene_frame,
     scene_contact_sheet,
     to_png_bytes,
 )
+from engine.beats import analyze_audio_beats
+
+
+def compute_watch_stamp() -> str:
+    """Compute lightweight mtime fingerprint across project.json, scenes/, films/, library/ for SSE hot-reload."""
+    latest = 0.0
+    count = 0
+    if os.path.exists(PROJECT_JSON):
+        latest = max(latest, os.path.getmtime(PROJECT_JSON))
+        count += 1
+    for base in (SCENES_DIR, FILMS_DIR, LIBRARY_DIR):
+        if not os.path.isdir(base):
+            continue
+        for dp, _, fns in os.walk(base):
+            for fn in fns:
+                if fn.endswith((".json", ".png", ".jpg", ".jpeg", ".webp")):
+                    p = os.path.join(dp, fn)
+                    try:
+                        latest = max(latest, os.path.getmtime(p))
+                        count += 1
+                    except OSError:
+                        pass
+    return f"{count}:{latest:.3f}"
 
 
 def list_scenes() -> list[dict]:
@@ -96,6 +126,10 @@ def list_scenes() -> list[dict]:
                 "durationMs": data.get("durationMs", 7000),
                 "layerCount": len(data.get("layers", [])),
                 "openComments": open_c,
+                "locked": bool(data.get("locked", False)),
+                "activeTake": data.get("activeTake", "A"),
+                "takeKeys": list((data.get("takes") or {}).keys()) or ["A"],
+                "styleMode": data.get("styleMode", "spiderverse" if asp == "9:16" else "classic"),
             })
     return items
 
@@ -476,6 +510,52 @@ class CelStudioHandler(BaseHTTPRequestHandler):
                 img = action_contact_sheet(ROOT, cid, aid, width=w, cols=cols)
                 return self._send_bytes(to_png_bytes(img), "image/png")
 
+            # GET /api/events — Server-Sent Events live hot-reload stream
+            if path == "/api/events":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                last_stamp = compute_watch_stamp()
+                try:
+                    self.wfile.write(f"event: ready\ndata: {json.dumps({'stamp': last_stamp})}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+                    for _ in range(120):
+                        time.sleep(0.6)
+                        cur_stamp = compute_watch_stamp()
+                        if cur_stamp != last_stamp:
+                            last_stamp = cur_stamp
+                            self.wfile.write(f"event: reload\ndata: {json.dumps({'stamp': cur_stamp})}\n\n".encode("utf-8"))
+                            self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+                return
+
+            # GET /api/project — Unified file-first project.json
+            if path == "/api/project":
+                if not os.path.exists(PROJECT_JSON):
+                    return self._send_json({"exists": False, "project": None})
+                return self._send_json({"exists": True, "project": read_json(PROJECT_JSON)})
+
+            # GET /api/library/<subpath> — Serve shared library assets (locations, props, styles, characters)
+            if path.startswith("/api/library/"):
+                rel_lib = urllib.parse.unquote(path[len("/api/library/"):]).lstrip("/")
+                fpath = safe_join(LIBRARY_DIR, rel_lib)
+                if not os.path.isfile(fpath):
+                    return self._send_json({"error": "Library asset not found"}, 404)
+                ctype, _ = mimetypes.guess_type(fpath)
+                return self._send_bytes(open(fpath, "rb").read(), ctype or "application/octet-stream")
+
+            # GET /api/exports/<fname> — Download rendered MP4 exports
+            m = re.match(r"^/api/exports/([^/]+)$", path)
+            if m:
+                fname = os.path.basename(m.group(1))
+                fpath = safe_join(EXPORTS_DIR, fname)
+                if not os.path.isfile(fpath):
+                    return self._send_json({"error": "Export not found"}, 404)
+                return self._send_bytes(open(fpath, "rb").read(), "video/mp4", filename=fname)
+
             # GET /api/scenes
             if path == "/api/scenes":
                 return self._send_json({"scenes": list_scenes()})
@@ -499,7 +579,8 @@ class CelStudioHandler(BaseHTTPRequestHandler):
                 qs = urllib.parse.parse_qs(parsed.query)
                 t_ms = float(qs.get("t", ["0"])[0])
                 w = int(qs.get("w", ["800"])[0])
-                img = render_scene_frame(ROOT, read_json(sjson), t_ms, width=w)
+                show_ee = qs.get("showEasterEggs", ["1"])[0] != "0"
+                img = render_scene_frame(ROOT, read_json(sjson), t_ms, width=w, show_easter_eggs=show_ee)
                 return self._send_bytes(to_png_bytes(img), "image/png")
 
             # GET /api/scenes/<sid>/contact-sheet.png?n=8&w=1600&cols=4
@@ -906,12 +987,13 @@ class CelStudioHandler(BaseHTTPRequestHandler):
 
             # POST /api/scenes — Create a new Multiplane scene (9:16 Reels, 4:5, 1:1, or 16:9)
             if path == "/api/scenes":
-                name = (body.get("name") or "Ny Scene").strip()
+                name = (body.get("name") or "New Scene").strip()
                 sid = slugify(body.get("id") or name)
                 sdir = safe_join(SCENES_DIR, sid)
                 os.makedirs(os.path.join(sdir, "assets"), exist_ok=True)
                 w, h, asp = resolve_aspect_size(body.get("aspect"), body.get("width"), body.get("height"))
                 dur = int(body.get("durationMs", 8000))
+                style_mode = body.get("styleMode") or ("spiderverse" if asp == "9:16" else "classic")
                 sdata = {
                     "id": sid,
                     "name": name,
@@ -919,8 +1001,14 @@ class CelStudioHandler(BaseHTTPRequestHandler):
                     "height": h,
                     "aspect": asp,
                     "durationMs": dur,
-                    "fps": 24,
+                    "fps": 30 if asp == "9:16" else 24,
+                    "locked": False,
+                    "styleMode": style_mode,
+                    "activeTake": "A",
+                    "fx": {"bassPulse": 0.0, "cmykHitMs": [], "shakeHits": [], "speedLines": 0.0},
                     "camera": {
+                        "focalX": 0.5,
+                        "focalY": 0.5,
                         "keyframes": [
                             {"t": 0, "x": 0, "y": 0, "zoom": 1.0, "ease": "easeInOut"},
                             {"t": dur, "x": 0, "y": 0, "zoom": 1.0, "ease": "easeOut"},
@@ -931,6 +1019,85 @@ class CelStudioHandler(BaseHTTPRequestHandler):
                 }
                 write_json(os.path.join(sdir, "scene.json"), sdata)
                 return self._send_json({"scene": sdata, "scenes": list_scenes()}, 201)
+
+            # POST /api/scenes/<sid>/takes — Non-destructive A/B takes (clone or switch)
+            m = re.match(r"^/api/scenes/([^/]+)/takes$", path)
+            if m:
+                sid = slugify(m.group(1))
+                sjson = safe_join(SCENES_DIR, sid, "scene.json")
+                if not os.path.exists(sjson):
+                    return self._send_json({"error": "Scene not found"}, 404)
+                cur = read_json(sjson)
+                if cur.get("locked") and not body.get("force"):
+                    return self._send_json({"error": "Scene is locked. Unlock it before editing takes."}, 423)
+                takes = cur.get("takes") or {}
+                if "A" not in takes:
+                    takes["A"] = {
+                        "camera": cur.get("camera", {}),
+                        "layers": cur.get("layers", []),
+                        "fx": cur.get("fx", {}),
+                        "styleMode": cur.get("styleMode", "spiderverse"),
+                        "durationMs": cur.get("durationMs", 5000),
+                    }
+                action_kind = body.get("action", "switch")
+                if action_kind == "clone":
+                    src = body.get("from", cur.get("activeTake", "A"))
+                    dst = body.get("to", "B" if src == "A" else "A")
+                    if src not in takes:
+                        return self._send_json({"error": f"Source take '{src}' not found"}, 404)
+                    takes[dst] = json.loads(json.dumps(takes[src]))
+                    cur["takes"] = takes
+                    cur["activeTake"] = dst
+                    for k in ("camera", "layers", "fx", "styleMode", "durationMs"):
+                        if k in takes[dst]:
+                            cur[k] = takes[dst][k]
+                else:
+                    target = body.get("take", "A")
+                    if target not in takes:
+                        return self._send_json({"error": f"Take '{target}' not found"}, 404)
+                    # Save current active take state before switching
+                    prev = cur.get("activeTake", "A")
+                    takes[prev] = {
+                        "camera": cur.get("camera", {}),
+                        "layers": cur.get("layers", []),
+                        "fx": cur.get("fx", {}),
+                        "styleMode": cur.get("styleMode", "spiderverse"),
+                        "durationMs": cur.get("durationMs", 5000),
+                    }
+                    cur["takes"] = takes
+                    cur["activeTake"] = target
+                    for k in ("camera", "layers", "fx", "styleMode", "durationMs"):
+                        if k in takes[target]:
+                            cur[k] = takes[target][k]
+                write_json(sjson, cur)
+                return self._send_json({"ok": True, "scene": cur, "scenes": list_scenes()})
+
+            # POST /api/scenes/<sid>/quick-render — Fast deterministic MP4 render of a single scene
+            m = re.match(r"^/api/scenes/([^/]+)/quick-render$", path)
+            if m:
+                if not has_ffmpeg():
+                    return self._send_json({"error": "ffmpeg is not installed (run: brew install ffmpeg)"}, 400)
+                sid = slugify(m.group(1))
+                sjson = safe_join(SCENES_DIR, sid, "scene.json")
+                if not os.path.exists(sjson):
+                    return self._send_json({"error": "Scene not found"}, 404)
+                sc = read_json(sjson)
+                show_ee = bool(body.get("showEasterEggs", True))
+                w = int(body.get("width") or sc.get("width") or 1080)
+                h = int(body.get("height") or sc.get("height") or 1920)
+                fps = int(body.get("fps") or 30)
+                out_name = f"quick_{sid}.mp4"
+                out_path = safe_join(EXPORTS_DIR, out_name)
+                film_stub = {"id": f"quick_{sid}", "width": w, "height": h, "fps": fps, "audio": {"muteOnExport": True}, "clips": [{"sceneId": sid}]}
+                res = render_film_mp4(ROOT, film_stub, out_path, scene_id=sid, show_easter_eggs=show_ee)
+                return self._send_json({**res, "downloadUrl": f"/api/exports/{out_name}", "filename": out_name})
+
+            # POST /api/scout-media — Run local EXIF/GPS media scouter
+            if path == "/api/scout-media":
+                from scripts.scout_media import scout_media
+                make_sheets = bool(body.get("contactSheets", False))
+                idx = scout_media(ROOT, make_contact_sheets=make_sheets)
+                return self._send_json(idx)
 
             # POST /api/scenes/<sid>/upload-layer — Upload background/prop/foreground image layer
             m = re.match(r"^/api/scenes/([^/]+)/upload-layer$", path)
@@ -1031,7 +1198,7 @@ class CelStudioHandler(BaseHTTPRequestHandler):
                 write_json(os.path.join(fdir, "film.json"), fdata)
                 return self._send_json({"film": fdata, "films": list_films()}, 201)
 
-            # POST /api/films/<fid>/upload-audio — Attach local reference music track (.mp3/.m4a/.wav/.ogg)
+            # POST /api/films/<fid>/upload-audio — Attach local reference audio or video clip (.mp3/.m4a/.wav/.ogg/.mov/.mp4)
             m = re.match(r"^/api/films/([^/]+)/upload-audio$", path)
             if m:
                 fid = slugify(m.group(1))
@@ -1043,15 +1210,29 @@ class CelStudioHandler(BaseHTTPRequestHandler):
                 data_url = body.get("audioDataUrl", "")
                 orig_name = os.path.basename(body.get("name") or "music.mp3")
                 if not data_url:
-                    return self._send_json({"error": "Mangler lydfil"}, 400)
+                    return self._send_json({"error": "Missing audio file"}, 400)
                 ext = os.path.splitext(orig_name)[1].lower()
-                if ext not in (".mp3", ".m4a", ".wav", ".ogg", ".aac", ".flac"):
+                if ext not in (".mp3", ".m4a", ".wav", ".ogg", ".aac", ".flac", ".mov", ".mp4"):
                     ext = ".mp3"
                 raw_audio = base64.b64decode(data_url.split(",", 1)[-1])
                 audio_dir = os.path.join(fdir, "audio")
                 os.makedirs(audio_dir, exist_ok=True)
-                fname = f"ref_{int(time.time() * 1000)}{ext}"
-                open(os.path.join(audio_dir, fname), "wb").write(raw_audio)
+                ts_ms = int(time.time() * 1000)
+                if ext in (".mov", ".mp4") and has_ffmpeg():
+                    with tempfile.TemporaryDirectory() as tmp:
+                        vid_p = os.path.join(tmp, f"in{ext}")
+                        open(vid_p, "wb").write(raw_audio)
+                        fname = f"ref_{ts_ms}.m4a"
+                        out_p = os.path.join(audio_dir, fname)
+                        proc = subprocess.run(
+                            ["ffmpeg", "-y", "-v", "error", "-i", vid_p, "-vn", "-c:a", "aac", "-b:a", "192k", out_p],
+                            capture_output=True, text=True, timeout=60,
+                        )
+                        if proc.returncode != 0 or not os.path.exists(out_p):
+                            return self._send_json({"error": f"Could not extract audio from video: {proc.stderr[-200:]}"}, 400)
+                else:
+                    fname = f"ref_{ts_ms}{ext}"
+                    open(os.path.join(audio_dir, fname), "wb").write(raw_audio)
                 cur_audio = film.get("audio") or {}
                 cur_audio.update({
                     "file": fname,
@@ -1063,6 +1244,56 @@ class CelStudioHandler(BaseHTTPRequestHandler):
                 film["audio"] = cur_audio
                 write_json(fjson, film)
                 return self._send_json({"film": film, "films": list_films()})
+
+            # POST /api/films/<fid>/analyze-beats — Analyze reference audio beats & 808 accents
+            m = re.match(r"^/api/films/([^/]+)/analyze-beats$", path)
+            if m:
+                fid = slugify(m.group(1))
+                fdir = safe_join(FILMS_DIR, fid)
+                fjson = os.path.join(fdir, "film.json")
+                if not os.path.exists(fjson):
+                    return self._send_json({"error": "Film not found"}, 404)
+                film = read_json(fjson)
+                aud = film.get("audio") or {}
+                afile = aud.get("file")
+                if not afile:
+                    return self._send_json({"error": "No reference audio uploaded for this film"}, 400)
+                cand = safe_join(fdir, "audio", os.path.basename(afile))
+                if not os.path.exists(cand):
+                    cand = os.path.join(ROOT, afile)
+                if not os.path.exists(cand):
+                    return self._send_json({"error": "Reference audio file missing on disk"}, 404)
+                target_bpm = float(body.get("targetBpm") or film.get("bpm") or 112.0)
+                off_ms = int(body.get("offsetMs") if body.get("offsetMs") is not None else (aud.get("offsetMs") or 0))
+                res = analyze_audio_beats(cand, target_bpm=target_bpm, offset_ms=off_ms)
+                film["bpm"] = res["bpm"]
+                film["beats"] = res["beats"]
+                film["bars"] = res["bars"]
+                film["accents"] = res["accents"]
+                aud["offsetMs"] = off_ms
+                film["audio"] = aud
+                write_json(fjson, film)
+                return self._send_json({"ok": True, "analysis": res, "film": film})
+
+            # POST /api/films/<fid>/render-mp4 — Deterministic 30fps H.264 MP4 render
+            m = re.match(r"^/api/films/([^/]+)/render-mp4$", path)
+            if m:
+                if not has_ffmpeg():
+                    return self._send_json({"error": "ffmpeg is not installed (run: brew install ffmpeg)"}, 400)
+                fid = slugify(m.group(1))
+                fjson = safe_join(FILMS_DIR, fid, "film.json")
+                if not os.path.exists(fjson):
+                    return self._send_json({"error": "Film not found"}, 404)
+                film = read_json(fjson)
+                if "muteOnExport" in body:
+                    film.setdefault("audio", {})["muteOnExport"] = bool(body["muteOnExport"])
+                show_ee = bool(body.get("showEasterEggs", True))
+                out_name = re.sub(r"[^a-zA-Z0-9_.-]+", "_", body.get("filename") or f"{fid}_9x16.mp4")
+                if not out_name.endswith(".mp4"):
+                    out_name += ".mp4"
+                out_path = safe_join(EXPORTS_DIR, out_name)
+                res = render_film_mp4(ROOT, film, out_path, show_easter_eggs=show_ee)
+                return self._send_json({**res, "downloadUrl": f"/api/exports/{out_name}", "filename": out_name})
 
             return self._send_json({"error": "Not found"}, 404)
         except Exception as exc:
@@ -1102,7 +1333,12 @@ class CelStudioHandler(BaseHTTPRequestHandler):
                 write_json(ajson, cur)
                 return self._send_json({"ok": True, "action": cur})
 
-            # PUT /api/scenes/<sid> — Save full Multiplane scene (including aspect/dimensions!)
+            # PUT /api/project — Update unified project.json
+            if path == "/api/project":
+                write_json(PROJECT_JSON, body)
+                return self._send_json({"ok": True, "project": body})
+
+            # PUT /api/scenes/<sid> — Save full Multiplane scene (enforcing Scene Lock!)
             m = re.match(r"^/api/scenes/([^/]+)$", path)
             if m:
                 sid = slugify(m.group(1))
@@ -1110,9 +1346,24 @@ class CelStudioHandler(BaseHTTPRequestHandler):
                 if not os.path.exists(sjson):
                     return self._send_json({"error": "Scene not found"}, 404)
                 cur = read_json(sjson)
-                for key in ("name", "width", "height", "aspect", "durationMs", "fps", "camera", "layers", "comments"):
+                edit_keys = ("name", "width", "height", "aspect", "durationMs", "fps", "camera", "layers", "comments", "styleMode", "fx", "activeTake", "takes")
+                is_content_edit = any(k in body for k in edit_keys)
+                if cur.get("locked") is True and is_content_edit and not body.get("force"):
+                    return self._send_json({"error": "Scene is locked. Unlock it before editing."}, 423)
+
+                for key in (*edit_keys, "locked"):
                     if key in body:
                         cur[key] = body[key]
+                # Keep activeTake synced inside takes map when takes exist
+                if isinstance(cur.get("takes"), dict) and cur.get("activeTake") in cur["takes"]:
+                    ak = cur["activeTake"]
+                    cur["takes"][ak] = {
+                        "camera": cur.get("camera", {}),
+                        "layers": cur.get("layers", []),
+                        "fx": cur.get("fx", {}),
+                        "styleMode": cur.get("styleMode", "spiderverse"),
+                        "durationMs": cur.get("durationMs", 5000),
+                    }
                 write_json(sjson, cur)
                 return self._send_json({"ok": True, "scene": cur})
 
@@ -1124,7 +1375,7 @@ class CelStudioHandler(BaseHTTPRequestHandler):
                 if not os.path.exists(fjson):
                     return self._send_json({"error": "Film not found"}, 404)
                 cur = read_json(fjson)
-                for key in ("name", "width", "height", "aspect", "fps", "audio", "beats", "clips"):
+                for key in ("name", "width", "height", "aspect", "fps", "bpm", "audio", "beats", "bars", "accents", "clips", "globalEasterEggsVisible"):
                     if key in body:
                         cur[key] = body[key]
                 write_json(fjson, cur)

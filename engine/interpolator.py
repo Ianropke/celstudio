@@ -449,3 +449,27 @@ def build_interpolated_sequence(
     }
     json.dump(manifest, open(manifest_path, "w", encoding="utf-8"), indent=2, ensure_ascii=False)
     return manifest
+
+
+def ensure_action_smooth_rife(
+    root_dir: str,
+    char_id: str,
+    action_id: str,
+    factor: int = 4,
+    model_name: str = "rife-anime",
+    ink_crispness: float = 0.45,
+) -> dict:
+    """Convenience helper to build/refresh RIFE 2x/4x smooth cache for an action (~14+ fps)."""
+    adir = os.path.join(root_dir, "library", char_id, "actions", action_id)
+    aj = os.path.join(adir, "action.json")
+    if not os.path.exists(aj):
+        raise FileNotFoundError(f"Action not found: {aj}")
+    action = json.load(open(aj, encoding="utf-8"))
+    return build_interpolated_sequence(
+        root_dir=root_dir,
+        action_dir=adir,
+        action=action,
+        factor=factor,
+        model_name=model_name,
+        ink_crispness=ink_crispness,
+    )

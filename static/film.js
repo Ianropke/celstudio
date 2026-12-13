@@ -12,6 +12,8 @@ const filmState = {
   tMs: 0,
   lastTs: 0,
   saveTimer: null,
+  showEasterEggs: true,
+  showSafeZones: false,
   undoStack: [],
   redoStack: [],
   lastUndoKey: null,
@@ -26,9 +28,14 @@ const fBufB = document.createElement('canvas');
 const fCtxB = fBufB.getContext('2d');
 
 const TRANS_LABELS = {
-  cut: '✂ Klip',
+  cut: '✂ Cut',
+  'whip-pan': '💨 Whip-Pan',
+  'object-drop-cut': '🍳 Drop-Cut',
+  'smoke-wipe': '☁ Smoke-Wipe',
+  'snap-zoom': '🔎 Snap-Zoom',
+  'beat-flash': '⚡ Beat-Flash',
   fade: '🌫 Fade',
-  fadeBlack: '🌑 Sort',
+  fadeBlack: '🌑 Black',
   wipeLeft: '➡ Wipe',
   iris: '◎ Iris',
 };
@@ -387,11 +394,13 @@ function renderFilmStoryboard() {
     const card = document.createElement('div');
     card.className = 'sb-clip' + (idx === filmState.selectedClipIdx ? ' active' : '');
     const dur = Math.max(200, Number(cl.durationMs) || 5000);
+    const lockTag = scMeta?.locked ? ' 🔒' : '';
+    const takeTag = scMeta?.activeTake ? ` · Take ${scMeta.activeTake}` : '';
     card.style.flexGrow = String(Math.max(1, Math.round(dur / 1000)));
     card.innerHTML = `
-      <div class="sb-clip-title">${idx + 1}. ${escapeHtml(scMeta?.name || cl.sceneId)}</div>
+      <div class="sb-clip-title">${idx + 1}. ${escapeHtml(scMeta?.name || cl.sceneId)}${lockTag}</div>
       <div class="sb-clip-meta">
-        <span>${(dur / 1000).toFixed(1)}s</span>
+        <span>${(dur / 1000).toFixed(1)}s${takeTag}</span>
         <span>${scMeta?.aspect || ''}</span>
       </div>
     `;
@@ -463,11 +472,61 @@ function renderFilmFrame(ctx, tMs, film = filmState.film) {
 
     if (prevSc) {
       const prevDur = Number(prevClip.durationMs || prevSc.durationMs || 5000);
-      window.renderSceneObject(fCtxA, prevSc, Math.min(prevSc.durationMs || prevDur, prevDur), { targetW: W, targetH: H, useCamera: true });
+      window.renderSceneObject(fCtxA, prevSc, Math.min(prevSc.durationMs || prevDur, prevDur), { targetW: W, targetH: H, useCamera: true, showEasterEggs: filmState.showEasterEggs });
     }
-    window.renderSceneObject(fCtxB, curSc, loc.localMs, { targetW: W, targetH: H, useCamera: true });
+    window.renderSceneObject(fCtxB, curSc, loc.localMs, { targetW: W, targetH: H, useCamera: true, showEasterEggs: filmState.showEasterEggs });
 
-    if (trans === 'fade') {
+    if (trans === 'whip-pan') {
+      const dx = Math.round(W * easeU);
+      ctx.drawImage(fBufA, -dx, 0);
+      ctx.drawImage(fBufB, W - dx, 0);
+    } else if (trans === 'object-drop-cut') {
+      ctx.drawImage(fBufA, 0, 0);
+      if (u < 0.72) {
+        const dropU = Math.pow(u / 0.72, 2);
+        const yOff = Math.round(-H + H * dropU);
+        ctx.drawImage(fBufB, 0, yOff);
+        ctx.fillStyle = '#141418';
+        ctx.fillRect(0, yOff + H - 8, W, 12);
+      } else {
+        const impU = (u - 0.72) / 0.28;
+        const shakeY = Math.round(Math.sin(impU * Math.PI * 3) * 20 * (1 - impU));
+        ctx.drawImage(fBufB, 0, shakeY);
+      }
+    } else if (trans === 'smoke-wipe') {
+      ctx.drawImage(fBufA, 0, 0);
+      ctx.save();
+      ctx.beginPath();
+      const sweepY = H * (1.15 - easeU * 1.45);
+      for (let i = 0; i <= 8; i++) {
+        const cx = (i / 8) * W;
+        const rad = (0.28 + 0.16 * Math.sin(i * 1.7 + u * 5)) * W * (0.4 + easeU * 1.35);
+        const cy = sweepY + Math.sin(i * 2.1) * H * 0.09;
+        ctx.moveTo(cx + rad, cy);
+        ctx.arc(cx, cy, rad, 0, Math.PI * 2);
+      }
+      if (easeU > 0.85) ctx.rect(0, 0, W, H);
+      ctx.clip();
+      ctx.drawImage(fBufB, 0, 0);
+      ctx.restore();
+    } else if (trans === 'snap-zoom') {
+      ctx.save();
+      if (u < 0.5) {
+        const z = 1 + (u * 2) * 0.55;
+        ctx.translate(W / 2, H / 2); ctx.scale(z, z); ctx.translate(-W / 2, -H / 2);
+        ctx.drawImage(fBufA, 0, 0);
+      } else {
+        const z = 1.25 - ((u - 0.5) * 2) * 0.25;
+        ctx.translate(W / 2, H / 2); ctx.scale(z, z); ctx.translate(-W / 2, -H / 2);
+        ctx.drawImage(fBufB, 0, 0);
+      }
+      ctx.restore();
+    } else if (trans === 'beat-flash') {
+      ctx.drawImage(u < 0.35 ? fBufA : fBufB, 0, 0);
+      const flashA = u < 0.35 ? (u / 0.35) : (1 - (u - 0.35) / 0.65);
+      ctx.fillStyle = `rgba(255, 216, 77, ${Math.max(0, Math.min(1, flashA)).toFixed(3)})`;
+      ctx.fillRect(0, 0, W, H);
+    } else if (trans === 'fade') {
       ctx.drawImage(fBufA, 0, 0);
       ctx.save();
       ctx.globalAlpha = easeU;
@@ -494,7 +553,7 @@ function renderFilmFrame(ctx, tMs, film = filmState.film) {
       ctx.clip();
       ctx.drawImage(fBufB, 0, 0);
       ctx.restore();
-      ctx.strokeStyle = '#231b15';
+      ctx.strokeStyle = '#141418';
       ctx.lineWidth = 6;
       ctx.beginPath();
       ctx.moveTo(splitX, 0);
@@ -509,7 +568,7 @@ function renderFilmFrame(ctx, tMs, film = filmState.film) {
       ctx.clip();
       ctx.drawImage(fBufB, 0, 0);
       ctx.restore();
-      ctx.strokeStyle = '#231b15';
+      ctx.strokeStyle = '#141418';
       ctx.lineWidth = 6;
       ctx.beginPath();
       ctx.arc(W / 2, H / 2, maxR * easeU, 0, Math.PI * 2);
@@ -518,7 +577,11 @@ function renderFilmFrame(ctx, tMs, film = filmState.film) {
   } else {
     const scDur = Number(curSc.durationMs || loc.clipDur);
     const sampleT = scDur > 0 ? Math.min(scDur, loc.localMs % Math.max(1, scDur + 1)) : loc.localMs;
-    window.renderSceneObject(ctx, curSc, sampleT, { targetW: W, targetH: H, useCamera: true });
+    window.renderSceneObject(ctx, curSc, sampleT, { targetW: W, targetH: H, useCamera: true, showEasterEggs: filmState.showEasterEggs });
+  }
+  if (filmState.showSafeZones && typeof window.drawIgSafeZones === 'function') {
+    const eff = window.resolveSceneTake ? window.resolveSceneTake(curSc) : curSc;
+    window.drawIgSafeZones(ctx, W, H, eff.layers || [], loc.localMs);
   }
 }
 
@@ -571,12 +634,15 @@ function filmLoop(ts) {
     if (filmState.playing && total > 0) {
       const prevT = filmState.tMs;
       filmState.tMs = (filmState.tMs + dt) % total;
-      // Re-sync reference music on loop wrap
-      if (filmState.tMs < prevT) {
-        const aEl = $('filmAudioEl');
-        if (aEl && aEl.dataset.src) {
+      // Re-sync reference music on loop wrap & enforce hard audioCutMs silence
+      const aEl = $('filmAudioEl');
+      if (aEl && aEl.dataset.src) {
+        const cutMs = filmState.film?.audio?.audioCutMs;
+        if (cutMs && filmState.tMs >= Number(cutMs)) {
+          if (!aEl.paused) aEl.pause();
+        } else if (filmState.tMs < prevT || (aEl.paused && (!cutMs || filmState.tMs < Number(cutMs)))) {
           const off = Number(filmState.film?.audio?.offsetMs || 0);
-          try { aEl.currentTime = Math.max(0, off / 1000); } catch (_) {}
+          try { aEl.currentTime = Math.max(0, (off + filmState.tMs) / 1000); aEl.play().catch(() => {}); } catch (_) {}
         }
       }
       if ($('fScrubSlider')) $('fScrubSlider').value = Math.round(filmState.tMs);
@@ -639,7 +705,27 @@ $('fBtnClearBeats')?.addEventListener('click', () => {
   filmState.film.beats = [];
   renderBeatRuler();
   scheduleFilmSave();
-  toast('Beat-markører ryddet');
+  toast('Beat markers cleared');
+});
+
+$('fOptEasterEggs')?.addEventListener('change', e => { filmState.showEasterEggs = e.target.checked; });
+$('fOptSafeZones')?.addEventListener('change', e => { filmState.showSafeZones = e.target.checked; });
+
+$('fBtnAnalyzeBeats')?.addEventListener('click', async () => {
+  if (!filmState.filmId) return;
+  toast('Analyzing reference audio beats...');
+  try {
+    const offMs = Math.round(parseFloat($('fAudioOffset')?.value || '0') * 1000);
+    const res = await api(`/api/films/${filmState.filmId}/analyze-beats`, {
+      method: 'POST',
+      body: JSON.stringify({ targetBpm: filmState.film?.bpm || 112, offsetMs: offMs }),
+    });
+    filmState.film = res.film;
+    renderBeatRuler();
+    toast(`Detected ${res.analysis.beats.length} beats @ ${res.analysis.bpm} BPM ✓`);
+  } catch (e) {
+    toast('Beat analysis failed: ' + e.message);
+  }
 });
 
 $('fFormatSelect')?.addEventListener('change', e => {
@@ -824,26 +910,32 @@ $('fExpWebm')?.addEventListener('click', async () => {
 
 $('fExpMp4')?.addEventListener('click', async () => {
   const f = filmState.film;
-  if (!f || !f.clips?.length || typeof MediaRecorder === 'undefined') {
-    toast('Tilføj mindst ét klip til filmen først.');
+  if (!f || !f.clips?.length) {
+    toast('Add at least one scene clip to the film first.');
     return;
   }
   if (!state.system?.ffmpeg) {
-    toast('Installér ffmpeg gratis på Mac for Instagram MP4: brew install ffmpeg (brug evt. WebM imens)');
+    toast('Install ffmpeg on Mac for MP4 export: brew install ffmpeg');
     return;
   }
-  const fps = parseInt($('fExpFps')?.value || '30', 10);
-  const asp = (f.aspect || '9:16').replace(':', 'x');
-  const includeAudio = !(f.audio?.muteOnExport !== false) && Boolean(f.audio?.file);
-  const off = Number(f.audio?.offsetMs || 0);
-  toast(`Optager & konverterer samlet film til Instagram MP4 (${asp}, ${fps} fps)...`);
+  toast(`Rendering deterministic 30 fps H.264 MP4 (${f.aspect || '9:16'})...`);
   try {
-    const webmBlob = await recordFilmToWebmBlob(f, fps);
-    const qs = `filmId=${encodeURIComponent(f.id)}&includeAudio=${includeAudio ? '1' : '0'}&audioOffsetMs=${off}`;
-    await window.convertWebmBlobToMp4(webmBlob, `${f.id}_${asp}_${fps}fps.mp4`, qs);
-    toast('Instagram-klar H.264 MP4 klar til upload ✓');
+    const res = await api(`/api/films/${f.id}/render-mp4`, {
+      method: 'POST',
+      body: JSON.stringify({
+        muteOnExport: $('fAudioMuteExport')?.checked !== false,
+        showEasterEggs: filmState.showEasterEggs,
+      }),
+    });
+    if (res.downloadUrl) {
+      const a = document.createElement('a');
+      a.href = res.downloadUrl;
+      a.download = res.filename || `${f.id}_9x16.mp4`;
+      a.click();
+    }
+    toast(`Instagram-ready H.264 MP4 rendered (${res.frames} frames) ✓`);
   } catch (e) {
-    toast('MP4-fejl: ' + e.message);
+    toast('MP4 render failed: ' + e.message);
   }
 });
 
