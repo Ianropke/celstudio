@@ -1,0 +1,56 @@
+#!/bin/bash
+# CelStudio.app launcher: kører serveren mens appen er åben. Cmd+Q i Dock lukker alt.
+APP_RES="$(cd "$(dirname "$0")/../Resources" && pwd)"
+HOME_DIR="$HOME/CelStudio"          # dine tegninger, scener og film bor her
+LOG="$HOME/Library/Logs/CelStudio.log"
+PORT=8765
+VERSION="$(cat "$APP_RES/celstudio/.appversion" 2>/dev/null || echo 0)"
+mkdir -p "$HOME_DIR" "$(dirname "$LOG")"
+
+dialog() { osascript -e "display dialog \"$1\" buttons {\"OK\"} default button 1 with icon caution with title \"CelStudio\"" >/dev/null 2>&1; }
+notify() { osascript -e "display notification \"$1\" with title \"CelStudio\"" >/dev/null 2>&1; }
+
+# Allerede kørende? Åbn bare browseren.
+if curl -s -o /dev/null "http://127.0.0.1:$PORT/api/system"; then
+  open "http://localhost:$PORT"; exit 0
+fi
+
+# Python (macOS' egen python3 beder om Command Line Tools første gang)
+PY=""
+for c in /opt/homebrew/bin/python3 /usr/local/bin/python3 /usr/bin/python3; do
+  [ -x "$c" ] && "$c" -c "import sys,venv;sys.exit(0 if sys.version_info>=(3,9) else 1)" 2>/dev/null && { PY="$c"; break; }
+done
+if [ -z "$PY" ]; then
+  dialog "Python 3 mangler. Et installationsvindue fra Apple kan være åbnet. Installér 'Command Line Tools' (eller kør: brew install python) og start CelStudio igen."
+  /usr/bin/python3 --version >/dev/null 2>&1
+  exit 1
+fi
+
+# Synk programkode, men rør aldrig brugerdata (library, scenes, films)
+INSTALLED="$(cat "$HOME_DIR/.appversion" 2>/dev/null || echo 0)"
+NEWEST="$(printf '%s\n%s\n' "$INSTALLED" "$VERSION" | sort -V | tail -1)"
+# Kun overskriv hvis appen er nyere end det installerede (så en opdatering i appen ikke rulles tilbage)
+if { [ "$INSTALLED" != "$VERSION" ] && [ "$NEWEST" = "$VERSION" ]; } || [ ! -f "$HOME_DIR/server.py" ]; then
+  notify "Opdaterer CelStudio…"
+  rsync -a --exclude 'library/' --exclude 'scenes/' --exclude 'films/' --exclude '.venv' --exclude 'frames_rife' "$APP_RES/celstudio/" "$HOME_DIR/"
+  for d in library scenes films; do [ -d "$HOME_DIR/$d" ] || cp -R "$APP_RES/celstudio/$d" "$HOME_DIR/$d"; done
+fi
+
+# Python-miljø
+if [ ! -f "$HOME_DIR/.venv/.deps_v6" ]; then
+  notify "Første opstart: installerer billedmotor (ca. 1 min)…"
+  { "$PY" -m venv "$HOME_DIR/.venv" && "$HOME_DIR/.venv/bin/python" -m pip install --quiet --upgrade pip \
+    && "$HOME_DIR/.venv/bin/python" -m pip install --quiet pillow numpy && touch "$HOME_DIR/.venv/.deps_v6"; } >>"$LOG" 2>&1
+  if [ ! -f "$HOME_DIR/.venv/.deps_v6" ]; then
+    dialog "Kunne ikke installere billedmotoren (kræver internet første gang). Se log: ~/Library/Logs/CelStudio.log"
+    exit 1
+  fi
+fi
+
+cd "$HOME_DIR"
+"$HOME_DIR/.venv/bin/python" server.py >>"$LOG" 2>&1 &
+SRV=$!
+trap 'kill $SRV 2>/dev/null; exit 0' TERM INT HUP
+for i in $(seq 1 40); do curl -s -o /dev/null "http://127.0.0.1:$PORT/api/system" && break; sleep 0.25; done
+open "http://localhost:$PORT"
+wait $SRV

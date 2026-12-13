@@ -1,0 +1,11 @@
+CELSTUDIO — installation (Mac M1)
+
+1. Dobbeltklik "Installér CelStudio.command"
+   (første gang: højreklik → Åbn → Åbn, fordi Apple ikke kender udvikleren)
+2. CelStudio ligger nu i Programmer. Åbn den som en almindelig app.
+   Browseren åbner automatisk. Cmd+Q på appen i Dock lukker alt.
+
+Dine data: ~/CelStudio (library, scenes, films). Opdateringer overskriver aldrig dem.
+Log: ~/Library/Logs/CelStudio.log
+Valgfrit (hurtigere/glattere frames): kør ~/CelStudio/install-rife-mac.command
+Valgfrit (MP4 til Instagram): brew install ffmpeg
