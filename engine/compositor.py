@@ -23,6 +23,11 @@ def apply_depth_of_field(sprite: Image.Image, parallax: float, dof_cfg: dict | N
     radius = min(max_blur, dist * strength)
     if radius < 0.35:
         return sprite
+    w, h = sprite.size
+    if radius >= 1.4 and max(w, h) >= 640:
+        half = sprite.resize((max(2, w // 2), max(2, h // 2)), Image.Resampling.BILINEAR)
+        half = half.filter(ImageFilter.GaussianBlur(radius=radius * 0.5))
+        return half.resize((w, h), Image.Resampling.BILINEAR)
     return sprite.filter(ImageFilter.GaussianBlur(radius=radius))
 
 

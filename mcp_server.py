@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CelStudio MCP Server v8.1 — lokal Model Context Protocol-server (JSON-RPC 2.0 over stdio).
+"""CelStudio MCP Server v8.2 — Photo-Sketch Fusion (JSON-RPC 2.0 over stdio).
 
 Ingen eksterne MCP-pakker kræves: ren Python 3 stdlib + CelStudios egen Pillow/NumPy/FFmpeg-motor.
 Giver AI-assistenter fulde agent-first værktøjer til at:
@@ -27,9 +27,10 @@ from engine.agent_tools import (
     validate_scene_qa,
 )
 from engine.analysis import apply_timing_preset, compute_gap_scores
+from engine.depth_matte import extract_ink_contours, slice_photo_depth_layers
 from engine.interpolator import ensure_action_smooth_rife
 from engine.lipsync import analyze_lipsync
-from engine.mixed_media import track_video_point
+from engine.mixed_media import track_video_planar, track_video_point
 from engine.preview import (
     action_contact_sheet,
     film_contact_sheet,
@@ -317,6 +318,9 @@ def tool_add_layer(args: dict) -> dict:
         "contactShadow", "footLock", "motionBlur", "bob", "parent", "config", "preset",
         "role", "loopPhaseOffset", "flipX", "cues", "mouthSize", "visemeFiles",
         "liveActionMatch", "occlusionMask", "eyeWidth", "intervalMs", "skinColor", "closedFile", "defaultFile",
+        "blendMode", "photoStyle", "watercolorMask", "scrapbookFrame", "freezeFrame", "fit",
+        "points", "curved", "drawStartMs", "drawEndMs", "color", "width", "arrowEnd", "dashed",
+        "markers", "label", "labelAt", "labelOffset", "title", "subtitle", "sealLabel", "caption", "textPosition",
     ):
         if args.get(opt) is not None:
             layer[opt] = args[opt]
@@ -343,7 +347,8 @@ def tool_update_layer(args: dict) -> dict:
         "bubbleStyle", "tailDir", "fontSize", "popAnim", "parent", "bob",
         "pivotX", "pivotY", "lineBoil", "breathing", "contactShadow",
         "footLock", "motionBlur", "steppedFps", "role", "loopPhaseOffset", "photoFilter",
-        "liveActionMatch", "occlusionMask",
+        "liveActionMatch", "occlusionMask", "blendMode", "photoStyle", "watercolorMask",
+        "scrapbookFrame", "freezeFrame", "fit",
     )
     for k in allowed:
         if k in args:
@@ -359,7 +364,7 @@ def tool_update_scene_fx(args: dict) -> dict:
     if args.get("sfx") is not None:
         sc["sfx"] = args["sfx"]
     fx = sc.setdefault("fx", {})
-    for k in ("dof", "handheld", "ambient", "filmGrade", "liveActionMatch", "shakeHits", "cmykHitMs", "beatHitMs", "speedLines", "bassPulse"):
+    for k in ("dof", "handheld", "ambient", "filmGrade", "paperTexture", "liveActionMatch", "shakeHits", "cmykHitMs", "beatHitMs", "speedLines", "bassPulse"):
         if k in args:
             fx[k] = args[k]
     _write_json(p, sc)
@@ -466,6 +471,140 @@ def tool_track_video_point(args: dict) -> dict:
 
 def tool_validate_scene_qa(args: dict) -> dict:
     return _text_res(validate_scene_qa(ROOT, _slug(args["sceneId"])))
+
+
+def tool_segment_and_slice_depth(args: dict) -> dict:
+    ip = args["imagePath"]
+    if not os.path.isabs(ip):
+        ip = _safe(".", ip)
+    out_dir = args.get("outDir") or os.path.join(ROOT, "library", "depth_slices", _slug(os.path.splitext(os.path.basename(ip))[0]))
+    if not os.path.isabs(out_dir):
+        out_dir = _safe(".", out_dir)
+    res = slice_photo_depth_layers(ip, out_dir, mode=str(args.get("mode", "foreground")))
+    return _text_res(res)
+
+
+def tool_extract_photo_ink(args: dict) -> dict:
+    ip = args["imagePath"]
+    if not os.path.isabs(ip):
+        ip = _safe(".", ip)
+    out_p = args["outPath"]
+    if not os.path.isabs(out_p):
+        out_p = _safe(".", out_p)
+    ink = extract_ink_contours(ip, strength=float(args.get("strength", 1.0)), transparent_bg=bool(args.get("transparentBg", True)))
+    os.makedirs(os.path.dirname(os.path.abspath(out_p)), exist_ok=True)
+    ink.save(out_p, optimize=True)
+    return _text_res({"ok": True, "path": out_p, "width": ink.size[0], "height": ink.size[1]})
+
+
+def tool_track_video_planar(args: dict) -> dict:
+    vp = args["videoPath"]
+    if not os.path.isabs(vp):
+        vp = _safe(".", vp)
+    res = track_video_planar(
+        vp,
+        (float(args["x1Norm"]), float(args["y1Norm"])),
+        (float(args["x2Norm"]), float(args["y2Norm"])),
+        target_w=int(args.get("targetW", 1080)),
+        target_h=int(args.get("targetH", 1920)),
+        fps=int(args.get("fps", 15)),
+        max_frames=int(args.get("maxFrames", 120)),
+    )
+    if args.get("sceneId") and args.get("layerId"):
+        p, sc = _load_scene(args["sceneId"])
+        layer = next((l for l in sc.get("layers", []) if l.get("id") == args["layerId"]), None)
+        if not layer:
+            raise ValueError(f"Laget '{args['layerId']}' findes ikke i '{sc['id']}'")
+        ox, oy = float(args.get("offsetX", 0.0)), float(args.get("offsetY", 0.0))
+        t_off = int(args.get("inMs") or 0)
+        base_scale = float(args.get("scale", 1.0))
+        layer["keyframes"] = [
+            {
+                "t": kf["t"] + t_off,
+                "x": round(kf["x"] + ox, 1),
+                "y": round(kf["y"] + oy, 1),
+                "scale": round(kf["scale"] * base_scale, 3),
+                "rot": kf["rot"],
+                "ease": "linear",
+            }
+            for kf in res["keyframes"]
+        ]
+        _write_json(p, sc)
+        res["appliedToLayer"] = args["layerId"]
+    return _text_res(res)
+
+
+def tool_add_ink_path_layer(args: dict) -> dict:
+    p, sc = _load_scene(args["sceneId"])
+    lid = _slug(args.get("layerId") or f"inkpath_{len(sc.get('layers', [])) + 1}")
+    layer = {
+        "id": lid,
+        "name": args.get("name") or f"Ink Path ({lid})",
+        "type": "inkPath",
+        "points": args["points"],
+        "curved": bool(args.get("curved", True)),
+        "color": args.get("color", "#B83B2A"),
+        "width": int(args.get("width", 8)),
+        "drawStartMs": float(args.get("drawStartMs", 0)),
+        "drawEndMs": float(args.get("drawEndMs", 1500)),
+        "lineBoil": bool(args.get("lineBoil", True)),
+        "arrowEnd": bool(args.get("arrowEnd", False)),
+        "dashed": bool(args.get("dashed", False)),
+        "markers": args.get("markers") or [],
+        "label": args.get("label"),
+        "labelAt": float(args.get("labelAt", 0.55)),
+        "blendMode": args.get("blendMode", "normal"),
+        "visible": True,
+        "opacity": float(args.get("opacity", 1.0)),
+        "parallax": float(args.get("parallax", 1.05)),
+        "inMs": args.get("inMs"),
+        "outMs": args.get("outMs"),
+    }
+    sc["layers"] = [l for l in sc.get("layers", []) if l.get("id") != lid]
+    sc["layers"].append(layer)
+    _write_json(p, sc)
+    return _text_res({"sceneId": sc["id"], "added": lid, "layer": layer})
+
+
+def tool_build_freeze_sketch_beat(args: dict) -> dict:
+    p, sc = _load_scene(args["sceneId"])
+    layer = next((l for l in sc.get("layers", []) if l.get("id") == args["layerId"]), None)
+    if not layer:
+        raise ValueError(f"Laget '{args['layerId']}' findes ikke i '{sc['id']}'")
+    at_ms = float(args.get("atMs", 900.0))
+    hold_ms = float(args.get("holdMs", 1100.0))
+    layer["freezeFrame"] = {"atMs": at_ms, "holdMs": hold_ms}
+    layer["photoStyle"] = {
+        "fromStrength": float(args.get("styleStrength", 0.88)),
+        "toStrength": float(args.get("styleStrength", 0.88)),
+        "startMs": at_ms,
+        "endMs": at_ms + hold_ms,
+        "inkStrength": float(args.get("inkStrength", 0.85)),
+        "warmth": float(args.get("warmth", 0.18)),
+    }
+    if args.get("doodleText"):
+        W, H = int(sc.get("width", 1080)), int(sc.get("height", 1920))
+        doodle_id = f"{layer['id']}_freeze_doodle"
+        sc["layers"] = [l for l in sc.get("layers", []) if l.get("id") != doodle_id]
+        sc["layers"].append({
+            "id": doodle_id,
+            "name": f"Freeze Note: {args['doodleText'][:20]}",
+            "type": "bubble",
+            "text": args["doodleText"],
+            "bubbleStyle": "thought",
+            "tailDir": "bl",
+            "fontSize": 32,
+            "maxWidth": 420,
+            "lineBoil": {"amp": 1.8, "fps": 8},
+            "inMs": at_ms + 80,
+            "outMs": at_ms + hold_ms,
+            "parallax": 1.15,
+            "visible": True,
+            "opacity": 1.0,
+            "keyframes": [{"t": int(at_ms + 80), "x": float(args.get("doodleX", W * 0.56)), "y": float(args.get("doodleY", H * 0.34)), "scale": 1.0, "ease": "backOut"}],
+        })
+    _write_json(p, sc)
+    return _text_res({"sceneId": sc["id"], "layerId": layer["id"], "freezeFrame": layer["freezeFrame"], "photoStyle": layer["photoStyle"]})
 
 
 def tool_import_chroma_action(args: dict) -> dict:
@@ -668,7 +807,7 @@ def tool_render_action_contact_sheet(args: dict) -> dict:
     return _img_res(img, f"Frame-kontaktark for {cid}/{aid} ({img.size[0]}×{img.size[1]} px)")
 
 
-# ---------- MCP værktøjs-katalog (29 tools) ----------
+# ---------- MCP værktøjs-katalog (34 tools) ----------
 TOOLS = [
     ("list_project", "Vis oversigt over alle karakterer, handlinger, scener og film i CelStudio.",
      {"type": "object", "properties": {}}, tool_list_project),
@@ -700,13 +839,16 @@ TOOLS = [
          "x": {"type": "number"}, "y": {"type": "number"}, "fontSize": {"type": "integer"},
          "inMs": {"type": "number"}, "outMs": {"type": "number"}, "eyebrow": {"type": "string"},
          "parentLayerId": {"type": "string"}, "popAnim": {"type": "boolean"}, "lineBoil": {"type": ["boolean", "object"]}}}, tool_add_bubble),
-    ("add_layer", "Tilføj lag (image, video, character, particles, mouth, eyeBlink, expression, vectorOverlay).",
+    ("add_layer", "Tilføj lag (image, video, character, particles, mouth, eyeBlink, expression, vectorOverlay, inkPath, titleCard).",
      {"type": "object", "required": ["sceneId", "type"], "properties": {
-         "sceneId": {"type": "string"}, "type": {"type": "string", "enum": ["image", "video", "character", "particles", "mouth", "eyeBlink", "expression", "vectorOverlay"]},
+         "sceneId": {"type": "string"}, "type": {"type": "string", "enum": ["image", "video", "character", "particles", "mouth", "eyeBlink", "expression", "vectorOverlay", "inkPath", "titleCard"]},
          "layerId": {"type": "string"}, "name": {"type": "string"}, "file": {"type": "string"},
          "charId": {"type": "string"}, "actionClips": {"type": "array"}, "config": {"type": "object"},
          "x": {"type": "number"}, "y": {"type": "number"}, "scale": {"type": "number"},
          "pivotX": {"type": "number"}, "pivotY": {"type": "number"}, "parallax": {"type": "number"},
+         "blendMode": {"type": "string"}, "photoStyle": {"type": ["number", "object"]},
+         "watercolorMask": {"type": "object"}, "scrapbookFrame": {"type": ["boolean", "object"]},
+         "freezeFrame": {"type": "object"}, "fit": {"type": "string"},
          "liveActionMatch": {"type": ["boolean", "object"]}, "occlusionMask": {"type": "string"},
          "inMs": {"type": "number"}, "outMs": {"type": "number"}}}, tool_add_layer),
     ("delete_layer", "Fjern et lag fra en scene.",
@@ -756,6 +898,31 @@ TOOLS = [
          "offsetX": {"type": "number"}, "offsetY": {"type": "number"}, "inMs": {"type": "number"}}}, tool_track_video_point),
     ("validate_scene_qa", "Kør pre-render QA-kontrol: Instagram Safe Zones, læsehastighed, ansigtsoverlap og manglende filer.",
      {"type": "object", "required": ["sceneId"], "properties": {"sceneId": {"type": "string"}}}, tool_validate_scene_qa),
+    ("segment_and_slice_depth", "Split foto i 2.5D dybdelag (bg, mid, fg) + geometri-låst ink overlay via Apple Vision.",
+     {"type": "object", "required": ["imagePath"], "properties": {
+         "imagePath": {"type": "string"}, "outDir": {"type": "string"}, "mode": {"type": "string"}}}, tool_segment_and_slice_depth),
+    ("extract_photo_ink", "Udtræk ren håndtegnet blækkontur (RGBA) med præcis samme geometri som et foto.",
+     {"type": "object", "required": ["imagePath", "outPath"], "properties": {
+         "imagePath": {"type": "string"}, "outPath": {"type": "string"},
+         "strength": {"type": "number"}, "transparentBg": {"type": "boolean"}}}, tool_extract_photo_ink),
+    ("track_video_planar", "Track 2 punkter i video (position, rotation og skala) så tegninger følger håndholdte skud.",
+     {"type": "object", "required": ["videoPath", "x1Norm", "y1Norm", "x2Norm", "y2Norm"], "properties": {
+         "videoPath": {"type": "string"}, "x1Norm": {"type": "number"}, "y1Norm": {"type": "number"},
+         "x2Norm": {"type": "number"}, "y2Norm": {"type": "number"},
+         "sceneId": {"type": "string"}, "layerId": {"type": "string"},
+         "targetW": {"type": "integer"}, "targetH": {"type": "integer"}, "fps": {"type": "integer"},
+         "offsetX": {"type": "number"}, "offsetY": {"type": "number"}, "scale": {"type": "number"}, "inMs": {"type": "number"}}}, tool_track_video_planar),
+    ("add_ink_path_layer", "Tilføj animeret selvtegnende blæk-rute, pil eller rejse-doodle med markører.",
+     {"type": "object", "required": ["sceneId", "points"], "properties": {
+         "sceneId": {"type": "string"}, "layerId": {"type": "string"}, "points": {"type": "array"},
+         "curved": {"type": "boolean"}, "color": {"type": "string"}, "width": {"type": "integer"},
+         "drawStartMs": {"type": "number"}, "drawEndMs": {"type": "number"},
+         "arrowEnd": {"type": "boolean"}, "markers": {"type": "array"}, "label": {"type": "string"}, "parallax": {"type": "number"}}}, tool_add_ink_path_layer),
+    ("build_freeze_sketch_beat", "Tilføj Freeze-Sketch beat på et videolag: frys video -> akvarel/blæk -> note -> tilbage til video.",
+     {"type": "object", "required": ["sceneId", "layerId"], "properties": {
+         "sceneId": {"type": "string"}, "layerId": {"type": "string"},
+         "atMs": {"type": "number"}, "holdMs": {"type": "number"}, "styleStrength": {"type": "number"},
+         "doodleText": {"type": "string"}, "doodleX": {"type": "number"}, "doodleY": {"type": "number"}}}, tool_build_freeze_sketch_beat),
     ("import_chroma_action", "Udtræk frames fra video og frilæg chroma-baggrund (green/blue/white) til lokal CelStudio action.",
      {"type": "object", "required": ["videoPath", "charId", "actionId"], "properties": {
          "videoPath": {"type": "string"}, "charId": {"type": "string"}, "actionId": {"type": "string"},
@@ -834,7 +1001,7 @@ def handle_request(req: dict) -> dict | None:
             "result": {
                 "protocolVersion": proto,
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "celstudio", "version": "8.1.0"},
+                "serverInfo": {"name": "celstudio", "version": "8.2.0"},
             },
         }
     if method == "tools/list":

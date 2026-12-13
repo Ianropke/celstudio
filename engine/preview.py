@@ -18,7 +18,7 @@ import sys
 import tempfile
 import threading
 import numpy as np
-from PIL import Image, ImageDraw, ImageFilter
+from PIL import Image, ImageDraw, ImageFilter, ImageOps
 
 from engine.audio_mix import build_film_audio_mix
 from engine.compositor import (
@@ -38,6 +38,17 @@ from engine.motion import (
     compute_layer_velocity,
     eval_ease,
     eval_keyframes_v8,
+)
+from engine.rig_landmarks import resolve_layer_anchor_world
+from engine.sketch_fusion import (
+    apply_paper_texture_overlay,
+    apply_scrapbook_frame,
+    apply_watercolor_bleed_mask,
+    blend_rgba,
+    draw_editorial_title_card,
+    draw_ink_path_layer,
+    get_watercolor_bleed_noise,
+    stylize_photo_watercolor,
 )
 from engine.spiderverse import (
     PALETTE,
@@ -170,20 +181,65 @@ def _invert(m):
     return (ia, ib, -(ia * tx + ib * ty), ic, id_, -(ic * tx + id_ * ty))
 
 
-def _paste(canvas, sprite, m, alpha=1.0, pivot=(0.5, 0.5), occlusion_mask=None):
+def _paste(canvas, sprite, m, alpha=1.0, pivot=(0.5, 0.5), occlusion_mask=None, blend_mode="normal"):
     iw, ih = sprite.size
     px, py = float(pivot[0]), float(pivot[1])
     full = _mul(m, _translate(-iw * px, -ih * py))
+    a, b, tx, c, d, ty = full
+    cw, ch = canvas.size
+    mode = (blend_mode or "normal").strip().lower()
+
+    # Axis-aligned fast-path (no rotation, positive scale, no occlusion mask -> bypass AFFINE)
+    if abs(b) < 1e-4 and abs(c) < 1e-4 and a > 0.01 and d > 0.01 and occlusion_mask is None:
+        dw = iw * a
+        dh = ih * d
+        dx0 = max(0, int(math.floor(tx)))
+        dy0 = max(0, int(math.floor(ty)))
+        dx1 = min(cw, int(math.ceil(tx + dw)))
+        dy1 = min(ch, int(math.ceil(ty + dh)))
+        if dx1 <= dx0 or dy1 <= dy0:
+            return
+        sx0 = max(0, int(math.floor((dx0 - tx) / a)))
+        sy0 = max(0, int(math.floor((dy0 - ty) / d)))
+        sx1 = min(iw, int(math.ceil((dx1 - tx) / a)))
+        sy1 = min(ih, int(math.ceil((dy1 - ty) / d)))
+        if sx1 <= sx0 or sy1 <= sy0:
+            return
+        sub_dx0 = int(round(tx + sx0 * a))
+        sub_dy0 = int(round(ty + sy0 * d))
+        sub_dx1 = int(round(tx + sx1 * a))
+        sub_dy1 = int(round(ty + sy1 * d))
+        rw, rh = max(1, sub_dx1 - sub_dx0), max(1, sub_dy1 - sub_dy0)
+        sub = sprite.crop((sx0, sy0, sx1, sy1)).resize((rw, rh), Image.Resampling.BILINEAR)
+        if alpha < 1.0:
+            sub.putalpha(sub.getchannel("A").point(lambda v: int(v * alpha)))
+        cx0, cy0 = max(0, sub_dx0), max(0, sub_dy0)
+        cx1, cy1 = min(cw, sub_dx1), min(ch, sub_dy1)
+        if cx1 <= cx0 or cy1 <= cy0:
+            return
+        if cx0 != sub_dx0 or cy0 != sub_dy0 or cx1 != sub_dx1 or cy1 != sub_dy1:
+            sub = sub.crop((cx0 - sub_dx0, cy0 - sub_dy0, cx1 - sub_dx0, cy1 - sub_dy0))
+        if mode == "normal":
+            canvas.alpha_composite(sub, (cx0, cy0))
+        else:
+            patch = blend_rgba(canvas.crop((cx0, cy0, cx1, cy1)), sub, mode=mode)
+            canvas.paste(patch, (cx0, cy0))
+        return
+
     inv = _invert(full)
     if inv is None:
         return
     warped = sprite.transform(canvas.size, Image.AFFINE, inv, resample=Image.BILINEAR)
     if alpha < 1.0:
-        a = warped.getchannel("A").point(lambda v: int(v * alpha))
-        warped.putalpha(a)
+        a_ch = warped.getchannel("A").point(lambda v: int(v * alpha))
+        warped.putalpha(a_ch)
     if occlusion_mask is not None:
         warped = apply_occlusion_mask(warped, occlusion_mask)
-    canvas.alpha_composite(warped)
+    if mode != "normal":
+        comp = blend_rgba(canvas, warped, mode=mode)
+        canvas.paste(comp, (0, 0))
+    else:
+        canvas.alpha_composite(warped)
 
 
 def _resolve_asset_path(root: str, scene_id: str, file_ref: str) -> str:
@@ -239,6 +295,9 @@ class SceneRenderer:
         self.sc = resolve_scene_take(scene)
         self._img_cache = {}
         self._graded_cache = {}
+        self._style_cache = {}
+        self._scrapbook_cache = {}
+        self._dof_cache = {}
         self._act_cache = {}
         self._video_cache = {}
 
@@ -250,11 +309,18 @@ class SceneRenderer:
             if not os.path.exists(path):
                 self._img_cache[key] = None
             else:
-                im = Image.open(path).convert("RGBA")
+                with Image.open(path) as raw_im:
+                    im = ImageOps.exif_transpose(raw_im).convert("RGBA")
                 if spiderverse_filter:
                     im = apply_spiderverse_grade(im, halftone=0.20, grain=0.04, warm_boost=1.08)
                 self._img_cache[key] = im
         return self._img_cache[key]
+
+    def _stylized_plate(self, path: str, im_rgba: Image.Image, ink_strength: float, warmth: float) -> Image.Image:
+        key = (path, im_rgba.size, round(float(ink_strength), 2), round(float(warmth), 2))
+        if key not in self._style_cache:
+            self._style_cache[key] = stylize_photo_watercolor(im_rgba, ink_strength=ink_strength, warmth=warmth)
+        return self._style_cache[key]
 
     def _video_frames(self, path, fps=24, out_w=1080, out_h=1920):
         if not path or not os.path.exists(path):
@@ -405,9 +471,62 @@ class SceneRenderer:
             pivot = (float(layer.get("pivotX", 0.5)), float(layer.get("pivotY", 0.5)))
             opacity = max(0.0, min(1.0, float(layer.get("opacity", 1.0)) * float(tr.get("opacity", 1.0))))
             typ = layer.get("type")
+            blend_mode = str(layer.get("blendMode") or "normal")
             occ_mask = None
             if layer.get("occlusionMask"):
                 occ_mask = self._img(_resolve_asset_path(self.root, sc["id"], layer["occlusionMask"]))
+
+            def _apply_photo_fusion_fx(sp: Image.Image, src_path: str | None = None, allow_live_match: bool = False) -> Image.Image:
+                if sp is None:
+                    return None
+                ps_cfg = layer.get("photoStyle")
+                if ps_cfg and not is_realism:
+                    if isinstance(ps_cfg, (int, float)):
+                        style_u = max(0.0, min(1.0, float(ps_cfg)))
+                        ink_s, warmth = 0.65, 0.16
+                    else:
+                        s0 = float(ps_cfg.get("fromStrength", 1.0))
+                        s1 = float(ps_cfg.get("toStrength", 0.0))
+                        t_s = float(ps_cfg.get("startMs", layer.get("inMs") or 0.0))
+                        t_e = float(ps_cfg.get("endMs", sc.get("durationMs") or (t_s + 2000.0)))
+                        u = 1.0 if t_e <= t_s else max(0.0, min(1.0, (t_layer - t_s) / (t_e - t_s)))
+                        ease_u = u * u * (3.0 - 2.0 * u)
+                        style_u = max(0.0, min(1.0, s0 + (s1 - s0) * ease_u))
+                        ink_s = float(ps_cfg.get("inkStrength", 0.65))
+                        warmth = float(ps_cfg.get("warmth", 0.16))
+                    if style_u > 0.02:
+                        st_plate = self._stylized_plate(src_path or f"dyn:{id(sp)}", sp, ink_s, warmth) if src_path else stylize_photo_watercolor(sp, ink_strength=ink_s, warmth=warmth)
+                        if style_u >= 0.98:
+                            sp = st_plate
+                        else:
+                            sp = Image.blend(sp.convert("RGBA"), st_plate.convert("RGBA"), style_u)
+                sb_cfg = layer.get("scrapbookFrame")
+                if sb_cfg:
+                    sb_key = (src_path, sp.size, json.dumps(sb_cfg, sort_keys=True)) if src_path else None
+                    if sb_key and sb_key in self._scrapbook_cache:
+                        sp = self._scrapbook_cache[sb_key]
+                    else:
+                        sp = apply_scrapbook_frame(sp, sb_cfg)
+                        if sb_key:
+                            self._scrapbook_cache[sb_key] = sp
+                wm_cfg = layer.get("watercolorMask")
+                if wm_cfg and not is_realism:
+                    wm_mode = str(wm_cfg.get("mode", "torn"))
+                    prog = 1.0
+                    if wm_mode == "reveal":
+                        ws = float(wm_cfg.get("startMs", layer.get("inMs") or 0.0))
+                        we = float(wm_cfg.get("endMs", ws + 1200.0))
+                        prog = 1.0 if we <= ws else max(0.0, min(1.0, (t_layer - ws) / (we - ws)))
+                    sp = apply_watercolor_bleed_mask(
+                        sp,
+                        progress=prog,
+                        mode=wm_mode,
+                        edge_softness=float(wm_cfg.get("edgeSoftness", 0.14)),
+                        water_bloom=float(wm_cfg.get("waterBloom", 0.24)),
+                        seed=int(wm_cfg.get("seed", 17)),
+                        border_inset=float(wm_cfg.get("borderInset", 0.045)),
+                    )
+                return _post_fx_sprite(sp, allow_live_match=allow_live_match)
 
             def _post_fx_sprite(sp: Image.Image, smear_force: tuple[float, float] | None = None, allow_live_match: bool = False) -> Image.Image:
                 if sp is None:
@@ -429,7 +548,9 @@ class SceneRenderer:
                     strength = float(mb_cfg.get("strength", 0.55) if isinstance(mb_cfg, dict) else (0.6 if mb_cfg else 0.7))
                     sp = apply_directional_motion_blur(sp, vx, vy, strength=strength, min_speed=2.0 if smear_force else 4.0)
                 if dof_cfg:
-                    sp = apply_depth_of_field(sp, p, dof_cfg)
+                    focus_p = float(dof_cfg.get("focusParallax", 1.0)) if isinstance(dof_cfg, dict) else 1.0
+                    if abs(p - focus_p) >= 0.08:
+                        sp = apply_depth_of_field(sp, p, dof_cfg)
                 lam_cfg = layer.get("liveActionMatch")
                 if lam_cfg is None and allow_live_match:
                     lam_cfg = fx.get("liveActionMatch")
@@ -476,7 +597,7 @@ class SceneRenderer:
                             skin_color=str(layer.get("skinColor") or "#E6B998"),
                             ink=str(layer.get("strokeColor") or "#141418"),
                         )
-                    _paste(canvas, _post_fx_sprite(sp_im), m, opacity, pivot=pivot, occlusion_mask=occ_mask)
+                    _paste(canvas, _post_fx_sprite(sp_im), m, opacity, pivot=pivot, occlusion_mask=occ_mask, blend_mode=blend_mode)
             elif typ == "expression":
                 cues = layer.get("cues") or []
                 local_t = max(0.0, t_layer - float(layer.get("inMs") or 0.0))
@@ -487,7 +608,7 @@ class SceneRenderer:
                 if chosen_file:
                     sp_im = self._img(_resolve_asset_path(self.root, sc["id"], chosen_file))
                     if sp_im is not None:
-                        _paste(canvas, _post_fx_sprite(sp_im), m, opacity, pivot=pivot, occlusion_mask=occ_mask)
+                        _paste(canvas, _post_fx_sprite(sp_im), m, opacity, pivot=pivot, occlusion_mask=occ_mask, blend_mode=blend_mode)
             elif typ == "mouth":
                 vis = pick_viseme_at(layer.get("cues") or [], max(0.0, t_layer - float(layer.get("inMs") or 0.0)))
                 sprites_map = layer.get("visemeFiles") or {}
@@ -496,7 +617,24 @@ class SceneRenderer:
                     sp_im = self._img(_resolve_asset_path(self.root, sc["id"], sprites_map[vis]))
                 if sp_im is None:
                     sp_im = draw_vector_mouth(vis, size=int(layer.get("mouthSize") or 120), ink=layer.get("strokeColor") or "#141418")
-                _paste(canvas, _post_fx_sprite(sp_im), m, opacity, pivot=pivot, occlusion_mask=occ_mask)
+                _paste(canvas, _post_fx_sprite(sp_im), m, opacity, pivot=pivot, occlusion_mask=occ_mask, blend_mode=blend_mode)
+            elif typ == "inkPath":
+                ov = draw_ink_path_layer(W, H, layer, t_layer)
+                if abs(k - 1.0) > 0.01:
+                    ov = ov.resize(canvas.size, Image.Resampling.BILINEAR)
+                if opacity < 1.0:
+                    ov.putalpha(ov.getchannel("A").point(lambda v: int(v * opacity)))
+                if blend_mode != "normal":
+                    canvas = blend_rgba(canvas, ov, mode=blend_mode)
+                else:
+                    canvas.alpha_composite(ov)
+            elif typ == "titleCard":
+                ov = draw_editorial_title_card(W, H, layer, t_layer)
+                if abs(k - 1.0) > 0.01:
+                    ov = ov.resize(canvas.size, Image.Resampling.BILINEAR)
+                if opacity < 1.0:
+                    ov.putalpha(ov.getchannel("A").point(lambda v: int(v * opacity)))
+                canvas.alpha_composite(ov)
             elif typ == "vectorOverlay":
                 preset = layer.get("preset", "time_cover")
                 if preset == "time_cover":
@@ -509,15 +647,21 @@ class SceneRenderer:
                 fp = _resolve_asset_path(self.root, sc["id"], layer.get("file", ""))
                 im = self._img(fp, spiderverse_filter=use_sv_filter)
                 if im is not None:
+                    if layer.get("fit") == "cover" and im.size != (W, H):
+                        fit_key = (fp, bool(use_sv_filter), "cover", W, H)
+                        if fit_key not in self._img_cache:
+                            self._img_cache[fit_key] = ImageOps.fit(im, (W, H), method=Image.Resampling.BILINEAR)
+                        im = self._img_cache[fit_key]
+                        fp = f"{fp}#cover{W}x{H}"
                     _maybe_shadow(im.size[0] * 0.65)
                     cb = float(layer.get("clipBottom") or 0)
                     if cb > 0:
                         vis_h = int(im.size[1] * (1 - cb))
-                        crop = _post_fx_sprite(im.crop((0, 0, im.size[0], vis_h)), allow_live_match=bool(layer.get("liveActionMatch")))
+                        crop = _apply_photo_fusion_fx(im.crop((0, 0, im.size[0], vis_h)), src_path=None, allow_live_match=bool(layer.get("liveActionMatch")))
                         shift = _translate(0, -(im.size[1] - vis_h) / 2)
-                        _paste(canvas, crop, _mul(m, shift), opacity, pivot=pivot, occlusion_mask=occ_mask)
+                        _paste(canvas, crop, _mul(m, shift), opacity, pivot=pivot, occlusion_mask=occ_mask, blend_mode=blend_mode)
                     else:
-                        _paste(canvas, _post_fx_sprite(im, allow_live_match=bool(layer.get("liveActionMatch"))), m, opacity, pivot=pivot, occlusion_mask=occ_mask)
+                        _paste(canvas, _apply_photo_fusion_fx(im, src_path=fp, allow_live_match=bool(layer.get("liveActionMatch"))), m, opacity, pivot=pivot, occlusion_mask=occ_mask, blend_mode=blend_mode)
             elif typ == "video":
                 fp = _resolve_asset_path(self.root, sc["id"], layer.get("file", ""))
                 vfps = int(layer.get("videoFps") or sc.get("fps") or 24)
@@ -529,13 +673,27 @@ class SceneRenderer:
                     rate = float(layer.get("playbackRate") or 1.0)
                     vloop = bool(layer.get("loop", True))
                     in_off = float(layer.get("inMs") or 0.0)
-                    v_local = max(0.0, t_layer - in_off + trim_ms) * rate
+                    v_raw_ms = max(0.0, t_layer - in_off)
+                    ff = layer.get("freezeFrame")
+                    if isinstance(ff, dict) and ff.get("holdMs", 0) > 0:
+                        at_ms = float(ff.get("atMs", 0.0))
+                        hold_ms = float(ff.get("holdMs", 0.0))
+                        if v_raw_ms < at_ms:
+                            v_local = (v_raw_ms + trim_ms) * rate
+                        elif v_raw_ms < at_ms + hold_ms:
+                            v_local = (at_ms + trim_ms) * rate
+                        else:
+                            v_local = (v_raw_ms - hold_ms + trim_ms) * rate
+                    else:
+                        v_local = (v_raw_ms + trim_ms) * rate
                     f_idx = int(round(v_local / 1000.0 * vfps))
                     f_idx = (f_idx % len(vframes)) if vloop else min(f_idx, len(vframes) - 1)
-                    im = Image.open(vframes[f_idx]).convert("RGBA")
+                    with Image.open(vframes[f_idx]) as vf_im:
+                        im = vf_im.convert("RGBA")
                     if (not is_realism) and (layer.get("photoFilter") == "spiderverse"):
                         im = apply_spiderverse_grade(im, halftone=0.20, grain=0.04, warm_boost=1.08)
-                    _paste(canvas, _post_fx_sprite(im), m, opacity, pivot=pivot, occlusion_mask=occ_mask)
+                    ff_src = vframes[f_idx] if layer.get("freezeFrame") else None
+                    _paste(canvas, _apply_photo_fusion_fx(im, src_path=ff_src), m, opacity, pivot=pivot, occlusion_mask=occ_mask, blend_mode=blend_mode)
             elif typ == "character":
                 clips = layer.get("actionClips") or []
                 active = next((c for c in clips if c["startMs"] <= t_layer <= c["endMs"]), clips[-1] if clips else None)
@@ -567,14 +725,21 @@ class SceneRenderer:
                 if im.size != (fw, fh):
                     im = im.resize((fw, fh), Image.Resampling.LANCZOS)
                 smear_vec = (18.0, -4.0) if (f.get("skipInterpAfter") and layer.get("autoSmear", True)) else None
-                _paste(canvas, _post_fx_sprite(im, smear_force=smear_vec, allow_live_match=True), _mul(m, fm), opacity, pivot=pivot, occlusion_mask=occ_mask)
+                _paste(canvas, _post_fx_sprite(im, smear_force=smear_vec, allow_live_match=True), _mul(m, fm), opacity, pivot=pivot, occlusion_mask=occ_mask, blend_mode=blend_mode)
 
-        # Ambient scene-level particles + post-composite Spider-Verse FX
+        # Ambient scene-level particles + post-composite Spider-Verse FX + Physical Paper Texture
         if fx.get("ambient"):
             amb = render_ambient_particles(W, H, t, fx.get("ambient"), cam_x=cam["x"], cam_y=cam["y"])
             if abs(k - 1.0) > 0.01:
                 amb = amb.resize(canvas.size, Image.Resampling.BILINEAR)
             canvas.alpha_composite(amb)
+
+        if fx.get("paperTexture") and not is_realism:
+            pt = fx.get("paperTexture")
+            pt_file = _resolve_asset_path(self.root, sc["id"], pt.get("file", "")) if isinstance(pt, dict) and pt.get("file") else None
+            pt_str = float(pt.get("strength", 0.18)) if isinstance(pt, dict) else 0.18
+            pt_mode = str(pt.get("mode", "multiply")) if isinstance(pt, dict) else "multiply"
+            canvas = apply_paper_texture_overlay(canvas, paper_path=pt_file, strength=pt_str, mode=pt_mode)
 
         if not is_realism:
             if not speed_lines_drawn and speed_lines_amt > 0.01:
@@ -741,6 +906,20 @@ def render_transition_frame(
             return Image.blend(img_a, flash_col, u / 0.35)
         return Image.blend(flash_col, img_b, (u - 0.35) / 0.65)
 
+    if trans_type == "watercolor-bleed":
+        # Organic wet watercolor bloom revealing img_b over img_a with darkened pigment boundary
+        noise = get_watercolor_bleed_noise(W, H, seed=31)
+        yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
+        dist_center = np.sqrt(((xx / max(1, W) - 0.5) * 1.15) ** 2 + ((yy / max(1, H) - 0.5) * 1.15) ** 2)
+        field = noise * 0.68 + dist_center * 0.42
+        thr = -0.10 + ease_u * 1.25
+        alpha_f = np.clip((thr - field) / 0.14 + 0.5, 0.0, 1.0)
+        bloom_band = np.clip(1.0 - np.abs(alpha_f - 0.52) / 0.38, 0.0, 1.0) * (alpha_f > 0.05) * (1.0 - ease_u * 0.7)
+        a_arr = np.asarray(img_a.convert("RGB"), dtype=np.float32)
+        b_arr = np.asarray(img_b.convert("RGB"), dtype=np.float32)
+        comp = (a_arr * (1.0 - alpha_f[:, :, None]) + b_arr * alpha_f[:, :, None]) * (1.0 - 0.22 * bloom_band[:, :, None])
+        return Image.fromarray(np.clip(comp, 0.0, 255.0).astype(np.uint8), mode="RGB")
+
     if trans_type == "mango-pan-drop":
         # Track upward with mango in img_a, then slam downward into close-up of descending copper pan in img_b
         if u < 0.36:
@@ -889,11 +1068,51 @@ def _render_frame_from_spans(
     return frame_rgb.tobytes()
 
 
+_WORKER_RENDERERS: dict[tuple[str, str], SceneRenderer] = {}
+
+
 def _render_film_chunk_worker(task: tuple) -> list[bytes]:
     root, resolved_clips, clip_spans, bridge_cache, indices, W, H, fps, show_easter_eggs = task
-    renderers = {cl["sceneId"]: SceneRenderer(root, cl["scene"]) for cl in resolved_clips}
+    if not indices:
+        return []
+    # Keep worker cache bounded cleanly across chunks so _style_cache/_img_cache stay warm without bloating RAM
+    if len(_WORKER_RENDERERS) > 8:
+        _WORKER_RENDERERS.clear()
+    # Identify only scenes needed for this chunk (including transition previous scene if touching boundary)
+    needed_sids = set()
+    for fidx in (indices[0], indices[-1]):
+        t_ms = (fidx * 1000.0) / fps
+        for sp in clip_spans:
+            if t_ms <= sp[2] + 50 and t_ms >= sp[1] - 50:
+                idx = sp[0]
+                needed_sids.add(sp[3]["sceneId"])
+                if idx > 0:
+                    needed_sids.add(resolved_clips[idx - 1]["sceneId"])
+    # Also sweep middle frame indices if chunk spans a boundary
+    for fidx in indices:
+        t_ms = (fidx * 1000.0) / fps
+        cur_sp = clip_spans[-1]
+        for sp in clip_spans:
+            if t_ms < sp[2]:
+                cur_sp = sp
+                break
+        needed_sids.add(cur_sp[3]["sceneId"])
+        if cur_sp[0] > 0:
+            needed_sids.add(resolved_clips[cur_sp[0] - 1]["sceneId"])
+
+    local_renderers: dict[str, SceneRenderer] = {}
+    for cl in resolved_clips:
+        sid = cl["sceneId"]
+        if sid in needed_sids and sid not in local_renderers:
+            ck = (root, sid)
+            r = _WORKER_RENDERERS.get(ck)
+            if r is None:
+                r = SceneRenderer(root, cl["scene"])
+                _WORKER_RENDERERS[ck] = r
+            local_renderers[sid] = r
+
     return [
-        _render_frame_from_spans(renderers, resolved_clips, clip_spans, bridge_cache, root, fidx, W, H, fps, show_easter_eggs)
+        _render_frame_from_spans(local_renderers, resolved_clips, clip_spans, bridge_cache, root, fidx, W, H, fps, show_easter_eggs)
         for fidx in indices
     ]
 
@@ -969,7 +1188,7 @@ def render_film_mp4(
         cmd += ["-an"]
 
     cmd += [
-        "-c:v", "libx264", "-preset", "medium", "-crf", "18",
+        "-c:v", "libx264", "-preset", "fast", "-crf", "20",
         "-pix_fmt", "yuv420p", "-movflags", "+faststart", out_mp4_path,
     ]
 
@@ -1009,7 +1228,7 @@ def render_film_mp4(
                 if mp_ctx is None:
                     use_parallel = False
                 else:
-                    chunk_size = max(16, math.ceil(total_frames / (int(n_workers) * 2)))
+                    chunk_size = min(30, max(16, math.ceil(total_frames / (int(n_workers) * 2))))
                     chunks = [list(range(i, min(total_frames, i + chunk_size))) for i in range(0, total_frames, chunk_size)]
                     tasks = [
                         (root, resolved_clips, clip_spans, bridge_cache, ch, W, H, fps, show_easter_eggs)

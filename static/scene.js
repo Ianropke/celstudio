@@ -406,6 +406,7 @@ async function selectScene(sceneId) {
   if ($('sFxHandheld')) $('sFxHandheld').checked = !!(sc.fx?.handheld && sc.fx.handheld.enabled !== false);
   if ($('sFxDof')) $('sFxDof').checked = !!(sc.fx?.dof && sc.fx.dof.enabled !== false);
   if ($('sFxLiveMatch')) $('sFxLiveMatch').checked = !!(sc.fx?.liveActionMatch && sc.fx.liveActionMatch.enabled !== false);
+  if ($('sFxPaperTex')) $('sFxPaperTex').checked = !!sc.fx?.paperTexture;
   if ($('sFxAmbient')) $('sFxAmbient').value = sc.fx?.ambient?.preset || '';
   if ($('sFxGrade')) $('sFxGrade').value = sc.fx?.filmGrade?.preset || '';
 
@@ -991,6 +992,10 @@ window.renderSceneObject = function renderSceneObject(c, rawSc, tMs, opts = {}) 
 
     c.save();
     c.globalAlpha = (layer.opacity ?? 1.0) * (tr.opacity ?? 1.0);
+    const bm = String(layer.blendMode || 'normal');
+    if (bm && bm !== 'normal') {
+      c.globalCompositeOperation = bm === 'soft_light' ? 'soft-light' : bm;
+    }
 
     const effZoom = cam.zoom + bassPulse * (0.4 + 0.6 * p);
     const z = 1 + (effZoom - 1) * (0.45 + 0.55 * p);
@@ -1041,6 +1046,46 @@ window.renderSceneObject = function renderSceneObject(c, rawSc, tMs, opts = {}) 
       c.beginPath();
       if (vis === 'X' || vis === 'A') { c.moveTo(-ms * 0.28, 0); c.lineTo(ms * 0.28, 0); c.stroke(); }
       else { c.ellipse(0, 0, ms * 0.3, ms * (vis === 'D' ? 0.34 : 0.2), 0, 0, Math.PI * 2); c.fill(); c.stroke(); }
+    } else if (layer.type === 'inkPath') {
+      c.restore();
+      const rawPts = layer.points || [];
+      if (rawPts.length >= 2) {
+        const isNorm = rawPts.every(q => q[0] <= 1.5 && q[1] <= 1.5);
+        const pts = rawPts.map(q => [isNorm ? q[0] * W : q[0], isNorm ? q[1] * H : q[1]]);
+        const s0 = Number(layer.drawStartMs ?? layer.inMs ?? 0);
+        const e0 = Number(layer.drawEndMs ?? s0 + 1500);
+        const u = e0 <= s0 ? (tLayer >= s0 ? 1 : 0) : Math.max(0, Math.min(1, (tLayer - s0) / (e0 - s0)));
+        if (u > 0.01) {
+          c.save();
+          c.strokeStyle = layer.color || '#B83B2A';
+          c.lineWidth = Number(layer.width || 8);
+          c.lineCap = 'round';
+          c.lineJoin = 'round';
+          const maxI = Math.max(1, Math.floor((pts.length - 1) * u));
+          c.beginPath();
+          c.moveTo(pts[0][0], pts[0][1]);
+          for (let i = 1; i <= maxI; i++) c.lineTo(pts[i][0], pts[i][1]);
+          c.stroke();
+          c.restore();
+        }
+      }
+      continue;
+    } else if (layer.type === 'titleCard') {
+      c.restore();
+      const txt = layer.title || layer.caption || '';
+      if (txt) {
+        c.save();
+        c.font = `bold ${layer.title ? Math.round(W * 0.056) : Math.round(W * 0.034)}px Georgia, serif`;
+        c.textAlign = 'center';
+        const ty = layer.textPosition === 'top' ? 210 : H - 410;
+        const tw = c.measureText(txt).width + 48;
+        c.fillStyle = 'rgba(252,246,234,0.86)';
+        c.fillRect(W / 2 - tw / 2, ty - 42, tw, layer.title ? 82 : 56);
+        c.fillStyle = '#1e1a16';
+        c.fillText(txt, W / 2, ty);
+        c.restore();
+      }
+      continue;
     } else if (layer.type === 'vectorOverlay') {
       c.restore();
       if ((layer.preset || 'time_cover') === 'time_cover') {
@@ -1053,7 +1098,14 @@ window.renderSceneObject = function renderSceneObject(c, rawSc, tMs, opts = {}) 
         const rate = Number(layer.playbackRate || 1.0);
         const trimSec = Number(layer.trimStartMs || 0) / 1000.0;
         const inSec = Number(layer.inMs || 0) / 1000.0;
-        let tSec = Math.max(0, (tLayer / 1000.0) - inSec + trimSec) * rate;
+        let vRawMs = Math.max(0, tLayer - Number(layer.inMs || 0));
+        const ff = layer.freezeFrame;
+        if (ff && ff.holdMs > 0) {
+          const atMs = Number(ff.atMs || 0), holdMs = Number(ff.holdMs || 0);
+          if (vRawMs >= atMs && vRawMs < atMs + holdMs) vRawMs = atMs;
+          else if (vRawMs >= atMs + holdMs) vRawMs -= holdMs;
+        }
+        let tSec = Math.max(0, (vRawMs / 1000.0) + trimSec) * rate;
         if (layer.loop !== false && vid.duration > 0) tSec = tSec % vid.duration;
         if (Math.abs((vid.currentTime || 0) - tSec) > 0.08 && !vid.seeking) {
           try { vid.currentTime = tSec; } catch (_) {}
@@ -1065,13 +1117,21 @@ window.renderSceneObject = function renderSceneObject(c, rawSc, tMs, opts = {}) 
       const im = sceneState.assetImgs.get(`${sc.id}/${layer.file}`);
       if (im && im.complete && im.naturalWidth) {
         const iw = im.naturalWidth, ih = im.naturalHeight;
-        const ox = -iw * pivLx, oy = -ih * pivLy;
-        const clipB = Number(layer.clipBottom || 0);
-        if (clipB > 0) {
-          const visH = ih * (1 - clipB);
-          c.drawImage(im, 0, 0, iw, visH, ox, oy, iw, visH);
+        if (layer.fit === 'cover') {
+          c.restore();
+          c.save();
+          const scCover = Math.max(W / iw, H / ih);
+          const dw = iw * scCover, dh = ih * scCover;
+          c.drawImage(im, (W - dw) / 2, (H - dh) / 2, dw, dh);
         } else {
-          c.drawImage(im, ox, oy, iw, ih);
+          const ox = -iw * pivLx, oy = -ih * pivLy;
+          const clipB = Number(layer.clipBottom || 0);
+          if (clipB > 0) {
+            const visH = ih * (1 - clipB);
+            c.drawImage(im, 0, 0, iw, visH, ox, oy, iw, visH);
+          } else {
+            c.drawImage(im, ox, oy, iw, ih);
+          }
         }
       }
     } else if (layer.type === 'character') {
@@ -1551,6 +1611,7 @@ function syncLayerInspector() {
     $('slBobFreq').value = l.bob?.freq || 1.6;
     $('slBobFreqVal').textContent = `${Number(l.bob?.freq || 1.6).toFixed(1)}`;
     $('slWaterReflect').checked = !!l.waterReflect;
+    if ($('slBlendMode')) $('slBlendMode').value = l.blendMode || 'normal';
   }
 
   // v4: Populate Timed Layer Parenting controls
@@ -1983,6 +2044,7 @@ $('sSpeedLines')?.addEventListener('input', e => { if (sceneState.scene) { pushS
 $('sFxHandheld')?.addEventListener('change', e => { if (sceneState.scene) { pushSceneUndo(); sceneState.scene.fx = sceneState.scene.fx || {}; sceneState.scene.fx.handheld = e.target.checked ? { enabled: true, ampPx: 6, freqHz: 0.35 } : null; scheduleSceneSave(); } });
 $('sFxDof')?.addEventListener('change', e => { if (sceneState.scene) { pushSceneUndo(); sceneState.scene.fx = sceneState.scene.fx || {}; sceneState.scene.fx.dof = e.target.checked ? { enabled: true, focusParallax: 1.0, strength: 6.5, maxBlur: 6.0 } : null; scheduleSceneSave(); } });
 $('sFxLiveMatch')?.addEventListener('change', e => { if (sceneState.scene) { pushSceneUndo(); sceneState.scene.fx = sceneState.scene.fx || {}; sceneState.scene.fx.liveActionMatch = e.target.checked ? { enabled: true, strength: 0.42 } : null; scheduleSceneSave(); } });
+$('sFxPaperTex')?.addEventListener('change', e => { if (sceneState.scene) { pushSceneUndo(); sceneState.scene.fx = sceneState.scene.fx || {}; sceneState.scene.fx.paperTexture = e.target.checked ? { strength: 0.18, mode: 'multiply' } : null; scheduleSceneSave(); } });
 $('sFxAmbient')?.addEventListener('change', e => { if (sceneState.scene) { pushSceneUndo(); sceneState.scene.fx = sceneState.scene.fx || {}; sceneState.scene.fx.ambient = e.target.value ? { preset: e.target.value, count: 28, opacity: 0.65 } : null; scheduleSceneSave(); } });
 $('sFxGrade')?.addEventListener('change', e => { if (sceneState.scene) { pushSceneUndo(); sceneState.scene.fx = sceneState.scene.fx || {}; sceneState.scene.fx.filmGrade = e.target.value ? { preset: e.target.value, grain: 0.028, vignette: 0.14 } : null; scheduleSceneSave(); } });
 $('slParallax').addEventListener('input', e => { const l = getSelectedLayer(); if (l) { pushSceneUndo('sl_par'); l.parallax = parseFloat(e.target.value); $('slParallaxVal').textContent = `${l.parallax.toFixed(2)}×`; renderLayerStack(); scheduleSceneSave(); } });
@@ -1993,6 +2055,7 @@ $('slClipB').addEventListener('input', e => { const l = getSelectedLayer(); if (
 $('slBobAmp').addEventListener('input', e => { const l = getSelectedLayer(); if (l) { pushSceneUndo('sl_bamp'); l.bob = l.bob || {}; l.bob.amp = parseFloat(e.target.value); $('slBobAmpVal').textContent = `${l.bob.amp} px`; scheduleSceneSave(); } });
 $('slBobFreq').addEventListener('input', e => { const l = getSelectedLayer(); if (l) { pushSceneUndo('sl_bfrq'); l.bob = l.bob || {}; l.bob.freq = parseFloat(e.target.value); $('slBobFreqVal').textContent = `${l.bob.freq.toFixed(1)}`; scheduleSceneSave(); } });
 $('slWaterReflect').addEventListener('change', e => { const l = getSelectedLayer(); if (l) { pushSceneUndo(); l.waterReflect = e.target.checked; scheduleSceneSave(); } });
+$('slBlendMode')?.addEventListener('change', e => { const l = getSelectedLayer(); if (l) { pushSceneUndo(); l.blendMode = e.target.value; scheduleSceneSave(); } });
 
 // v4: Timed Layer Parenting controls ("Fastgør til lag")
 if ($('slParentLayer')) {

@@ -1,5 +1,6 @@
 """CelStudio v8.1 Real-Life Mixed Media: live-action lighting/color match, 2D video point tracker & foreground occlusion mattes."""
 
+import math
 import os
 import shutil
 import subprocess
@@ -126,6 +127,76 @@ def make_foreground_cutout(
     return {"ok": True, "path": out_path, "width": w, "height": h, "ySplitPx": split_y}
 
 
+def _crop_ncc_patch(arr: np.ndarray, cx: float, cy: float, r: int, target_w: int, target_h: int) -> np.ndarray:
+    ix, iy = int(round(cx)), int(round(cy))
+    x0, x1 = max(0, ix - r), min(target_w, ix + r + 1)
+    y0, y1 = max(0, iy - r), min(target_h, iy + r + 1)
+    sub = arr[y0:y1, x0:x1]
+    if sub.shape != (2 * r + 1, 2 * r + 1):
+        out = np.full((2 * r + 1, 2 * r + 1), float(sub.mean()) if sub.size else 128.0, dtype=np.float32)
+        oy, ox = max(0, r - iy), max(0, r - ix)
+        out[oy : oy + sub.shape[0], ox : ox + sub.shape[1]] = sub
+        return out
+    return sub
+
+
+def _ncc_search_step(
+    arr: np.ndarray,
+    cur_x: float,
+    cur_y: float,
+    tmpl: np.ndarray,
+    patch_r: int,
+    search_r: int,
+    target_w: int,
+    target_h: int,
+) -> tuple[float, float, float, np.ndarray]:
+    """Coarse-to-fine 2D Normalized Cross-Correlation match + gentle template adaptation."""
+    tmpl_zm = tmpl - tmpl.mean()
+    tmpl_norm = max(1e-3, float(np.sqrt((tmpl_zm * tmpl_zm).sum())))
+    pr2 = 2 * patch_r + 1
+
+    ix, iy = int(round(cur_x)), int(round(cur_y))
+    best_score = -2.0
+    best_pos = (cur_x, cur_y)
+
+    sx0, sx1 = max(patch_r, ix - search_r), min(target_w - patch_r - 1, ix + search_r)
+    sy0, sy1 = max(patch_r, iy - search_r), min(target_h - patch_r - 1, iy + search_r)
+
+    for cy in range(sy0, sy1 + 1, 2):
+        for cx in range(sx0, sx1 + 1, 2):
+            win = arr[cy - patch_r : cy - patch_r + pr2, cx - patch_r : cx - patch_r + pr2]
+            w_zm = win - win.mean()
+            denom = float(np.sqrt((w_zm * w_zm).sum()))
+            if denom < 1e-3:
+                continue
+            ncc = float((w_zm * tmpl_zm).sum() / (denom * tmpl_norm))
+            if ncc > best_score:
+                best_score = ncc
+                best_pos = (float(cx), float(cy))
+
+    cx0, cy0 = int(best_pos[0]), int(best_pos[1])
+    for cy in range(max(patch_r, cy0 - 2), min(target_h - patch_r, cy0 + 3)):
+        for cx in range(max(patch_r, cx0 - 2), min(target_w - patch_r, cx0 + 3)):
+            win = arr[cy - patch_r : cy - patch_r + pr2, cx - patch_r : cx - patch_r + pr2]
+            w_zm = win - win.mean()
+            denom = float(np.sqrt((w_zm * w_zm).sum()))
+            if denom < 1e-3:
+                continue
+            ncc = float((w_zm * tmpl_zm).sum() / (denom * tmpl_norm))
+            if ncc > best_score:
+                best_score = ncc
+                best_pos = (float(cx), float(cy))
+
+    next_x, next_y = cur_x, cur_y
+    next_tmpl = tmpl
+    if best_score > 0.35:
+        next_x, next_y = best_pos
+        new_patch = _crop_ncc_patch(arr, next_x, next_y, patch_r, target_w, target_h)
+        next_tmpl = tmpl * 0.80 + new_patch * 0.20
+
+    return next_x, next_y, max(0.0, best_score), next_tmpl
+
+
 def track_video_point(
     video_path: str,
     x_norm: float,
@@ -161,74 +232,100 @@ def track_video_point(
         confs = []
 
         first_arr = np.asarray(Image.open(os.path.join(tmp_dir, files[0])).convert("L"), dtype=np.float32)
+        tmpl = _crop_ncc_patch(first_arr, cur_x, cur_y, patch_r, target_w, target_h)
 
-        def _crop_patch(arr: np.ndarray, cx: float, cy: float, r: int) -> np.ndarray:
-            ix, iy = int(round(cx)), int(round(cy))
-            x0, x1 = max(0, ix - r), min(target_w, ix + r + 1)
-            y0, y1 = max(0, iy - r), min(target_h, iy + r + 1)
-            sub = arr[y0:y1, x0:x1]
-            # Pad cleanly if near frame boundary
-            if sub.shape != (2 * r + 1, 2 * r + 1):
-                out = np.full((2 * r + 1, 2 * r + 1), float(sub.mean()) if sub.size else 128.0, dtype=np.float32)
-                oy, ox = max(0, r - iy), max(0, r - ix)
-                out[oy : oy + sub.shape[0], ox : ox + sub.shape[1]] = sub
-                return out
-            return sub
-
-        tmpl = _crop_patch(first_arr, cur_x, cur_y, patch_r)
-        tmpl_zm = tmpl - tmpl.mean()
-        tmpl_norm = max(1e-3, float(np.sqrt((tmpl_zm * tmpl_zm).sum())))
-
-        pr2 = 2 * patch_r + 1
         for idx in range(1, len(files)):
             arr = np.asarray(Image.open(os.path.join(tmp_dir, files[idx])).convert("L"), dtype=np.float32)
-            # Search window centered on last known location (coarse 2px grid then 1px refine for fast M1 runtime!)
-            ix, iy = int(round(cur_x)), int(round(cur_y))
-            best_score = -2.0
-            best_pos = (cur_x, cur_y)
-
-            sx0 = max(patch_r, ix - search_r)
-            sx1 = min(target_w - patch_r - 1, ix + search_r)
-            sy0 = max(patch_r, iy - search_r)
-            sy1 = min(target_h - patch_r - 1, iy + search_r)
-
-            for cy in range(sy0, sy1 + 1, 2):
-                for cx in range(sx0, sx1 + 1, 2):
-                    win = arr[cy - patch_r : cy - patch_r + pr2, cx - patch_r : cx - patch_r + pr2]
-                    w_zm = win - win.mean()
-                    denom = float(np.sqrt((w_zm * w_zm).sum()))
-                    if denom < 1e-3:
-                        continue
-                    ncc = float((w_zm * tmpl_zm).sum() / (denom * tmpl_norm))
-                    if ncc > best_score:
-                        best_score = ncc
-                        best_pos = (float(cx), float(cy))
-
-            # 1-pixel refinement around coarse peak
-            cx0, cy0 = int(best_pos[0]), int(best_pos[1])
-            for cy in range(max(patch_r, cy0 - 2), min(target_h - patch_r, cy0 + 3)):
-                for cx in range(max(patch_r, cx0 - 2), min(target_w - patch_r, cx0 + 3)):
-                    win = arr[cy - patch_r : cy - patch_r + pr2, cx - patch_r : cx - patch_r + pr2]
-                    w_zm = win - win.mean()
-                    denom = float(np.sqrt((w_zm * w_zm).sum()))
-                    if denom < 1e-3:
-                        continue
-                    ncc = float((w_zm * tmpl_zm).sum() / (denom * tmpl_norm))
-                    if ncc > best_score:
-                        best_score = ncc
-                        best_pos = (float(cx), float(cy))
-
-            if best_score > 0.35:
-                cur_x, cur_y = best_pos
-                # Gently adapt template (20%) to handle slight lighting/angle changes
-                new_patch = _crop_patch(arr, cur_x, cur_y, patch_r)
-                tmpl = tmpl * 0.80 + new_patch * 0.20
-                tmpl_zm = tmpl - tmpl.mean()
-                tmpl_norm = max(1e-3, float(np.sqrt((tmpl_zm * tmpl_zm).sum())))
-
-            confs.append(max(0.0, best_score))
+            cur_x, cur_y, score, tmpl = _ncc_search_step(arr, cur_x, cur_y, tmpl, patch_r, search_r, target_w, target_h)
+            confs.append(score)
             t_ms = int(round((idx * 1000.0) / fps))
             kfs.append({"t": t_ms, "x": round(cur_x, 1), "y": round(cur_y, 1), "ease": "linear"})
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    return {
+        "ok": True,
+        "fps": fps,
+        "framesTracked": len(kfs),
+        "meanConfidence": round(float(sum(confs) / max(1, len(confs))), 3),
+        "keyframes": kfs,
+    }
+
+
+def track_video_planar(
+    video_path: str,
+    p1_norm: tuple[float, float],
+    p2_norm: tuple[float, float],
+    target_w: int = 1080,
+    target_h: int = 1920,
+    fps: int = 15,
+    max_frames: int = 120,
+    patch_r: int = 16,
+    search_r: int = 24,
+) -> dict:
+    """2-point planar video tracker computing translation (x,y), relative scale, and rotation (deg) keyframes."""
+    if not os.path.exists(video_path):
+        raise FileNotFoundError(f"Video not found: {video_path}")
+    fps = max(5, min(30, int(fps)))
+    target_w = max(64, int(target_w))
+    target_h = max(64, int(target_h))
+
+    tmp_dir = tempfile.mkdtemp(prefix="cel_planar_")
+    try:
+        vf = f"fps={fps},scale={target_w}:{target_h}:force_original_aspect_ratio=increase,crop={target_w}:{target_h},format=gray"
+        subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-i", video_path, "-vf", vf, "-frames:v", str(max_frames), os.path.join(tmp_dir, "f_%04d.png")],
+            check=True,
+        )
+        files = sorted(f for f in os.listdir(tmp_dir) if f.endswith(".png"))
+        if not files:
+            raise RuntimeError("No frames decoded from video for planar tracking")
+
+        x1 = float(np.clip(p1_norm[0], 0.05, 0.95) * target_w)
+        y1 = float(np.clip(p1_norm[1], 0.05, 0.95) * target_h)
+        x2 = float(np.clip(p2_norm[0], 0.05, 0.95) * target_w)
+        y2 = float(np.clip(p2_norm[1], 0.05, 0.95) * target_h)
+
+        d0 = max(12.0, math.hypot(x2 - x1, y2 - y1))
+        a0 = math.atan2(y2 - y1, x2 - x1)
+        cx, cy, cur_scale, cur_rot = (x1 + x2) * 0.5, (y1 + y2) * 0.5, 1.0, 0.0
+
+        kfs = [{"t": 0, "x": round(cx, 1), "y": round(cy, 1), "scale": 1.0, "rot": 0.0, "ease": "linear"}]
+        confs = []
+
+        first_arr = np.asarray(Image.open(os.path.join(tmp_dir, files[0])).convert("L"), dtype=np.float32)
+        t1 = _crop_ncc_patch(first_arr, x1, y1, patch_r, target_w, target_h)
+        t2 = _crop_ncc_patch(first_arr, x2, y2, patch_r, target_w, target_h)
+
+        for idx in range(1, len(files)):
+            arr = np.asarray(Image.open(os.path.join(tmp_dir, files[idx])).convert("L"), dtype=np.float32)
+            x1, y1, s1, t1 = _ncc_search_step(arr, x1, y1, t1, patch_r, search_r, target_w, target_h)
+            x2, y2, s2, t2 = _ncc_search_step(arr, x2, y2, t2, patch_r, search_r, target_w, target_h)
+            confs.append(0.5 * (s1 + s2))
+
+            raw_cx, raw_cy = (x1 + x2) * 0.5, (y1 + y2) * 0.5
+            d = max(12.0, math.hypot(x2 - x1, y2 - y1))
+            raw_scale = max(0.5, min(2.0, d / d0))
+            da = math.degrees(math.atan2(y2 - y1, x2 - x1) - a0)
+            # Wrap angle delta to [-180, 180] and clamp realistic rotation range
+            da = ((da + 180.0) % 360.0) - 180.0
+            raw_rot = max(-45.0, min(45.0, da))
+
+            # Light exponential smoothing to prevent 1px grid jitter
+            cx = cx * 0.25 + raw_cx * 0.75
+            cy = cy * 0.25 + raw_cy * 0.75
+            cur_scale = cur_scale * 0.35 + raw_scale * 0.65
+            cur_rot = cur_rot * 0.35 + raw_rot * 0.65
+
+            t_ms = int(round((idx * 1000.0) / fps))
+            kfs.append({
+                "t": t_ms,
+                "x": round(cx, 1),
+                "y": round(cy, 1),
+                "scale": round(cur_scale, 3),
+                "rot": round(cur_rot, 2),
+                "ease": "linear",
+            })
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 

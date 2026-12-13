@@ -84,8 +84,9 @@ from engine.preview import (
 from engine.acting import apply_acting_preset
 from engine.agent_tools import build_puppet_rig, extract_scene_anchor, import_chroma_action, validate_scene_qa
 from engine.beats import analyze_audio_beats
+from engine.depth_matte import extract_ink_contours, slice_photo_depth_layers
 from engine.lipsync import analyze_lipsync
-from engine.mixed_media import track_video_point
+from engine.mixed_media import track_video_planar, track_video_point
 from engine.rig_landmarks import detect_character_anchors
 
 
@@ -602,11 +603,16 @@ class CelStudioHandler(BaseHTTPRequestHandler):
                 img = scene_contact_sheet(ROOT, read_json(sjson), n=n, width=w, cols=cols)
                 return self._send_bytes(to_png_bytes(img), "image/png")
 
-            # GET /api/scenes/<sid>/assets/<fname>
-            m = re.match(r"^/api/scenes/([^/]+)/assets/([^/]+)$", path)
+            # GET /api/scenes/<sid>/assets/<fname_or_rel> (supports library/ fallback matching engine/preview.py)
+            m = re.match(r"^/api/scenes/([^/]+)/assets/(.+)$", path)
             if m:
-                sid, fname = slugify(m.group(1)), os.path.basename(m.group(2))
-                fpath = safe_join(SCENES_DIR, sid, "assets", fname)
+                sid = slugify(m.group(1))
+                rel = urllib.parse.unquote(m.group(2)).lstrip("/")
+                if ".." in rel.split("/"):
+                    return self._send_json({"error": "Invalid asset path"}, 400)
+                fpath = safe_join(SCENES_DIR, sid, "assets", rel)
+                if not os.path.exists(fpath):
+                    fpath = safe_join(ROOT, rel) if rel.startswith("library/") else safe_join(LIBRARY_DIR, rel)
                 if not os.path.exists(fpath):
                     return self._send_json({"error": "Asset not found"}, 404)
                 ctype, _ = mimetypes.guess_type(fpath)
@@ -1379,6 +1385,101 @@ class CelStudioHandler(BaseHTTPRequestHandler):
                     fps=int(body.get("fps", 15)),
                 )
                 return self._send_json(res)
+
+            # POST /api/tools/depth-slice — Apple Vision 2.5D depth planes + geometry-locked ink
+            if path == "/api/tools/depth-slice":
+                ip = body.get("imagePath", "")
+                if ip and not os.path.isabs(ip):
+                    ip = safe_join(ROOT, ip)
+                od = body.get("outDir") or safe_join(LIBRARY_DIR, "depth_slices", slugify(os.path.splitext(os.path.basename(ip))[0]))
+                if not os.path.isabs(od):
+                    od = safe_join(ROOT, od)
+                return self._send_json(slice_photo_depth_layers(ip, od, mode=str(body.get("mode", "foreground"))))
+
+            # POST /api/tools/extract-ink — Geometry-locked photo ink contour extraction
+            if path == "/api/tools/extract-ink":
+                ip = body.get("imagePath", "")
+                op = body.get("outPath", "")
+                if ip and not os.path.isabs(ip):
+                    ip = safe_join(ROOT, ip)
+                if op and not os.path.isabs(op):
+                    op = safe_join(ROOT, op)
+                ink = extract_ink_contours(ip, strength=float(body.get("strength", 1.0)), transparent_bg=bool(body.get("transparentBg", True)))
+                os.makedirs(os.path.dirname(os.path.abspath(op)), exist_ok=True)
+                ink.save(op, optimize=True)
+                return self._send_json({"ok": True, "path": op, "width": ink.size[0], "height": ink.size[1]})
+
+            # POST /api/tools/track-planar — 2-point planar video tracker (pos, rot, scale)
+            if path == "/api/tools/track-planar":
+                if not has_ffmpeg():
+                    return self._send_json({"error": "ffmpeg mangler på din Mac"}, 400)
+                vp = body.get("videoPath", "")
+                if not os.path.isabs(vp):
+                    vp = safe_join(ROOT, vp)
+                res = track_video_planar(
+                    vp,
+                    (float(body["x1Norm"]), float(body["y1Norm"])),
+                    (float(body["x2Norm"]), float(body["y2Norm"])),
+                    target_w=int(body.get("targetW", 1080)),
+                    target_h=int(body.get("targetH", 1920)),
+                    fps=int(body.get("fps", 15)),
+                )
+                return self._send_json(res)
+
+            # POST /api/tools/ink-path — Append animated trim-path ink stroke layer to scene
+            if path == "/api/tools/ink-path":
+                sid = slugify(body["sceneId"])
+                sjson = safe_join(SCENES_DIR, sid, "scene.json")
+                if not os.path.exists(sjson):
+                    return self._send_json({"error": "Scene not found"}, 404)
+                sc = read_json(sjson)
+                lid = slugify(body.get("layerId") or f"inkpath_{len(sc.get('layers', [])) + 1}")
+                layer = {
+                    "id": lid,
+                    "name": body.get("name") or lid,
+                    "type": "inkPath",
+                    "points": body["points"],
+                    "curved": bool(body.get("curved", True)),
+                    "color": body.get("color", "#B83B2A"),
+                    "width": int(body.get("width", 8)),
+                    "drawStartMs": float(body.get("drawStartMs", 0)),
+                    "drawEndMs": float(body.get("drawEndMs", 1500)),
+                    "lineBoil": bool(body.get("lineBoil", True)),
+                    "arrowEnd": bool(body.get("arrowEnd", False)),
+                    "markers": body.get("markers") or [],
+                    "label": body.get("label"),
+                    "visible": True,
+                    "opacity": float(body.get("opacity", 1.0)),
+                    "parallax": float(body.get("parallax", 1.05)),
+                }
+                sc["layers"] = [l for l in sc.get("layers", []) if l.get("id") != lid]
+                sc["layers"].append(layer)
+                write_json(sjson, sc)
+                return self._send_json({"ok": True, "added": lid, "layer": layer})
+
+            # POST /api/tools/freeze-sketch — Freeze video -> watercolor wash -> unfreeze
+            if path == "/api/tools/freeze-sketch":
+                sid = slugify(body["sceneId"])
+                sjson = safe_join(SCENES_DIR, sid, "scene.json")
+                if not os.path.exists(sjson):
+                    return self._send_json({"error": "Scene not found"}, 404)
+                sc = read_json(sjson)
+                layer = next((l for l in sc.get("layers", []) if l.get("id") == body["layerId"]), None)
+                if not layer:
+                    return self._send_json({"error": "Layer not found"}, 404)
+                at_ms = float(body.get("atMs", 900.0))
+                hold_ms = float(body.get("holdMs", 1100.0))
+                layer["freezeFrame"] = {"atMs": at_ms, "holdMs": hold_ms}
+                layer["photoStyle"] = {
+                    "fromStrength": float(body.get("styleStrength", 0.88)),
+                    "toStrength": float(body.get("styleStrength", 0.88)),
+                    "startMs": at_ms,
+                    "endMs": at_ms + hold_ms,
+                    "inkStrength": float(body.get("inkStrength", 0.85)),
+                    "warmth": float(body.get("warmth", 0.18)),
+                }
+                write_json(sjson, sc)
+                return self._send_json({"ok": True, "layerId": layer["id"], "freezeFrame": layer["freezeFrame"]})
 
             return self._send_json({"error": "Not found"}, 404)
         except Exception as exc:
