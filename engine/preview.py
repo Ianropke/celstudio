@@ -12,9 +12,28 @@ import json
 import math
 import os
 import subprocess
+import tempfile
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
 
+from engine.audio_mix import build_film_audio_mix
+from engine.compositor import (
+    apply_depth_of_field,
+    apply_global_film_grade,
+    compute_handheld_drift,
+    draw_contact_shadow,
+    render_ambient_particles,
+)
+from engine.lipsync import draw_vector_mouth, pick_viseme_at
+from engine.motion import (
+    apply_directional_motion_blur,
+    apply_line_boil,
+    compute_breathing,
+    compute_foot_locked_ms,
+    compute_layer_velocity,
+    eval_ease,
+    eval_keyframes_v8,
+)
 from engine.spiderverse import (
     PALETTE,
     apply_cmyk_split,
@@ -32,38 +51,11 @@ def _font(size):
 
 # ---------- Keyframes (mirrors scene.js) ----------
 def _ease(t, kind):
-    if kind == "easeIn":
-        return t * t
-    if kind == "easeOut":
-        return 1 - (1 - t) * (1 - t)
-    if kind == "easeInOut":
-        return 2 * t * t if t < 0.5 else 1 - ((-2 * t + 2) ** 2) / 2
-    return t
+    return eval_ease(t, kind)
 
 
 def eval_keyframes(kfs, t, defaults):
-    if not kfs:
-        return dict(defaults)
-    s = sorted(kfs, key=lambda k: k["t"])
-    if t <= s[0]["t"]:
-        return {**defaults, **s[0]}
-    if t >= s[-1]["t"]:
-        return {**defaults, **s[-1]}
-    for a, b in zip(s, s[1:]):
-        if a["t"] <= t <= b["t"]:
-            raw = (t - a["t"]) / max(1, b["t"] - a["t"])
-            u = _ease(raw, b.get("ease") or a.get("ease") or "easeInOut")
-            out = {**defaults, "ease": b.get("ease", "easeInOut"), "arc": b.get("arc", 0)}
-            for k in ("x", "y", "scale", "rot", "zoom", "focalX", "focalY"):
-                if k in a or k in b:
-                    va = a.get(k, defaults.get(k, 0))
-                    vb = b.get(k, defaults.get(k, 0))
-                    out[k] = va + (vb - va) * u
-            arc = float(b.get("arc") or 0)
-            if arc:
-                out["y"] += 4 * raw * (1 - raw) * arc
-            return out
-    return dict(defaults)
+    return eval_keyframes_v8(kfs, t, defaults)
 
 
 def quantize_stepped_time(t_ms: float, stepped_fps: float | None) -> float:
@@ -92,7 +84,7 @@ def resolve_scene_take(scene: dict) -> dict:
 
 def _layer_base(layer, t, sc):
     W, H = sc.get("width", 1280), sc.get("height", 720)
-    tr = eval_keyframes(layer.get("keyframes"), t, {"x": W / 2, "y": H / 2, "scale": 1, "rot": 0})
+    tr = eval_keyframes(layer.get("keyframes"), t, {"x": W / 2, "y": H / 2, "scale": 1, "scaleX": 1, "scaleY": 1, "rot": 0, "opacity": 1.0})
     by = brot = 0.0
     bob = layer.get("bob") or {}
     if float(bob.get("amp") or 0) > 0:
@@ -100,7 +92,18 @@ def _layer_base(layer, t, sc):
         ph = ((t / 1000.0) + phase_off) * (float(bob.get("freq") or 1.6))
         by = math.sin(ph) * float(bob["amp"])
         brot = math.cos(ph * 0.82) * float(bob.get("rotAmp") or float(bob["amp"]) * 0.22)
-    return {"x": tr["x"], "y": tr["y"] + by, "scale": tr["scale"], "rot": (tr.get("rot") or 0) + brot}
+    bx, by_s = compute_breathing(t, layer.get("breathing"))
+    sx = float(tr.get("scaleX", 1.0)) * bx
+    sy = float(tr.get("scaleY", 1.0)) * by_s
+    return {
+        "x": tr["x"],
+        "y": tr["y"] + by,
+        "scale": tr["scale"],
+        "scaleX": sx,
+        "scaleY": sy,
+        "rot": (tr.get("rot") or 0) + brot,
+        "opacity": float(tr.get("opacity", 1.0)),
+    }
 
 
 def _layer_world(layer, t, sc, depth=0):
@@ -124,7 +127,10 @@ def _layer_world(layer, t, sc, depth=0):
         "x": pt["x"] + rx * c - ry * s,
         "y": pt["y"] + rx * s + ry * c,
         "scale": own["scale"] * d_scale,
+        "scaleX": own.get("scaleX", 1.0),
+        "scaleY": own.get("scaleY", 1.0),
         "rot": own["rot"] + d_rot_deg,
+        "opacity": own.get("opacity", 1.0),
     }
 
 
@@ -159,9 +165,10 @@ def _invert(m):
     return (ia, ib, -(ia * tx + ib * ty), ic, id_, -(ic * tx + id_ * ty))
 
 
-def _paste(canvas, sprite, m, alpha=1.0):
+def _paste(canvas, sprite, m, alpha=1.0, pivot=(0.5, 0.5)):
     iw, ih = sprite.size
-    full = _mul(m, _translate(-iw / 2, -ih / 2))
+    px, py = float(pivot[0]), float(pivot[1])
+    full = _mul(m, _translate(-iw * px, -ih * py))
     inv = _invert(full)
     if inv is None:
         return
@@ -306,9 +313,16 @@ class SceneRenderer:
 
         fx = sc.get("fx") or {}
         bass_pulse_amt = 0.0
-        shake_dx = shake_dy = 0.0
+        shake_dx = shake_dy = cam_rot_deg = 0.0
         cmyk_offset = 0
         speed_lines_amt = 0.0
+        dof_cfg = fx.get("dof") if use_camera else None
+
+        if use_camera and fx.get("handheld"):
+            hdx, hdy, hrot = compute_handheld_drift(t, fx.get("handheld"))
+            shake_dx += hdx
+            shake_dy += hdy
+            cam_rot_deg += hrot
 
         if not is_realism and use_camera:
             # Beat-synced bass pulse (decaying bounce on beat hits)
@@ -371,19 +385,73 @@ class SceneRenderer:
 
             m = _scale(k, k)
             m = _mul(m, _translate(piv_x + shake_dx * p, piv_y + shake_dy * p))
+            if abs(cam_rot_deg) > 0.005:
+                m = _mul(m, _rotate(cam_rot_deg * p))
             m = _mul(m, _scale(z, z))
             m = _mul(m, _translate(-piv_x - cam["x"] * p, -piv_y - cam["y"] * p))
             m = _mul(m, _translate(tr["x"], tr["y"]))
             m = _mul(m, _rotate(tr.get("rot") or 0))
-            m = _mul(m, _scale((-1 if layer.get("flipX") else 1) * tr["scale"], tr["scale"]))
+            sx_flip = (-1 if layer.get("flipX") else 1) * tr["scale"] * tr.get("scaleX", 1.0)
+            sy_val = tr["scale"] * tr.get("scaleY", 1.0)
+            m = _mul(m, _scale(sx_flip, sy_val))
 
-            opacity = float(layer.get("opacity", 1.0))
+            pivot = (float(layer.get("pivotX", 0.5)), float(layer.get("pivotY", 0.5)))
+            opacity = max(0.0, min(1.0, float(layer.get("opacity", 1.0)) * float(tr.get("opacity", 1.0))))
             typ = layer.get("type")
 
+            def _post_fx_sprite(sp: Image.Image, smear_force: tuple[float, float] | None = None) -> Image.Image:
+                if sp is None:
+                    return None
+                boil_cfg = layer.get("lineBoil")
+                if boil_cfg and not is_realism:
+                    if isinstance(boil_cfg, bool):
+                        sp = apply_line_boil(sp, t_layer, amp=1.6, fps=8.0, seed=hash(layer.get("id", "")) % 97)
+                    else:
+                        sp = apply_line_boil(
+                            sp, t_layer,
+                            amp=float(boil_cfg.get("amp", 1.6)),
+                            fps=float(boil_cfg.get("fps", 8.0)),
+                            seed=int(boil_cfg.get("seed", hash(layer.get("id", "")) % 97)),
+                        )
+                mb_cfg = layer.get("motionBlur")
+                if mb_cfg or smear_force:
+                    vx, vy = smear_force if smear_force else compute_layer_velocity(layer, t_layer, sc)
+                    strength = float(mb_cfg.get("strength", 0.55) if isinstance(mb_cfg, dict) else (0.6 if mb_cfg else 0.7))
+                    sp = apply_directional_motion_blur(sp, vx, vy, strength=strength, min_speed=2.0 if smear_force else 4.0)
+                if dof_cfg:
+                    sp = apply_depth_of_field(sp, p, dof_cfg)
+                return sp
+
+            def _maybe_shadow(w_est: float):
+                cs = layer.get("contactShadow")
+                if not cs:
+                    return
+                sx_scr, sy_scr = m[2], m[5]
+                # Compare against un-arced y baseline for realistic jump shadow scaling
+                lift = 0.0
+                if layer.get("keyframes"):
+                    base_kfs = [{k2: v2 for k2, v2 in kf.items() if k2 != "arc"} for kf in layer["keyframes"]]
+                    y_ground_w = float(eval_keyframes(base_kfs, t_layer, {"y": tr["y"]})["y"])
+                    lift = max(0.0, (y_ground_w - tr["y"]) * k * z)
+                draw_contact_shadow(canvas, sx_scr, sy_scr + lift, w_est * abs(tr["scale"]) * k * z, lift, cs)
+
             if typ == "bubble":
-                # Keep bubbles sharp & crisp regardless of realism drop unless hidden
-                sprite = draw_comic_bubble(layer, t)
-                _paste(canvas, sprite, m, opacity)
+                sprite = _post_fx_sprite(draw_comic_bubble(layer, t))
+                _paste(canvas, sprite, m, opacity, pivot=pivot)
+            elif typ == "particles":
+                ov = render_ambient_particles(W, H, t_layer, layer.get("config") or layer, cam_x=cam["x"] * p, cam_y=cam["y"] * p)
+                if abs(k - 1.0) > 0.01:
+                    ov = ov.resize(canvas.size, Image.Resampling.BILINEAR)
+                canvas.alpha_composite(ov)
+            elif typ == "mouth":
+                vis = pick_viseme_at(layer.get("cues") or [], max(0.0, t_layer - float(layer.get("inMs") or 0.0)))
+                sprites_map = layer.get("visemeFiles") or {}
+                sp_im = None
+                if vis in sprites_map:
+                    sp_im = self._img(_resolve_asset_path(self.root, sc["id"], sprites_map[vis]))
+                if sp_im is None:
+                    sp_im = draw_vector_mouth(vis, size=int(layer.get("mouthSize") or 120), ink=layer.get("strokeColor") or "#141418")
+                _paste(canvas, _post_fx_sprite(sp_im), m, opacity, pivot=pivot)
             elif typ == "vectorOverlay":
                 preset = layer.get("preset", "time_cover")
                 if preset == "time_cover":
@@ -396,14 +464,15 @@ class SceneRenderer:
                 fp = _resolve_asset_path(self.root, sc["id"], layer.get("file", ""))
                 im = self._img(fp, spiderverse_filter=use_sv_filter)
                 if im is not None:
+                    _maybe_shadow(im.size[0] * 0.65)
                     cb = float(layer.get("clipBottom") or 0)
                     if cb > 0:
                         vis_h = int(im.size[1] * (1 - cb))
-                        crop = im.crop((0, 0, im.size[0], vis_h))
+                        crop = _post_fx_sprite(im.crop((0, 0, im.size[0], vis_h)))
                         shift = _translate(0, -(im.size[1] - vis_h) / 2)
-                        _paste(canvas, crop, _mul(m, shift), opacity)
+                        _paste(canvas, crop, _mul(m, shift), opacity, pivot=pivot)
                     else:
-                        _paste(canvas, im, m, opacity)
+                        _paste(canvas, _post_fx_sprite(im), m, opacity, pivot=pivot)
             elif typ == "video":
                 fp = _resolve_asset_path(self.root, sc["id"], layer.get("file", ""))
                 vfps = int(layer.get("videoFps") or sc.get("fps") or 24)
@@ -421,7 +490,7 @@ class SceneRenderer:
                     im = Image.open(vframes[f_idx]).convert("RGBA")
                     if (not is_realism) and (layer.get("photoFilter") == "spiderverse"):
                         im = apply_spiderverse_grade(im, halftone=0.20, grain=0.04, warm_boost=1.08)
-                    _paste(canvas, im, m, opacity)
+                    _paste(canvas, _post_fx_sprite(im), m, opacity, pivot=pivot)
             elif typ == "character":
                 clips = layer.get("actionClips") or []
                 active = next((c for c in clips if c["startMs"] <= t_layer <= c["endMs"]), clips[-1] if clips else None)
@@ -431,7 +500,10 @@ class SceneRenderer:
                 if not adata:
                     continue
                 phase_off = float(layer.get("loopPhaseOffset") or active.get("loopPhaseOffset") or 0)
-                f = self._pick_frame(adata, t_layer - active["startMs"], active.get("speed"), active.get("loop"), phase_off)
+                cycle_total = sum(float(fr.get("durationMs") or 100) for fr in adata.get("frames", []) if fr.get("enabled", True) is not False)
+                fl_ms = compute_foot_locked_ms(layer, t_layer, sc, cycle_total)
+                act_local_ms = fl_ms if fl_ms is not None else (t_layer - active["startMs"])
+                f = self._pick_frame(adata, act_local_ms, 1.0 if fl_ms is not None else active.get("speed"), active.get("loop"), phase_off)
                 if not f:
                     continue
                 sub_dir = "frames_rife" if f.get("rifeFile") else "frames"
@@ -442,15 +514,23 @@ class SceneRenderer:
                     continue
                 fw, fh = adata.get("canvasW", 440), adata.get("canvasH", 620)
                 gy = adata.get("groundY", 592)
+                _maybe_shadow(fw * 0.52)
                 fm = _translate(float(f.get("offsetX") or 0), float(f.get("offsetY") or 0))
                 fm = _mul(fm, _rotate(float(f.get("rotation") or 0)))
                 fm = _mul(fm, _scale(float(f.get("scale") or 1), float(f.get("scale") or 1)))
                 fm = _mul(fm, _translate(0, fh / 2 - gy))
                 if im.size != (fw, fh):
                     im = im.resize((fw, fh), Image.Resampling.LANCZOS)
-                _paste(canvas, im, _mul(m, fm), opacity)
+                smear_vec = (18.0, -4.0) if (f.get("skipInterpAfter") and layer.get("autoSmear", True)) else None
+                _paste(canvas, _post_fx_sprite(im, smear_force=smear_vec), _mul(m, fm), opacity, pivot=pivot)
 
-        # Post-composite Spider-Verse FX (stripped completely in realism mode)
+        # Ambient scene-level particles + post-composite Spider-Verse FX
+        if fx.get("ambient"):
+            amb = render_ambient_particles(W, H, t, fx.get("ambient"), cam_x=cam["x"], cam_y=cam["y"])
+            if abs(k - 1.0) > 0.01:
+                amb = amb.resize(canvas.size, Image.Resampling.BILINEAR)
+            canvas.alpha_composite(amb)
+
         if not is_realism:
             if not speed_lines_drawn and speed_lines_amt > 0.01:
                 step_seed = int(quantize_stepped_time(t, 12) // 80)
@@ -464,7 +544,10 @@ class SceneRenderer:
             if cmyk_offset > 0:
                 canvas = apply_cmyk_split(canvas, offset_px=max(3, int(round(cmyk_offset * k))))
 
-        return canvas.convert("RGB")
+        out_rgb = canvas.convert("RGB")
+        if fx.get("filmGrade") and not is_realism:
+            out_rgb = apply_global_film_grade(out_rgb, t, fx.get("filmGrade"))
+        return out_rgb
 
 
 # ---------- Match-Cut Transitions ----------
@@ -749,37 +832,29 @@ def render_film_mp4(
     total_ms = sum(c["durationMs"] for c in resolved_clips)
     total_frames = max(1, int(round((total_ms / 1000.0) * fps)))
 
-    # Optional audio muxing (respects muteOnExport + audioCutMs for hard silence cut)
-    aud = film.get("audio") or {}
-    audio_path = None
-    if not scene_id and not aud.get("muteOnExport", True) and aud.get("file"):
-        cand = os.path.join(root, "films", film["id"], "audio", os.path.basename(aud["file"]))
-        if not os.path.exists(cand):
-            cand2 = os.path.join(root, aud["file"])
-            if os.path.exists(cand2):
-                cand = cand2
-        if os.path.exists(cand):
-            audio_path = cand
+    # Multi-track audio mixdown (music + film/scene SFX + J/L-cut scene stems)
+    tmp_audio_dir = tempfile.TemporaryDirectory()
+    try:
+        mix_wav_path = build_film_audio_mix(
+            root,
+            film,
+            resolved_clips,
+            total_ms,
+            os.path.join(tmp_audio_dir.name, "mix.wav"),
+            scene_only=bool(scene_id),
+        )
+    except Exception:
+        tmp_audio_dir.cleanup()
+        raise
 
     os.makedirs(os.path.dirname(os.path.abspath(out_mp4_path)), exist_ok=True)
     cmd = [
         "ffmpeg", "-y", "-v", "error",
         "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", str(fps), "-i", "pipe:0",
     ]
-    if audio_path:
-        off_ms = float(aud.get("offsetMs") or 0)
-        if off_ms > 0:
-            cmd += ["-ss", f"{off_ms / 1000.0:.3f}"]
-        cmd += ["-i", audio_path]
+    if mix_wav_path and os.path.exists(mix_wav_path):
         total_s = total_ms / 1000.0
-        vol = float(aud.get("volume", 1.0))
-        cut_ms = aud.get("audioCutMs")
-        if cut_ms:
-            cut_s = float(cut_ms) / 1000.0
-            af = f"volume={vol:.3f},atrim=end={cut_s:.3f},asetpts=PTS-STARTPTS,apad=whole_dur={total_s:.3f}"
-        else:
-            af = f"volume={vol:.3f},apad=whole_dur={total_s:.3f}"
-        cmd += ["-af", af, "-t", f"{total_s:.3f}", "-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-b:a", "192k", "-shortest"]
+        cmd += ["-i", mix_wav_path, "-t", f"{total_s:.3f}", "-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-b:a", "192k", "-shortest"]
     else:
         cmd += ["-an"]
 
@@ -788,70 +863,73 @@ def render_film_mp4(
         "-pix_fmt", "yuv420p", "-movflags", "+faststart", out_mp4_path,
     ]
 
-    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
-    assert proc.stdin is not None
+    try:
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+        assert proc.stdin is not None
 
-    # Precompute clip start times + any native video-bridge frame caches
-    bridge_cache: dict[str, list[str]] = {}
-    clip_spans = []
-    acc = 0
-    for idx, cl in enumerate(resolved_clips):
-        if idx > 0 and cl.get("transition") == "video-bridge" and cl.get("transitionVideo"):
-            bpath = _resolve_asset_path(root, cl["sceneId"], cl["transitionVideo"])
-            if bpath and bpath not in bridge_cache:
-                bridge_cache[bpath] = _extract_video_frames(root, bpath, fps=fps, out_w=W, out_h=H)
-        clip_spans.append((idx, acc, acc + cl["durationMs"], cl))
-        acc += cl["durationMs"]
+        # Precompute clip start times + any native video-bridge frame caches
+        bridge_cache: dict[str, list[str]] = {}
+        clip_spans = []
+        acc = 0
+        for idx, cl in enumerate(resolved_clips):
+            if idx > 0 and cl.get("transition") == "video-bridge" and cl.get("transitionVideo"):
+                bpath = _resolve_asset_path(root, cl["sceneId"], cl["transitionVideo"])
+                if bpath and bpath not in bridge_cache:
+                    bridge_cache[bpath] = _extract_video_frames(root, bpath, fps=fps, out_w=W, out_h=H)
+            clip_spans.append((idx, acc, acc + cl["durationMs"], cl))
+            acc += cl["durationMs"]
 
-    for fidx in range(total_frames):
-        t_ms = (fidx * 1000.0) / fps
-        cur_span = clip_spans[-1]
-        for sp in clip_spans:
-            if t_ms < sp[2]:
-                cur_span = sp
-                break
-        idx, start_ms, _, cl = cur_span
-        local_ms = max(0.0, t_ms - start_ms)
-        trans = cl.get("transition", "cut") if idx > 0 else "cut"
-        max_trans = cl["durationMs"] * (0.75 if trans == "video-bridge" else 0.6)
-        trans_ms = 0 if trans == "cut" else min(max_trans, float(cl.get("transitionMs") or (1200 if trans == "video-bridge" else 420)))
+        for fidx in range(total_frames):
+            t_ms = (fidx * 1000.0) / fps
+            cur_span = clip_spans[-1]
+            for sp in clip_spans:
+                if t_ms < sp[2]:
+                    cur_span = sp
+                    break
+            idx, start_ms, _, cl = cur_span
+            local_ms = max(0.0, t_ms - start_ms)
+            trans = cl.get("transition", "cut") if idx > 0 else "cut"
+            max_trans = cl["durationMs"] * (0.75 if trans == "video-bridge" else 0.6)
+            trans_ms = 0 if trans == "cut" else min(max_trans, float(cl.get("transitionMs") or (1200 if trans == "video-bridge" else 420)))
 
-        cur_r = renderers[cl["sceneId"]]
-        if trans == "video-bridge" and trans_ms > 0 and cl.get("transitionVideo"):
-            bpath = _resolve_asset_path(root, cl["sceneId"], cl["transitionVideo"])
-            bframes = bridge_cache.get(bpath, [])
-            if bframes and local_ms < trans_ms:
-                u = max(0.0, min(1.0, local_ms / trans_ms))
-                b_idx = min(len(bframes) - 1, int(round(u * (len(bframes) - 1))))
-                frame_rgb = Image.open(bframes[b_idx]).convert("RGB")
+            cur_r = renderers[cl["sceneId"]]
+            if trans == "video-bridge" and trans_ms > 0 and cl.get("transitionVideo"):
+                bpath = _resolve_asset_path(root, cl["sceneId"], cl["transitionVideo"])
+                bframes = bridge_cache.get(bpath, [])
+                if bframes and local_ms < trans_ms:
+                    u = max(0.0, min(1.0, local_ms / trans_ms))
+                    b_idx = min(len(bframes) - 1, int(round(u * (len(bframes) - 1))))
+                    frame_rgb = Image.open(bframes[b_idx]).convert("RGB")
+                else:
+                    # Start receiving scene cleanly at t=0 right after the video bridge's last frame
+                    sc_dur = float(cur_r.sc.get("durationMs") or cl["durationMs"])
+                    sample_t = max(0.0, local_ms - trans_ms)
+                    if sc_dur > 0:
+                        sample_t = min(sc_dur, sample_t)
+                    frame_rgb = cur_r.render(sample_t, out_w=W, use_camera=True, show_easter_eggs=show_easter_eggs)
+            elif trans != "cut" and trans_ms > 0 and local_ms < trans_ms:
+                prev_cl = resolved_clips[idx - 1]
+                prev_r = renderers[prev_cl["sceneId"]]
+                prev_end_t = min(float(prev_cl["scene"].get("durationMs") or prev_cl["durationMs"]), float(prev_cl["durationMs"]))
+                img_a = prev_r.render(prev_end_t, out_w=W, use_camera=True, show_easter_eggs=show_easter_eggs)
+                img_b = cur_r.render(local_ms, out_w=W, use_camera=True, show_easter_eggs=show_easter_eggs)
+                frame_rgb = render_transition_frame(img_a, img_b, trans, local_ms / trans_ms, W, H)
             else:
-                # Start receiving scene cleanly at t=0 right after the video bridge's last frame
                 sc_dur = float(cur_r.sc.get("durationMs") or cl["durationMs"])
-                sample_t = max(0.0, local_ms - trans_ms)
-                if sc_dur > 0:
-                    sample_t = min(sc_dur, sample_t)
+                sample_t = min(sc_dur, local_ms) if sc_dur > 0 else local_ms
                 frame_rgb = cur_r.render(sample_t, out_w=W, use_camera=True, show_easter_eggs=show_easter_eggs)
-        elif trans != "cut" and trans_ms > 0 and local_ms < trans_ms:
-            prev_cl = resolved_clips[idx - 1]
-            prev_r = renderers[prev_cl["sceneId"]]
-            prev_end_t = min(float(prev_cl["scene"].get("durationMs") or prev_cl["durationMs"]), float(prev_cl["durationMs"]))
-            img_a = prev_r.render(prev_end_t, out_w=W, use_camera=True, show_easter_eggs=show_easter_eggs)
-            img_b = cur_r.render(local_ms, out_w=W, use_camera=True, show_easter_eggs=show_easter_eggs)
-            frame_rgb = render_transition_frame(img_a, img_b, trans, local_ms / trans_ms, W, H)
-        else:
-            sc_dur = float(cur_r.sc.get("durationMs") or cl["durationMs"])
-            sample_t = min(sc_dur, local_ms) if sc_dur > 0 else local_ms
-            frame_rgb = cur_r.render(sample_t, out_w=W, use_camera=True, show_easter_eggs=show_easter_eggs)
 
-        if frame_rgb.size != (W, H):
-            frame_rgb = frame_rgb.resize((W, H), Image.Resampling.BILINEAR)
-        proc.stdin.write(frame_rgb.tobytes())
+            if frame_rgb.size != (W, H):
+                frame_rgb = frame_rgb.resize((W, H), Image.Resampling.BILINEAR)
+            proc.stdin.write(frame_rgb.tobytes())
 
-    proc.stdin.close()
-    stderr = proc.stderr.read().decode("utf-8", "ignore") if proc.stderr else ""
-    rc = proc.wait(timeout=180)
-    if rc != 0 or not os.path.exists(out_mp4_path):
-        raise RuntimeError(f"ffmpeg render failed (exit {rc}): {stderr[-300:]}")
+        proc.stdin.close()
+        stderr = proc.stderr.read().decode("utf-8", "ignore") if proc.stderr else ""
+        rc = proc.wait(timeout=180)
+        if rc != 0 or not os.path.exists(out_mp4_path):
+            raise RuntimeError(f"ffmpeg render failed (exit {rc}): {stderr[-300:]}")
+    finally:
+        tmp_audio_dir.cleanup()
 
     return {
         "ok": True,

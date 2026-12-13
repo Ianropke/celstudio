@@ -434,11 +434,52 @@ function getSelectedLayer() {
   return (sceneState.scene.layers || []).find(l => l.id === sceneState.selectedLayerId) || null;
 }
 
-/* === Math: Easing, Keyframe Evaluation & Parabolic Jump Arc === */
+/* === Math: v8 Easing Curves, Keyframe Evaluation & Curved Arcs === */
 function applyEase(t, kind) {
+  t = Math.max(0, Math.min(1, Number(t) || 0));
+  if (!kind || kind === 'linear') return t;
   if (kind === 'easeIn') return t * t;
   if (kind === 'easeOut') return 1 - (1 - t) * (1 - t);
   if (kind === 'easeInOut') return t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+  if (kind === 'backOut' || kind === 'overshoot') {
+    const c1 = 1.70158, c3 = c1 + 1;
+    return 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2);
+  }
+  if (kind === 'backIn') {
+    const c1 = 1.70158, c3 = c1 + 1;
+    return c3 * t * t * t - c1 * t * t;
+  }
+  if (kind === 'backInOut') {
+    const c1 = 1.70158, c2 = c1 * 1.525;
+    return t < 0.5
+      ? (Math.pow(2 * t, 2) * ((c2 + 1) * 2 * t - c2)) / 2
+      : (Math.pow(2 * t - 2, 2) * ((c2 + 1) * (t * 2 - 2) + c2) + 2) / 2;
+  }
+  if (kind === 'elasticOut') {
+    if (t === 0 || t === 1) return t;
+    return Math.pow(2, -10 * t) * Math.sin((t * 10 - 0.75) * ((2 * Math.PI) / 3)) + 1;
+  }
+  if (kind === 'bounceOut') {
+    const n1 = 7.5625, d1 = 2.75;
+    if (t < 1 / d1) return n1 * t * t;
+    if (t < 2 / d1) { const u = t - 1.5 / d1; return n1 * u * u + 0.75; }
+    if (t < 2.5 / d1) { const u = t - 2.25 / d1; return n1 * u * u + 0.9375; }
+    const u = t - 2.625 / d1; return n1 * u * u + 0.984375;
+  }
+  const m = String(kind).match(/cubic-bezier\(\s*([+-]?\d*\.?\d+)\s*,\s*([+-]?\d*\.?\d+)\s*,\s*([+-]?\d*\.?\d+)\s*,\s*([+-]?\d*\.?\d+)\s*\)/);
+  if (m) {
+    const x1 = parseFloat(m[1]), y1 = parseFloat(m[2]), x2 = parseFloat(m[3]), y2 = parseFloat(m[4]);
+    const cx = 3 * x1, bx = 3 * (x2 - x1) - cx, ax = 1 - cx - bx;
+    const cy = 3 * y1, by = 3 * (y2 - y1) - cy, ay = 1 - cy - by;
+    let s = t;
+    for (let i = 0; i < 6; i++) {
+      const xs = ((ax * s + bx) * s + cx) * s - t;
+      const dx = (3 * ax * s + 2 * bx) * s + cx;
+      if (Math.abs(xs) < 1e-4 || Math.abs(dx) < 1e-5) break;
+      s = Math.max(0, Math.min(1, s - xs / dx));
+    }
+    return ((ay * s + by) * s + cy) * s;
+  }
   return t;
 }
 
@@ -452,16 +493,19 @@ function evalKeyframes(kfs, tMs, defaults) {
     if (tMs >= a.t && tMs <= b.t) {
       const raw = (tMs - a.t) / Math.max(1, b.t - a.t);
       const u = applyEase(raw, b.ease || a.ease || 'easeInOut');
-      const out = { ...defaults, ease: b.ease || 'easeInOut', arc: b.arc || 0 };
-      ['x', 'y', 'scale', 'rot', 'zoom'].forEach(k => {
+      const out = { ...defaults, ease: b.ease || 'easeInOut', arc: b.arc || 0, arcX: b.arcX || 0 };
+      ['x', 'y', 'scale', 'scaleX', 'scaleY', 'rot', 'zoom', 'opacity'].forEach(k => {
         if (a[k] !== undefined || b[k] !== undefined) {
-          const va = a[k] ?? defaults[k] ?? 0;
-          const vb = b[k] ?? defaults[k] ?? 0;
+          const defVal = (k.includes('scale') || k === 'zoom' || k === 'opacity') ? 1 : 0;
+          const va = a[k] ?? defaults[k] ?? defVal;
+          const vb = b[k] ?? defaults[k] ?? defVal;
           out[k] = va + (vb - va) * u;
         }
       });
       const arc = Number(b.arc || 0);
-      if (arc) out.y += 4 * raw * (1 - raw) * arc;
+      if (arc) out.y = (out.y ?? defaults.y ?? 0) + 4 * raw * (1 - raw) * arc;
+      const arcX = Number(b.arcX || 0);
+      if (arcX) out.x = (out.x ?? defaults.x ?? 0) + 4 * raw * (1 - raw) * arcX;
       return out;
     }
   }
@@ -862,7 +906,17 @@ window.renderSceneObject = function renderSceneObject(c, rawSc, tMs, opts = {}) 
     ? evalKeyframes(camCfg.keyframes, tMs, { x: 0, y: 0, zoom: 1.0 })
     : { x: 0, y: 0, zoom: 1.0 };
   const fx = sc.fx || {};
-  let bassPulse = 0, shakeX = 0, shakeY = 0;
+  let bassPulse = 0, shakeX = 0, shakeY = 0, camRot = 0;
+  if (useCam && fx.handheld) {
+    const hh = typeof fx.handheld === 'object' ? fx.handheld : { ampPx: 6, freqHz: 0.35, rotDeg: 0.35 };
+    if (hh.enabled !== false) {
+      const ts = tMs / 1000, w = Number(hh.freqHz || 0.35) * Math.PI * 2;
+      const ampPx = Number(hh.ampPx ?? hh.amp ?? 6);
+      shakeX += ampPx * (0.65 * Math.sin(ts * w) + 0.35 * Math.cos(ts * w * 1.73 + 1.1));
+      shakeY += ampPx * (0.70 * Math.cos(ts * w * 0.89 + 0.4) + 0.30 * Math.sin(ts * w * 2.13));
+      camRot += Number(hh.rotDeg ?? 0.35) * Math.sin(ts * w * 0.67 + 0.9);
+    }
+  }
   if (!isRealism && useCam) {
     const bp = Number(fx.bassPulse || 0);
     const hits = fx.beatHitMs || fx.cmykHitMs || [];
@@ -921,22 +975,53 @@ window.renderSceneObject = function renderSceneObject(c, rawSc, tMs, opts = {}) 
 
     const p = Number(layer.parallax ?? 1.0);
     const tr = evalLayerWorld(layer, tLayer, sc);
+    let brSx = 1, brSy = 1;
+    if (layer.breathing) {
+      const br = typeof layer.breathing === 'object' ? layer.breathing : { amp: 0.022, freqHz: 0.36 };
+      const ph = ((tLayer + Number(br.phaseMs || 0)) / 1000) * Number(br.freqHz || 0.36) * Math.PI * 2;
+      const s = Math.sin(ph), amp = Number(br.amp || 0.022);
+      brSx = 1 - s * amp * 0.55; brSy = 1 + s * amp;
+    }
+    const pivLx = Number(layer.pivotX ?? 0.5), pivLy = Number(layer.pivotY ?? 0.5);
 
     c.save();
-    c.globalAlpha = layer.opacity ?? 1.0;
+    c.globalAlpha = (layer.opacity ?? 1.0) * (tr.opacity ?? 1.0);
 
     const effZoom = cam.zoom + bassPulse * (0.4 + 0.6 * p);
     const z = 1 + (effZoom - 1) * (0.45 + 0.55 * p);
     c.translate(pivX + shakeX * p, pivY + shakeY * p);
+    if (Math.abs(camRot) > 0.005) c.rotate((camRot * p * Math.PI) / 180);
     c.scale(z, z);
     c.translate(-pivX - cam.x * p, -pivY - cam.y * p);
 
     c.translate(tr.x, tr.y);
     c.rotate((tr.rot || 0) * Math.PI / 180);
-    c.scale((layer.flipX ? -1 : 1) * tr.scale, tr.scale);
+    c.scale((layer.flipX ? -1 : 1) * tr.scale * (tr.scaleX ?? 1) * brSx, tr.scale * (tr.scaleY ?? 1) * brSy);
 
     if (layer.type === 'bubble') {
       window.drawBubbleLayer(c, layer, tMs);
+    } else if (layer.type === 'particles') {
+      const cfg = layer.config || layer;
+      const cnt = Math.min(90, Number(cfg.count || 30));
+      const ts = tLayer / 1000;
+      c.restore();
+      c.save();
+      c.fillStyle = cfg.preset === 'embers' ? 'rgba(255,175,60,0.65)' : cfg.preset === 'steam' ? 'rgba(255,248,236,0.35)' : 'rgba(255,238,175,0.55)';
+      for (let i = 0; i < cnt; i++) {
+        const px = (((i * 197) + ts * 18) % W + W) % W;
+        const py = (((i * 283) - ts * 32) % H + H) % H;
+        c.beginPath(); c.arc(px, py, 2 + (i % 3), 0, Math.PI * 2); c.fill();
+      }
+    } else if (layer.type === 'mouth') {
+      const cues = layer.cues || [];
+      let vis = 'X';
+      const lm = Math.max(0, tLayer - Number(layer.inMs || 0));
+      for (const q of cues) { if (Number(q.tMs || 0) <= lm) vis = q.viseme || 'X'; else break; }
+      const ms = Number(layer.mouthSize || 110);
+      c.lineWidth = 4; c.strokeStyle = '#141418'; c.fillStyle = (vis === 'X' || vis === 'A') ? '#141418' : '#3B0D14';
+      c.beginPath();
+      if (vis === 'X' || vis === 'A') { c.moveTo(-ms * 0.28, 0); c.lineTo(ms * 0.28, 0); c.stroke(); }
+      else { c.ellipse(0, 0, ms * 0.3, ms * (vis === 'D' ? 0.34 : 0.2), 0, 0, Math.PI * 2); c.fill(); c.stroke(); }
     } else if (layer.type === 'vectorOverlay') {
       c.restore();
       if ((layer.preset || 'time_cover') === 'time_cover') {
@@ -961,12 +1046,13 @@ window.renderSceneObject = function renderSceneObject(c, rawSc, tMs, opts = {}) 
       const im = sceneState.assetImgs.get(`${sc.id}/${layer.file}`);
       if (im && im.complete && im.naturalWidth) {
         const iw = im.naturalWidth, ih = im.naturalHeight;
+        const ox = -iw * pivLx, oy = -ih * pivLy;
         const clipB = Number(layer.clipBottom || 0);
         if (clipB > 0) {
           const visH = ih * (1 - clipB);
-          c.drawImage(im, 0, 0, iw, visH, -iw / 2, -ih / 2, iw, visH);
+          c.drawImage(im, 0, 0, iw, visH, ox, oy, iw, visH);
         } else {
-          c.drawImage(im, -iw / 2, -ih / 2, iw, ih);
+          c.drawImage(im, ox, oy, iw, ih);
         }
       }
     } else if (layer.type === 'character') {
