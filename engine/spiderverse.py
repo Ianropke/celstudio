@@ -449,8 +449,6 @@ def render_time_cover_overlay(W: int, H: int, t_ms: float, cfg: dict | None = No
         # Side callouts (right edge)
         callouts = cfg.get("callouts") or [
             "50 YEARS IN BETA",
-            "Pooja: The real CEO.",
-            "Coco declined to comment.",
         ]
         c_font = get_font("sans", int(W * 0.025))
         cy_start = int(H * 0.34)

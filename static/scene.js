@@ -785,7 +785,7 @@ function drawTimeCoverOverlay(c, W, H, tMs, cfg = {}) {
   }
 
   if (part === 'all' || part === 'front') {
-    const callouts = cfg.callouts || ['50 YEARS IN BETA', 'Pooja: The real CEO.', 'Coco declined to comment.'];
+    const callouts = cfg.callouts || ['50 YEARS IN BETA'];
     c.font = `800 ${Math.round(W * 0.025)}px Arial, sans-serif`;
     c.textAlign = 'center'; c.textBaseline = 'middle';
     callouts.forEach((txt, idx) => {
