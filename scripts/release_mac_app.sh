@@ -40,7 +40,8 @@ if [ "${SKIP_TESTS:-0}" != "1" ]; then
     tests/test_v81_mixed_media_and_acting.py \
     tests/test_v82_photo_sketch_fusion.py \
     tests/test_v84_studio_platform.py \
-    tests/test_v90_neural_metal_engine.py
+    tests/test_v90_neural_metal_engine.py \
+    tests/test_v91_blueprints_and_packaging.py
   do
     if [ -f "$suite" ]; then
       echo "    Running $suite"
@@ -88,7 +89,11 @@ if [ -d "$GIT_MIRROR" ]; then
     mkdir -p "$GIT_MIRROR/.github"
     rsync -a --delete "$ROOT/.github/" "$GIT_MIRROR/.github/"
   fi
-  rm -rf "$GIT_MIRROR/bin" "$GIT_MIRROR/models"
+  rm -rf "$GIT_MIRROR/bin" "$GIT_MIRROR/models" "$GIT_MIRROR/dist"
+  if [ -d "$ROOT/packaging" ]; then
+    mkdir -p "$GIT_MIRROR/packaging"
+    rsync -a "$ROOT/packaging/" "$GIT_MIRROR/packaging/"
+  fi
   for f in server.py mcp_server.py README.md .appversion .gitignore; do
     [ -f "$ROOT/$f" ] && cp -f "$ROOT/$f" "$GIT_MIRROR/$f"
   done

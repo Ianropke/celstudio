@@ -16,7 +16,7 @@
         <div class="brand-mark">CS</div>
         <div>
           <div class="brand-title">CelStudio</div>
-          <div class="brand-sub">Director's Studio v9.0 · Metal GPU & Neural Depth</div>
+          <div class="brand-sub">Director's Studio v9.1 · Blueprints & Metal GPU</div>
         </div>
       </div>
 
@@ -435,7 +435,10 @@
         <div>
           <div class="section-header">
             <span class="section-label">Scenes</span>
-            <button id="btnNewScene" class="btn btn-xs">+ New Scene</button>
+            <div style="display:flex;gap:4px;">
+              <button id="btnBlueprintModal" class="btn btn-xs" title="Build multi-scene film from blueprint & media folder">+ Blueprint</button>
+              <button id="btnNewScene" class="btn btn-xs">+ New Scene</button>
+            </div>
           </div>
           <select id="sceneProjectFilter" class="select" style="margin-bottom:6px;padding:4px 6px;font-size:11.5px;">
             <option value="">All Projects</option>
@@ -1134,6 +1137,49 @@
       <div class="grid-2">
         <button id="btnCancelScene" class="btn">Annullér</button>
         <button id="btnSaveScene" class="btn btn-primary">Opret scene</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Film Blueprint Modal (v9.1) -->
+  <div id="blueprintModal" class="modal-backdrop hidden">
+    <div class="modal-box">
+      <div class="section-header" style="margin:0;">
+        <h2 style="margin:0;font-size:15px;">Create Film from Blueprint (v9.1)</h2>
+        <button id="btnCloseBpModal" class="btn btn-xs">✕</button>
+      </div>
+      <div class="field">
+        <label>Blueprint Genre</label>
+        <select id="bpPresetSel" class="select"></select>
+        <div id="bpDesc" style="font-size:11.5px;color:#b8b4aa;margin-top:4px;line-height:1.4;"></div>
+      </div>
+      <div class="field">
+        <label>Film Title</label>
+        <input id="bpTitleInput" class="input" type="text" placeholder="e.g. Tuscany 2027" />
+      </div>
+      <div class="field">
+        <label>Media Folder (relative to workspace)</label>
+        <input id="bpMediaDirInput" class="input mono" type="text" placeholder="library/bavaria_2026/selected-media/reel" />
+      </div>
+      <div class="grid-2">
+        <div class="field">
+          <label>Aspect Ratio</label>
+          <select id="bpAspectSel" class="select">
+            <option value="9:16">9:16 Reels (1080×1920)</option>
+            <option value="4:5">4:5 Feed (1080×1350)</option>
+            <option value="1:1">1:1 Square (1080×1080)</option>
+            <option value="16:9">16:9 Widescreen (1280×720)</option>
+          </select>
+        </div>
+        <div class="field" style="justify-content:flex-end;">
+          <label class="toggle-chip" style="margin-top:18px;">
+            <input id="bpDepthChk" type="checkbox" checked /> CoreML Depth V2
+          </label>
+        </div>
+      </div>
+      <div class="grid-2">
+        <button id="bpBtnCancel" class="btn">Cancel</button>
+        <button id="bpBtnSubmit" class="btn btn-primary">Create Blueprint Film</button>
       </div>
     </div>
   </div>

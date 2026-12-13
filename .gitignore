@@ -6,6 +6,7 @@ frames_rife/
 models/
 bin/
 exports/
+dist/
 .video_cache/
 .audio_cache/
 

@@ -39,3 +39,4 @@ jobs:
           python tests/test_v82_photo_sketch_fusion.py
           python tests/test_v84_studio_platform.py
           python tests/test_v90_neural_metal_engine.py
+          python tests/test_v91_blueprints_and_packaging.py

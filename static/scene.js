@@ -2687,3 +2687,73 @@ window.addEventListener('keydown', e => {
     });
   } catch (_) {}
 })();
+
+// Film Blueprint Modal (v9.1)
+(function initBlueprintModal() {
+  const modal = $('blueprintModal');
+  const openBtn = $('btnBlueprintModal');
+  if (!modal || !openBtn) return;
+
+  let bpCatalog = [];
+  const updateDesc = () => {
+    const cur = bpCatalog.find(b => b.id === $('bpPresetSel')?.value);
+    if ($('bpDesc')) $('bpDesc').textContent = cur ? cur.description : '';
+  };
+
+  openBtn.addEventListener('click', async () => {
+    modal.classList.remove('hidden');
+    if (bpCatalog.length === 0) {
+      try {
+        const res = await api('/api/blueprints');
+        bpCatalog = res.blueprints || [];
+        const sel = $('bpPresetSel');
+        if (sel) {
+          sel.innerHTML = '';
+          bpCatalog.forEach(b => sel.add(new Option(b.name, b.id)));
+          updateDesc();
+        }
+      } catch (e) {
+        toast('Could not load blueprints: ' + e.message);
+      }
+    }
+  });
+
+  $('bpPresetSel')?.addEventListener('change', updateDesc);
+  const closeFn = () => modal.classList.add('hidden');
+  $('btnCloseBpModal')?.addEventListener('click', closeFn);
+  $('bpBtnCancel')?.addEventListener('click', closeFn);
+
+  $('bpBtnSubmit')?.addEventListener('click', async () => {
+    const title = ($('bpTitleInput')?.value || '').trim();
+    const mediaDir = ($('bpMediaDirInput')?.value || '').trim();
+    const blueprint = $('bpPresetSel')?.value || 'travel_watercolor';
+    const aspect = $('bpAspectSel')?.value || '9:16';
+    const enableNeuralDepth = !!$('bpDepthChk')?.checked;
+    if (!title || !mediaDir) {
+      toast('Enter both a film title and media folder path.');
+      return;
+    }
+    const btn = $('bpBtnSubmit');
+    btn.disabled = true;
+    btn.textContent = 'Building...';
+    try {
+      const res = await api('/api/blueprints/build', {
+        method: 'POST',
+        body: JSON.stringify({ title, blueprint, mediaDir, aspect, enableNeuralDepth }),
+      });
+      closeFn();
+      const [scRes] = await Promise.all([api('/api/scenes'), loadProjectsSummary()]);
+      sceneState.scenes = scRes.scenes || [];
+      sceneState.projectFilter = res.filmId || '';
+      if ($('sceneProjectFilter')) $('sceneProjectFilter').value = sceneState.projectFilter;
+      renderSceneList();
+      if (res.sceneIds?.length) await selectScene(res.sceneIds[0]);
+      toast(`Blueprint film created: ${res.clipCount} scenes ✓`);
+    } catch (e) {
+      toast('Blueprint error: ' + e.message);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Create Blueprint Film';
+    }
+  });
+})();

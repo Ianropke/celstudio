@@ -1,6 +1,6 @@
-# CelStudio v9.0 — Neural Depth, Metal GPU & Local Voice/Subtitles (Mac M1, 0 kr.)
+# CelStudio v9.1 — Film Blueprints, Neural Depth, Metal GPU & Mac DMG Release (0 kr.)
 
-CelStudio er et selvstændigt, lokalt 2D-animations- og filmværksted bygget til både **visuel direktion i browseren** og **fuld AI-styret animation via MCP (`mcp_server.py` v9.0.0, 46 værktøjer)** — 100 % lokalt på macOS med Apple Silicon Metal GPU, CoreML Depth Anything V2, Whisper.cpp, Apple Vision, VideoToolbox H.264, NumPy, Pillow og FFmpeg uden betalte runtime-API'er.
+CelStudio er et selvstændigt, lokalt 2D-animations- og filmværksted bygget til både **visuel direktion i browseren** og **fuld AI-styret animation via MCP (`mcp_server.py` v9.1.0, 48 værktøjer)** — 100 % lokalt på macOS med genbrugelige **Film Blueprints**, Apple Silicon Metal GPU, CoreML Depth Anything V2, Whisper.cpp, Apple Vision, VideoToolbox H.264, NumPy, Pillow og FFmpeg uden betalte runtime-API'er.
 
 ## 1-klik opstart på Mac (M1 / M2 / M3 / M4)
 
@@ -11,6 +11,12 @@ CelStudio er et selvstændigt, lokalt 2D-animations- og filmværksted bygget til
    ```bash
    brew install ffmpeg
    ```
+
+## Hvad CelStudio v9.1 tilføjer ("Reusable Film Blueprints & 1-Click macOS DMG")
+
+- **Genbrugelige Film Blueprints (`engine/blueprints.py`, `+ Blueprint` i UI):** 3 kuraterede skabeloner (`travel_watercolor`, `comic_reel`, `event_trailer`), som automatisk scanner en fotomappe (EXIF/kronologisk sortering), genererer lås-sikrede flerscene-projekter og `film.json`, tilføjer CoreML Depth V2 3D-parallakse/bokeh på hero-skud, Safe Zone-titler samt valgfri macOS-speak + Whisper karaoke-undertekster med `autoDuck`.
+- **1-kliks macOS `.dmg` & GitHub Release (`scripts/build_release_dmg.sh`, `.github/workflows/release.yml`):** Kompilerer alle 3 Swift-helpers (`vision_segment`, `depth_anything`, `metal_compositor`), kører samtlige 8 testsuiter og pakker en selv-verificeret, ad-hoc-signeret `CelStudio-v*-macOS.dmg` + UTF-8 `.zip` + `SHA256SUMS.txt` uden brugerdata.
+- **48 MCP v9.1.0-værktøjer:** Tilføjer `list_film_blueprints` og `build_film_from_blueprint`.
 
 ## Hvad CelStudio v9.0 tilføjer ("Neural Depth, Metal GPU & Local Voice/Subtitles")
 

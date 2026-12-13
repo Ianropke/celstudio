@@ -94,6 +94,7 @@ from engine.agent_tools import (
 )
 from engine.audio_mix import configure_film_audio_ducking
 from engine.beats import analyze_audio_beats, analyze_music_sections
+from engine.blueprints import build_film_from_blueprint, list_blueprints
 from engine.depth_matte import extract_ink_contours, slice_photo_depth_layers
 from engine.gpu_compositor import benchmark_metal_vs_cpu, get_metal_info
 from engine.lipsync import analyze_lipsync
@@ -745,6 +746,10 @@ class CelStudioHandler(BaseHTTPRequestHandler):
             if path == "/api/projects/summary":
                 return self._send_json(list_projects_summary(Path(ROOT)))
 
+            # GET /api/blueprints — Reusable v9.1 film genre blueprints
+            if path == "/api/blueprints":
+                return self._send_json({"ok": True, "blueprints": list_blueprints()})
+
             # GET /api/tools/benchmark-metal — Measure Metal GPU vs CPU post-FX frame timing
             if path == "/api/tools/benchmark-metal":
                 qs = urllib.parse.parse_qs(parsed.query)
@@ -759,6 +764,31 @@ class CelStudioHandler(BaseHTTPRequestHandler):
             if os.path.isfile(fpath):
                 ctype, _ = mimetypes.guess_type(fpath)
                 return self._send_bytes(open(fpath, "rb").read(), ctype or "application/octet-stream")
+            # POST /api/blueprints/build — Generate multi-scene film & project from a curated blueprint
+            if path == "/api/blueprints/build":
+                m_paths = None
+                if body.get("mediaPaths"):
+                    m_paths = [self._resolve_safe_workspace_path(p) for p in body["mediaPaths"]]
+                m_dir = self._resolve_safe_workspace_path(body["mediaDir"]) if body.get("mediaDir") else None
+                aud_p = self._resolve_safe_workspace_path(body["audioPath"]) if body.get("audioPath") else None
+                res = build_film_from_blueprint(
+                    ROOT,
+                    film_id=body.get("filmId") or body.get("title") or "blueprint_film",
+                    title=body.get("title") or "Untitled Blueprint Film",
+                    blueprint=body.get("blueprint") or "travel_watercolor",
+                    media_paths=m_paths,
+                    media_dir=m_dir,
+                    aspect=str(body.get("aspect") or "9:16"),
+                    audio_path=aud_p,
+                    voiceover_text=body.get("voiceoverText"),
+                    voice=str(body.get("voice") or "Daniel"),
+                    language=str(body.get("language") or "en"),
+                    initial_prompt=body.get("initialPrompt") or body.get("prompt"),
+                    enable_neural_depth=bool(body.get("enableNeuralDepth", True)),
+                    max_clips=int(body.get("maxClips", 12)),
+                )
+                return self._send_json(res, 201)
+
             return self._send_json({"error": "Not found"}, 404)
 
         except Exception as exc:
@@ -1630,6 +1660,31 @@ class CelStudioHandler(BaseHTTPRequestHandler):
                     vo_res["whisperBackend"] = tr.get("backend")
                 return self._send_json(vo_res)
 
+            # POST /api/blueprints/build — Generate multi-scene film & project from a curated blueprint
+            if path == "/api/blueprints/build":
+                m_paths = None
+                if body.get("mediaPaths"):
+                    m_paths = [self._resolve_safe_workspace_path(p) for p in body["mediaPaths"]]
+                m_dir = self._resolve_safe_workspace_path(body["mediaDir"]) if body.get("mediaDir") else None
+                aud_p = self._resolve_safe_workspace_path(body["audioPath"]) if body.get("audioPath") else None
+                res = build_film_from_blueprint(
+                    ROOT,
+                    film_id=body.get("filmId") or body.get("title") or "blueprint_film",
+                    title=body.get("title") or "Untitled Blueprint Film",
+                    blueprint=body.get("blueprint") or "travel_watercolor",
+                    media_paths=m_paths,
+                    media_dir=m_dir,
+                    aspect=str(body.get("aspect") or "9:16"),
+                    audio_path=aud_p,
+                    voiceover_text=body.get("voiceoverText"),
+                    voice=str(body.get("voice") or "Daniel"),
+                    language=str(body.get("language") or "en"),
+                    initial_prompt=body.get("initialPrompt") or body.get("prompt"),
+                    enable_neural_depth=bool(body.get("enableNeuralDepth", True)),
+                    max_clips=int(body.get("maxClips", 12)),
+                )
+                return self._send_json(res, 201)
+
             return self._send_json({"error": "Not found"}, 404)
         except FileNotFoundError as exc:
             return self._send_json({"error": str(exc)}, 404)
@@ -1719,6 +1774,31 @@ class CelStudioHandler(BaseHTTPRequestHandler):
                         cur[key] = body[key]
                 write_json(fjson, cur)
                 return self._send_json({"ok": True, "film": cur})
+
+            # POST /api/blueprints/build — Generate multi-scene film & project from a curated blueprint
+            if path == "/api/blueprints/build":
+                m_paths = None
+                if body.get("mediaPaths"):
+                    m_paths = [self._resolve_safe_workspace_path(p) for p in body["mediaPaths"]]
+                m_dir = self._resolve_safe_workspace_path(body["mediaDir"]) if body.get("mediaDir") else None
+                aud_p = self._resolve_safe_workspace_path(body["audioPath"]) if body.get("audioPath") else None
+                res = build_film_from_blueprint(
+                    ROOT,
+                    film_id=body.get("filmId") or body.get("title") or "blueprint_film",
+                    title=body.get("title") or "Untitled Blueprint Film",
+                    blueprint=body.get("blueprint") or "travel_watercolor",
+                    media_paths=m_paths,
+                    media_dir=m_dir,
+                    aspect=str(body.get("aspect") or "9:16"),
+                    audio_path=aud_p,
+                    voiceover_text=body.get("voiceoverText"),
+                    voice=str(body.get("voice") or "Daniel"),
+                    language=str(body.get("language") or "en"),
+                    initial_prompt=body.get("initialPrompt") or body.get("prompt"),
+                    enable_neural_depth=bool(body.get("enableNeuralDepth", True)),
+                    max_clips=int(body.get("maxClips", 12)),
+                )
+                return self._send_json(res, 201)
 
             return self._send_json({"error": "Not found"}, 404)
         except Exception as exc:

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CelStudio MCP Server v9.0.0 — Neural Depth, Metal GPU & Local Voice/Subtitles (JSON-RPC 2.0).
+"""CelStudio MCP Server v9.1.0 — Blueprints, Neural Depth, Metal GPU & Voice/Subtitles (JSON-RPC 2.0).
 
 Ingen eksterne MCP-pakker kræves: ren Python 3 stdlib + CelStudios egen Pillow/NumPy/FFmpeg-motor.
 Giver AI-assistenter fulde agent-first værktøjer til at:
@@ -33,6 +33,7 @@ from engine.agent_tools import (
 from engine.analysis import apply_timing_preset, compute_gap_scores
 from engine.audio_mix import configure_film_audio_ducking
 from engine.beats import analyze_music_sections
+from engine.blueprints import build_film_from_blueprint, list_blueprints
 from engine.depth_matte import extract_ink_contours, slice_photo_depth_layers
 from engine.gpu_compositor import benchmark_metal_vs_cpu, get_metal_info
 from engine.interpolator import ensure_action_smooth_rife
@@ -912,6 +913,37 @@ def tool_benchmark_metal_compositor(args: dict) -> dict:
     ))
 
 
+def tool_list_film_blueprints(args: dict) -> dict:
+    return _text_res({"ok": True, "blueprints": list_blueprints()})
+
+
+def tool_build_film_from_blueprint(args: dict) -> dict:
+    abs_paths = None
+    if args.get("mediaPaths"):
+        abs_paths = [p if os.path.isabs(p) else os.path.join(ROOT, p) for p in args["mediaPaths"]]
+    aud_p = args.get("audioPath")
+    abs_aud = (aud_p if os.path.isabs(aud_p) else os.path.join(ROOT, aud_p)) if aud_p else None
+    mdir = args.get("mediaDir")
+    abs_mdir = (mdir if os.path.isabs(mdir) else os.path.join(ROOT, mdir)) if mdir else None
+    res = build_film_from_blueprint(
+        ROOT,
+        film_id=args.get("filmId") or args["title"],
+        title=args["title"],
+        blueprint=args["blueprint"],
+        media_paths=abs_paths,
+        media_dir=abs_mdir,
+        aspect=str(args.get("aspect") or "9:16"),
+        audio_path=abs_aud,
+        voiceover_text=args.get("voiceoverText"),
+        voice=str(args.get("voice") or "Daniel"),
+        language=str(args.get("language") or "en"),
+        initial_prompt=args.get("initialPrompt"),
+        enable_neural_depth=bool(args.get("enableNeuralDepth", True)),
+        max_clips=int(args.get("maxClips", 12)),
+    )
+    return _text_res(res)
+
+
 def tool_generate_video_matte(args: dict) -> dict:
     src = args["videoPath"]
     out_dir = args["outDir"]
@@ -1012,7 +1044,7 @@ def tool_render_action_contact_sheet(args: dict) -> dict:
     return _img_res(img, f"Frame-kontaktark for {cid}/{aid} ({img.size[0]}×{img.size[1]} px)")
 
 
-# ---------- MCP værktøjs-katalog (46 tools) ----------
+# ---------- MCP værktøjs-katalog (48 tools) ----------
 TOOLS = [
     ("list_project", "Vis oversigt over alle karakterer, handlinger, scener og film i CelStudio.",
      {"type": "object", "properties": {}}, tool_list_project),
@@ -1236,6 +1268,18 @@ TOOLS = [
     ("benchmark_metal_compositor", "Mål Metal CoreImage GPU-hastighed vs. CPU Pillow/NumPy ved 1080p multi-FX.",
      {"type": "object", "properties": {
          "width": {"type": "integer"}, "height": {"type": "integer"}, "frames": {"type": "integer"}}}, tool_benchmark_metal_compositor),
+    ("list_film_blueprints", "List alle genbrugelige v9.1 film-skabeloner (travel_watercolor, comic_reel, event_trailer).",
+     {"type": "object", "properties": {}}, tool_list_film_blueprints),
+    ("build_film_from_blueprint", "Byg komplet flerscene-projekt & film.json ud fra en mappe med fotos/video og valgt blueprint-genre.",
+     {"type": "object", "required": ["title", "blueprint"], "properties": {
+         "filmId": {"type": "string"}, "title": {"type": "string"},
+         "blueprint": {"type": "string", "enum": ["travel_watercolor", "comic_reel", "event_trailer"]},
+         "mediaDir": {"type": "string"}, "mediaPaths": {"type": "array", "items": {"type": "string"}},
+         "aspect": {"type": "string", "enum": ["9:16", "4:5", "1:1", "16:9"]},
+         "audioPath": {"type": "string"}, "voiceoverText": {"type": "string"},
+         "voice": {"type": "string"}, "language": {"type": "string"},
+         "initialPrompt": {"type": "string"}, "enableNeuralDepth": {"type": "boolean"},
+         "maxClips": {"type": "integer"}}}, tool_build_film_from_blueprint),
 ]
 
 TOOL_MAP = {name: fn for name, _, _, fn in TOOLS}
@@ -1263,7 +1307,7 @@ def handle_request(req: dict) -> dict | None:
             "result": {
                 "protocolVersion": proto,
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "celstudio", "version": "9.0.0"},
+                "serverInfo": {"name": "celstudio", "version": "9.1.0"},
             },
         }
     if method == "tools/list":
