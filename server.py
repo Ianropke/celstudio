@@ -17,6 +17,7 @@ import tempfile
 import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from PIL import Image
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -82,12 +83,22 @@ from engine.preview import (
     to_png_bytes,
 )
 from engine.acting import apply_acting_preset
-from engine.agent_tools import build_puppet_rig, extract_scene_anchor, import_chroma_action, validate_scene_qa
-from engine.beats import analyze_audio_beats
+from engine.agent_tools import (
+    build_puppet_rig,
+    extract_scene_anchor,
+    import_chroma_action,
+    list_open_feedback_pins,
+    list_projects_summary,
+    resolve_feedback_pin,
+    validate_scene_qa,
+)
+from engine.audio_mix import configure_film_audio_ducking
+from engine.beats import analyze_audio_beats, analyze_music_sections
 from engine.depth_matte import extract_ink_contours, slice_photo_depth_layers
 from engine.lipsync import analyze_lipsync
 from engine.mixed_media import track_video_planar, track_video_point
 from engine.rig_landmarks import detect_character_anchors
+from engine.video_matte import generate_video_occlusion_matte
 
 
 def compute_watch_stamp() -> str:
@@ -693,6 +704,17 @@ class CelStudioHandler(BaseHTTPRequestHandler):
             if m:
                 sid = slugify(m.group(1))
                 return self._send_json(validate_scene_qa(ROOT, sid))
+
+            # GET /api/feedback/open — All open (or all) pinned user comments across scenes
+            if path == "/api/feedback/open":
+                qs = urllib.parse.parse_qs(parsed.query)
+                film_id = (qs.get("filmId") or [None])[0]
+                inc = (qs.get("includeResolved") or ["0"])[0] in ("1", "true", "yes")
+                return self._send_json(list_open_feedback_pins(Path(ROOT), film_id=film_id, include_resolved=inc))
+
+            # GET /api/projects/summary — Film/project scene grouping + open pin counts
+            if path == "/api/projects/summary":
+                return self._send_json(list_projects_summary(Path(ROOT)))
 
             # Static files
             rel = "index.html" if path in ("/", "") else path.lstrip("/")
@@ -1480,6 +1502,59 @@ class CelStudioHandler(BaseHTTPRequestHandler):
                 }
                 write_json(sjson, sc)
                 return self._send_json({"ok": True, "layerId": layer["id"], "freezeFrame": layer["freezeFrame"]})
+
+            # POST /api/feedback/resolve — Mark a pinned comment resolved
+            if path == "/api/feedback/resolve":
+                sid = body.get("sceneId") or ""
+                cid = body.get("commentId") or ""
+                note = body.get("resolutionNote")
+                res = resolve_feedback_pin(Path(ROOT), sid, cid, resolution_note=note)
+                return self._send_json(res, 200 if res.get("ok") else 404)
+
+            # POST /api/tools/video-matte — Generate per-frame Apple Vision occlusion matte sequence
+            if path == "/api/tools/video-matte":
+                src = body.get("videoPath") or ""
+                out_dir = body.get("outDir") or ""
+                abs_src = src if os.path.isabs(src) else os.path.join(ROOT, src)
+                abs_out = out_dir if os.path.isabs(out_dir) else os.path.join(ROOT, out_dir)
+                mode = body.get("mode") or body.get("subjectType") or "person"
+                res = generate_video_occlusion_matte(
+                    ROOT,
+                    video_path=abs_src,
+                    out_dir=abs_out,
+                    fps=int(body.get("fps", 15)),
+                    target_w=int(body.get("targetW", 1080)),
+                    target_h=int(body.get("targetH", 1920)),
+                    max_frames=int(body.get("maxFrames", 180)),
+                    mode=mode,
+                    feather_px=int(body.get("featherPx", 3)),
+                )
+                return self._send_json(res, 200 if res.get("ok") else 400)
+
+            # POST /api/tools/music-sections — Musical energy curve & labeled structure (intro/drop/chorus)
+            if path == "/api/tools/music-sections":
+                audio_p = body.get("audioPath") or ""
+                abs_audio = audio_p if os.path.isabs(audio_p) else os.path.join(ROOT, audio_p)
+                res = analyze_music_sections(
+                    abs_audio,
+                    target_bpm=float(body.get("targetBpm") or body.get("bpm") or 112.0),
+                    offset_ms=int(body.get("offsetMs") if body.get("offsetMs") is not None else body.get("startOffsetMs", 0)),
+                    max_duration_s=float(body.get("maxDurationS", 180.0)),
+                )
+                return self._send_json(res)
+
+            # POST /api/tools/audio-ducking — Configure automatic music ducking in film.json
+            if path == "/api/tools/audio-ducking":
+                fid = slugify(body.get("filmId") or "")
+                res = configure_film_audio_ducking(
+                    Path(ROOT),
+                    fid,
+                    enabled=bool(body.get("enabled", True)),
+                    duck_db=float(body.get("duckDb", -8.0)),
+                    attack_ms=int(body.get("attackMs", 120)),
+                    release_ms=int(body.get("releaseMs", 350)),
+                )
+                return self._send_json(res, 200 if res.get("ok") else 404)
 
             return self._send_json({"error": "Not found"}, 404)
         except Exception as exc:

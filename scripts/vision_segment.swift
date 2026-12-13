@@ -3,8 +3,9 @@ import Vision
 import CoreImage
 import AppKit
 
+let sharedContext = CIContext(options: nil)
+
 func writeGrayPng(_ ciImage: CIImage, to outURL: URL, targetWidth: Int, targetHeight: Int) -> Bool {
-    let ctx = CIContext(options: nil)
     let ext = ciImage.extent
     if ext.width < 1 || ext.height < 1 { return false }
     let sx = CGFloat(targetWidth) / ext.width
@@ -13,7 +14,7 @@ func writeGrayPng(_ ciImage: CIImage, to outURL: URL, targetWidth: Int, targetHe
         .transformed(by: CGAffineTransform(translationX: -ext.origin.x, y: -ext.origin.y))
         .transformed(by: CGAffineTransform(scaleX: sx, y: sy))
     let rect = CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight)
-    guard let cg = ctx.createCGImage(scaled, from: rect) else { return false }
+    guard let cg = sharedContext.createCGImage(scaled, from: rect) else { return false }
     let rep = NSBitmapImageRep(cgImage: cg)
     guard let png = rep.representation(using: .png, properties: [:]) else { return false }
     do {
@@ -62,36 +63,51 @@ func runPersonMask(ciImage: CIImage, width: Int, height: Int, outURL: URL) -> Bo
     return false
 }
 
+func processSingleFile(inURL: URL, outURL: URL, mode: String) -> Bool {
+    guard let ciImage = CIImage(contentsOf: inURL, options: [.applyOrientationProperty: true]) else {
+        return false
+    }
+    let width = Int(round(ciImage.extent.width))
+    let height = Int(round(ciImage.extent.height))
+    if width < 2 || height < 2 { return false }
+
+    if mode == "person" {
+        return runPersonMask(ciImage: ciImage, width: width, height: height, outURL: outURL)
+    }
+    if runForegroundMask(ciImage: ciImage, width: width, height: height, outURL: outURL) {
+        return true
+    }
+    return runPersonMask(ciImage: ciImage, width: width, height: height, outURL: outURL)
+}
+
 let args = CommandLine.arguments
+if args.count >= 4 && args[1] == "--batch" {
+    let inDir = URL(fileURLWithPath: args[2], isDirectory: true)
+    let outDir = URL(fileURLWithPath: args[3], isDirectory: true)
+    let mode = args.count >= 5 ? args[4].lowercased() : "person"
+    let fm = FileManager.default
+    try? fm.createDirectory(at: outDir, withIntermediateDirectories: true)
+    let files = ((try? fm.contentsOfDirectory(at: inDir, includingPropertiesForKeys: nil)) ?? [])
+        .filter { ["png", "jpg", "jpeg", "webp"].contains($0.pathExtension.lowercased()) }
+        .sorted { $0.lastPathComponent < $1.lastPathComponent }
+    var okCount = 0
+    for fURL in files {
+        let stem = fURL.deletingPathExtension().lastPathComponent
+        let outURL = outDir.appendingPathComponent("\(stem).png")
+        if processSingleFile(inURL: fURL, outURL: outURL, mode: mode) {
+            okCount += 1
+        }
+    }
+    print("BATCH_DONE:\(okCount)/\(files.count)")
+    exit(okCount > 0 ? 0 : 2)
+}
+
 if args.count < 3 {
-    fputs("Usage: vision_segment <input_image> <output_mask_png> [person|foreground]\n", stderr)
+    fputs("Usage: vision_segment <input_image> <output_mask_png> [person|foreground]\n       vision_segment --batch <input_dir> <output_dir> [person|foreground]\n", stderr)
     exit(1)
 }
 
 let inURL = URL(fileURLWithPath: args[1])
 let outURL = URL(fileURLWithPath: args[2])
 let mode = args.count >= 4 ? args[3].lowercased() : "foreground"
-
-guard let ciImage = CIImage(contentsOf: inURL, options: [.applyOrientationProperty: true]) else {
-    fputs("Failed to load input image\n", stderr)
-    exit(1)
-}
-
-let width = Int(round(ciImage.extent.width))
-let height = Int(round(ciImage.extent.height))
-if width < 2 || height < 2 {
-    fputs("Invalid image dimensions\n", stderr)
-    exit(1)
-}
-
-var ok = false
-if mode == "person" {
-    ok = runPersonMask(ciImage: ciImage, width: width, height: height, outURL: outURL)
-} else {
-    ok = runForegroundMask(ciImage: ciImage, width: width, height: height, outURL: outURL)
-    if !ok {
-        ok = runPersonMask(ciImage: ciImage, width: width, height: height, outURL: outURL)
-    }
-}
-
-exit(ok ? 0 : 2)
+exit(processSingleFile(inURL: inURL, outURL: outURL, mode: mode) ? 0 : 2)

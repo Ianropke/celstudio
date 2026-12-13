@@ -1,13 +1,40 @@
 """CelStudio v8.2 Apple Vision Depth-Slicing & Geometry-Locked Ink Contour Extraction."""
 
 import os
+import shutil
 import subprocess
+import sys
 import tempfile
 import numpy as np
 from PIL import Image, ImageFilter, ImageOps
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 VISION_BIN = os.path.join(ROOT_DIR, "bin", "vision_segment")
+VISION_SWIFT = os.path.join(ROOT_DIR, "scripts", "vision_segment.swift")
+_VISION_BUILD_TRIED = False
+
+
+def ensure_vision_binary() -> str | None:
+    """Return compiled vision_segment path on macOS, auto-compiling from Swift source if missing."""
+    global _VISION_BUILD_TRIED
+    if os.path.exists(VISION_BIN) and os.access(VISION_BIN, os.X_OK):
+        return VISION_BIN
+    if _VISION_BUILD_TRIED or sys.platform != "darwin":
+        return None
+    _VISION_BUILD_TRIED = True
+    swiftc = shutil.which("swiftc")
+    if swiftc and os.path.exists(VISION_SWIFT):
+        try:
+            os.makedirs(os.path.dirname(VISION_BIN), exist_ok=True)
+            proc = subprocess.run(
+                [swiftc, "-O", VISION_SWIFT, "-o", VISION_BIN, "-framework", "Vision", "-framework", "CoreImage", "-framework", "AppKit"],
+                capture_output=True, text=True, timeout=60,
+            )
+            if proc.returncode == 0 and os.path.exists(VISION_BIN):
+                return VISION_BIN
+        except Exception:
+            pass
+    return None
 
 
 def _load_transposed_rgb(im_or_path) -> Image.Image:
@@ -61,12 +88,13 @@ def segment_subject_mask(
     mask_im: Image.Image | None = None
     backend = "numpy_saliency"
 
-    if os.path.exists(VISION_BIN) and os.access(VISION_BIN, os.X_OK):
+    vision_bin = ensure_vision_binary()
+    if vision_bin:
         tmp_fd, tmp_out = tempfile.mkstemp(suffix=".png", prefix="cel_vmask_")
         os.close(tmp_fd)
         try:
             proc = subprocess.run(
-                [VISION_BIN, os.path.abspath(image_path), tmp_out, mode],
+                [vision_bin, os.path.abspath(image_path), tmp_out, mode],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 timeout=30,

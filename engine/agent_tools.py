@@ -2,9 +2,12 @@
 
 import json
 import os
+import re
 import shutil
 import subprocess
 from collections import Counter, deque
+from pathlib import Path
+from typing import Any, Dict, List, Optional
 import numpy as np
 from PIL import Image
 
@@ -390,3 +393,143 @@ def validate_scene_qa(root: str, scene_id: str) -> dict:
     errs = sum(1 for i in issues if i["severity"] == "error")
     warns = sum(1 for i in issues if i["severity"] == "warning")
     return {"ok": errs == 0, "sceneId": scene_id, "errorCount": errs, "warningCount": warns, "issues": issues}
+
+
+def _slugify_id(s: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9_-]+", "_", str(s or "").strip()).strip("_").lower() or "item"
+
+
+def _read_json_file(path: Path) -> Dict[str, Any]:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _write_json_file(path: Path, data: Dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def list_open_feedback_pins(
+    root: Path,
+    film_id: Optional[str] = None,
+    include_resolved: bool = False,
+) -> Dict[str, Any]:
+    """List scene comment pins across the workspace (optionally filtered by film_id)."""
+    root = Path(root)
+    scenes_dir = root / "scenes"
+    target_sids: Optional[set[str]] = None
+    if film_id:
+        fid_slug = _slugify_id(film_id)
+        fjson = root / "films" / fid_slug / "film.json"
+        if not fjson.exists():
+            fjson = root / "films" / f"{fid_slug}.json"
+        if fjson.exists():
+            fdoc = _read_json_file(fjson)
+            entries = fdoc.get("clips") or fdoc.get("scenes") or []
+            target_sids = {str(e.get("sceneId", "")) for e in entries if e.get("sceneId")}
+
+    pins: List[Dict[str, Any]] = []
+    if scenes_dir.exists():
+        for d in sorted(scenes_dir.iterdir()):
+            if not d.is_dir():
+                continue
+            sid = d.name
+            if target_sids is not None and sid not in target_sids:
+                continue
+            sjson = d / "scene.json"
+            if not sjson.exists():
+                continue
+            sc = _read_json_file(sjson)
+            title = sc.get("name") or sc.get("title") or sid
+            for c in sc.get("comments") or []:
+                is_res = bool(c.get("resolved", False))
+                if not include_resolved and is_res:
+                    continue
+                pins.append({
+                    "sceneId": sid,
+                    "sceneTitle": title,
+                    "commentId": c.get("id"),
+                    "text": c.get("text", ""),
+                    "timeMs": c.get("timeMs", 0),
+                    "pin": c.get("pin"),
+                    "resolved": is_res,
+                    "resolutionNote": c.get("resolutionNote"),
+                    "createdAt": c.get("createdAt"),
+                })
+    return {
+        "ok": True,
+        "count": len(pins),
+        "openCount": sum(1 for p in pins if not p["resolved"]),
+        "pins": pins,
+    }
+
+
+def resolve_feedback_pin(
+    root: Path,
+    scene_id: str,
+    comment_id: str,
+    resolution_note: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Mark a pinned scene comment resolved (and optionally attach a note)."""
+    root = Path(root)
+    sid_slug = _slugify_id(scene_id)
+    sjson = root / "scenes" / sid_slug / "scene.json"
+    if not sjson.exists():
+        return {"ok": False, "error": f"Scene not found: {scene_id}"}
+    sc = _read_json_file(sjson)
+    comments = sc.get("comments") or []
+    target = next((c for c in comments if str(c.get("id")) == str(comment_id)), None)
+    if not target:
+        return {"ok": False, "error": f"Comment not found: {comment_id}"}
+    target["resolved"] = True
+    if resolution_note is not None:
+        target["resolutionNote"] = str(resolution_note)
+    _write_json_file(sjson, sc)
+    return {"ok": True, "sceneId": sid_slug, "comment": target}
+
+
+def list_projects_summary(root: Path) -> Dict[str, Any]:
+    """Group scenes by film/project and report unassigned scenes + open feedback count."""
+    root = Path(root)
+    films_dir = root / "films"
+    scenes_dir = root / "scenes"
+    scene_titles: Dict[str, str] = {}
+    open_pins_by_scene: Dict[str, int] = {}
+
+    if scenes_dir.exists():
+        for d in sorted(scenes_dir.iterdir()):
+            sjson = d / "scene.json"
+            if d.is_dir() and sjson.exists():
+                sc = _read_json_file(sjson)
+                scene_titles[d.name] = sc.get("name") or sc.get("title") or d.name
+                open_pins_by_scene[d.name] = sum(
+                    1 for c in (sc.get("comments") or []) if not c.get("resolved", False)
+                )
+
+    assigned: set[str] = set()
+    projects: List[Dict[str, Any]] = []
+    if films_dir.exists():
+        fpaths = sorted(films_dir.glob("*/film.json")) or sorted(films_dir.glob("*.json"))
+        for fpath in fpaths:
+            fdoc = _read_json_file(fpath)
+            fid = fdoc.get("id") or fpath.parent.name
+            sids: List[str] = []
+            for entry in (fdoc.get("clips") or fdoc.get("scenes") or []):
+                sid = entry.get("sceneId")
+                if sid and sid not in sids:
+                    sids.append(sid)
+                    assigned.add(sid)
+            projects.append({
+                "id": fid,
+                "title": fdoc.get("name") or fdoc.get("title") or fid,
+                "sceneIds": sids,
+                "sceneCount": len(sids),
+                "openFeedbackCount": sum(open_pins_by_scene.get(s, 0) for s in sids),
+            })
+
+    unassigned = [sid for sid in sorted(scene_titles) if sid not in assigned]
+    return {
+        "ok": True,
+        "projects": projects,
+        "unassignedSceneIds": unassigned,
+        "totalScenes": len(scene_titles),
+    }

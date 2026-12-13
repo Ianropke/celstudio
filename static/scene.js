@@ -67,7 +67,12 @@ const sceneState = {
     safe: false,
     safeZones: false,
     easterEggs: true,
+    smartPreview: true,
   },
+  projectFilter: '',
+  projectsSummary: null,
+  smartFrame: null,
+  smartTimer: null,
   focalMode: false,
   // Caches (shared with film.js!)
   assetImgs: new Map(), // sceneId/file -> Image
@@ -248,9 +253,29 @@ $('btnQuickExport').addEventListener('click', () => {
 });
 
 /* === Scene Data & Caching === */
+async function loadProjectsSummary() {
+  try {
+    const sum = await api('/api/projects/summary');
+    sceneState.projectsSummary = sum;
+    const sel = $('sceneProjectFilter');
+    if (!sel) return;
+    const prev = sel.value || sceneState.projectFilter || '';
+    sel.innerHTML = '<option value="">All Projects</option>';
+    (sum.projects || []).forEach(p => {
+      const fb = p.openFeedbackCount ? ` · ${p.openFeedbackCount}✎` : '';
+      sel.add(new Option(`${p.title} (${p.sceneCount}${fb})`, p.id));
+    });
+    if ((sum.unassignedSceneIds || []).length > 0) {
+      sel.add(new Option(`Other Scenes (${sum.unassignedSceneIds.length})`, '__unassigned__'));
+    }
+    sel.value = prev;
+    sceneState.projectFilter = sel.value || '';
+  } catch (_) {}
+}
+
 async function initSceneStudio() {
   try {
-    const res = await api('/api/scenes');
+    const [res] = await Promise.all([api('/api/scenes'), loadProjectsSummary()]);
     sceneState.scenes = res.scenes || [];
     populateAddCharSelect();
     renderSceneList();
@@ -1319,6 +1344,39 @@ function renderSceneTo(c, tMs, forExport = false) {
   }
 }
 
+function invalidateSmartPreview() {
+  if (sceneState.smartTimer) {
+    clearTimeout(sceneState.smartTimer);
+    sceneState.smartTimer = null;
+  }
+  sceneState.smartFrame = null;
+}
+
+function smartPreviewKey(sid, tMs, ee) {
+  return `${sid}:${Math.round(tMs)}:${ee ? 1 : 0}`;
+}
+
+function scheduleSmartPreview() {
+  if (!sceneState.scene || sceneState.playing || !sceneState.opts.smartPreview || sceneState.dragging || sceneState.focalMode) return;
+  const sid = sceneState.sceneId;
+  const tRound = Math.round(sceneState.tMs);
+  const ee = sceneState.opts.easterEggs !== false;
+  const key = smartPreviewKey(sid, tRound, ee);
+  if (sceneState.smartFrame && sceneState.smartFrame.key === key) return;
+  if (sceneState.smartTimer) clearTimeout(sceneState.smartTimer);
+  sceneState.smartTimer = setTimeout(() => {
+    if (sceneState.playing || !sceneState.opts.smartPreview || sceneState.sceneId !== sid) return;
+    if (Math.round(sceneState.tMs) !== tRound) return;
+    const img = new Image();
+    img.onload = () => {
+      if (sceneState.sceneId === sid && Math.round(sceneState.tMs) === tRound && !sceneState.playing) {
+        sceneState.smartFrame = { key, img };
+      }
+    };
+    img.src = `/api/scenes/${encodeURIComponent(sid)}/preview.png?t=${tRound}&w=540&showEasterEggs=${ee ? 1 : 0}`;
+  }, 180);
+}
+
 function sceneLoop(ts) {
   if (!sceneState.lastTs) sceneState.lastTs = ts;
   const dt = Math.min(ts - sceneState.lastTs, 64);
@@ -1327,12 +1385,23 @@ function sceneLoop(ts) {
   if (sceneState.active && sceneState.scene) {
     const dur = sceneState.scene.durationMs || 7000;
     if (sceneState.playing) {
+      invalidateSmartPreview();
       sceneState.tMs = (sceneState.tMs + dt) % dur;
       $('sScrubSlider').value = Math.round(sceneState.tMs);
       updatePlayheadsOnly();
       updateSceneHud();
     }
     renderSceneTo(sCtx, sceneState.tMs, false);
+    if (!sceneState.playing && sceneState.opts.smartPreview && !sceneState.dragging && !sceneState.focalMode
+        && !sceneState.opts.safeZones && !sceneState.opts.safe && !sceneState.opts.path) {
+      const ee = sceneState.opts.easterEggs !== false;
+      const key = smartPreviewKey(sceneState.sceneId, sceneState.tMs, ee);
+      if (sceneState.smartFrame && sceneState.smartFrame.key === key && sceneState.smartFrame.img.complete) {
+        sCtx.drawImage(sceneState.smartFrame.img, 0, 0, sCanvas.width, sCanvas.height);
+      } else {
+        scheduleSmartPreview();
+      }
+    }
   }
   requestAnimationFrame(sceneLoop);
 }
@@ -1353,10 +1422,25 @@ function updatePlayheadsOnly() {
 }
 
 /* === Left Sidebar: Scenes & Layer Stack === */
+function filteredScenesList() {
+  const pf = sceneState.projectFilter || '';
+  if (!pf || !sceneState.projectsSummary) return sceneState.scenes;
+  if (pf === '__unassigned__') {
+    const u = new Set(sceneState.projectsSummary.unassignedSceneIds || []);
+    return sceneState.scenes.filter(s => u.has(s.id));
+  }
+  const proj = (sceneState.projectsSummary.projects || []).find(p => p.id === pf);
+  if (!proj) return sceneState.scenes;
+  const order = new Map((proj.sceneIds || []).map((id, idx) => [id, idx]));
+  return sceneState.scenes
+    .filter(s => order.has(s.id))
+    .sort((a, b) => (order.get(a.id) ?? 999) - (order.get(b.id) ?? 999));
+}
+
 function renderSceneList() {
   const list = $('sceneList');
   list.innerHTML = '';
-  sceneState.scenes.forEach(s => {
+  filteredScenesList().forEach(s => {
     const btn = document.createElement('button');
     btn.className = 'list-item' + (s.id === sceneState.sceneId ? ' active' : '');
     const asp = s.aspect || window.detectAspectKey(s.width, s.height);
@@ -1551,6 +1635,7 @@ function seekScene(ms) {
   const dur = sceneState.scene?.durationMs || 7000;
   sceneState.playing = false;
   $('sBtnPlay').textContent = 'Afspil';
+  invalidateSmartPreview();
   sceneState.tMs = Math.max(0, Math.min(dur, ms));
   $('sScrubSlider').value = Math.round(sceneState.tMs);
   updatePlayheadsOnly();
@@ -1558,6 +1643,7 @@ function seekScene(ms) {
   syncLayerInspector();
   syncCameraInspector();
   renderScenePins();
+  scheduleSmartPreview();
 }
 
 /* === Layer & Camera Inspector Sync === */
@@ -1883,6 +1969,8 @@ document.querySelectorAll('.s-tab-btn').forEach(b => b.addEventListener('click',
 $('sBtnPlay').addEventListener('click', () => {
   sceneState.playing = !sceneState.playing;
   $('sBtnPlay').textContent = sceneState.playing ? 'Pause' : 'Afspil';
+  if (sceneState.playing) invalidateSmartPreview();
+  else scheduleSmartPreview();
 });
 $('sBtnBack').addEventListener('click', () => seekScene(sceneState.tMs - 100));
 $('sBtnFwd').addEventListener('click', () => seekScene(sceneState.tMs + 100));
@@ -1902,7 +1990,20 @@ $('sOptPath').addEventListener('change', e => sceneState.opts.path = e.target.ch
 $('sOptPins').addEventListener('change', e => { sceneState.opts.pins = e.target.checked; renderScenePins(); });
 $('sOptSafe').addEventListener('change', e => sceneState.opts.safe = e.target.checked);
 $('sOptSafeZones')?.addEventListener('change', e => sceneState.opts.safeZones = e.target.checked);
-$('sOptEasterEggs')?.addEventListener('change', e => sceneState.opts.easterEggs = e.target.checked);
+$('sOptEasterEggs')?.addEventListener('change', e => {
+  sceneState.opts.easterEggs = e.target.checked;
+  invalidateSmartPreview();
+  scheduleSmartPreview();
+});
+$('sOptSmartPreview')?.addEventListener('change', e => {
+  sceneState.opts.smartPreview = e.target.checked;
+  invalidateSmartPreview();
+  if (e.target.checked) scheduleSmartPreview();
+});
+$('sceneProjectFilter')?.addEventListener('change', e => {
+  sceneState.projectFilter = e.target.value || '';
+  renderSceneList();
+});
 $('sBtnFocalMode')?.addEventListener('click', () => setFocalMode(!sceneState.focalMode));
 
 // Scene Lock & A/B Takes & Quick Render

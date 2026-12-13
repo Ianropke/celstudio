@@ -1,0 +1,38 @@
+name: CelStudio CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  test-suite:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Python dependencies & FFmpeg
+        run: |
+          python -m pip install --upgrade pip
+          pip install pillow numpy
+          brew install ffmpeg || true
+
+      - name: Compile Apple Vision CLI helper
+        run: |
+          mkdir -p bin
+          swiftc -O scripts/vision_segment.swift -o bin/vision_segment -framework Vision -framework CoreImage -framework AppKit
+
+      - name: Run CelStudio v3–v8.4 unit & integration tests
+        run: |
+          python tests/test_v3_pipeline.py
+          python tests/test_v7_capabilities.py
+          python tests/test_v8_animation_engine.py
+          python tests/test_v81_mixed_media_and_acting.py
+          python tests/test_v82_photo_sketch_fusion.py
+          python tests/test_v84_studio_platform.py

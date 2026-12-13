@@ -129,11 +129,14 @@ def build_film_audio_mix(
     stems: list[dict] = []
 
     # 1. Primary reference music (skipped on single-scene render or muteOnExport)
+    has_music = False
     if (not scene_only) and (not aud.get("muteOnExport", True)) and aud.get("file"):
         mp = _resolve_audio_ref(root, film_id, None, aud["file"])
         if mp:
+            has_music = True
             stems.append({
                 "path": mp,
+                "isMusic": True,
                 "atMs": 0,
                 "trimStartMs": float(aud.get("offsetMs") or 0.0),
                 "cutEndMs": float(aud["audioCutMs"]) if aud.get("audioCutMs") else None,
@@ -141,6 +144,12 @@ def build_film_audio_mix(
                 "fadeInMs": float(aud.get("fadeInMs") or 0.0),
                 "fadeOutMs": float(aud.get("fadeOutMs") or 0.0),
             })
+
+    duck_windows: list[tuple[float, float, float]] = []
+    auto_duck = aud.get("autoDuck", True) is not False
+    default_duck_db = float(aud.get("duckDb", -9.0))
+    att_s = max(0.02, float(aud.get("duckAttackMs", 220)) / 1000.0)
+    rel_s = max(0.02, float(aud.get("duckReleaseMs", 320)) / 1000.0)
 
     # 2. Film-level SFX / ambient stems
     sfx_cache_dir = os.path.join(root, ".audio_cache")
@@ -152,15 +161,22 @@ def build_film_audio_mix(
             if not sp and sfx.get("preset"):
                 sp = synth_sfx_wav(sfx["preset"], os.path.join(sfx_cache_dir, f"sfx_{sfx['preset']}.wav"))
             if sp:
+                at_ms = max(0.0, float(sfx.get("atMs", 0.0)))
+                dur_ms = float(sfx["durationMs"]) if sfx.get("durationMs") else None
                 stems.append({
                     "path": sp,
-                    "atMs": max(0.0, float(sfx.get("atMs", 0.0))),
+                    "atMs": at_ms,
                     "trimStartMs": float(sfx.get("trimStartMs") or 0.0),
-                    "cutEndMs": float(sfx["durationMs"]) if sfx.get("durationMs") else None,
+                    "cutEndMs": dur_ms,
                     "volume": float(sfx.get("volume", 0.85)),
                     "fadeInMs": float(sfx.get("fadeInMs") or 0.0),
                     "fadeOutMs": float(sfx.get("fadeOutMs") or 0.0),
                 })
+                if auto_duck and sfx.get("duckMusic"):
+                    d_db = float(sfx.get("duckDb", default_duck_db))
+                    fl = max(0.05, min(0.95, 10.0 ** (d_db / 20.0)))
+                    end_s = (at_ms + (dur_ms or 1200.0)) / 1000.0
+                    duck_windows.append((at_ms / 1000.0, end_s, fl))
 
     # 3. Scene-level SFX + J-cut / L-cut audio tracks
     for clip_start_ms, cl in _clip_timeline_spans(resolved_clips):
@@ -203,9 +219,24 @@ def build_film_audio_mix(
                     "fadeInMs": float(cl.get("audioFadeInMs") or (80.0 if lead_in > 0 else 0.0)),
                     "fadeOutMs": float(cl.get("audioFadeOutMs") or (120.0 if tail > 0 else 0.0)),
                 })
+                if auto_duck and cl.get("duckMusic", True) is not False:
+                    d_db = float(cl.get("duckDb", default_duck_db))
+                    fl = max(0.05, min(0.95, 10.0 ** (d_db / 20.0)))
+                    duck_windows.append((start_at / 1000.0, (start_at + dur_stem) / 1000.0, fl))
 
     if not stems or film.get("muteAllOnExport"):
         return None
+
+    # Merge overlapping duck windows cleanly
+    merged_ducks: list[tuple[float, float, float]] = []
+    for ds, de, fl in sorted(duck_windows):
+        if de <= ds:
+            continue
+        if merged_ducks and ds <= merged_ducks[-1][1] + rel_s:
+            ps, pe, pfl = merged_ducks[-1]
+            merged_ducks[-1] = (ps, max(pe, de), min(pfl, fl))
+        else:
+            merged_ducks.append((ds, de, fl))
 
     total_s = max(0.1, float(total_ms) / 1000.0)
     cmd = ["ffmpeg", "-y", "-v", "error"]
@@ -237,6 +268,19 @@ def build_film_audio_mix(
         if delay_ms > 0:
             chain.append(f"adelay={delay_ms}|{delay_ms}")
 
+        if st.get("isMusic") and has_music and merged_ducks:
+            terms = []
+            for ds, de, fl in merged_ducks[:16]:
+                ramp_in_s = max(0.0, ds - att_s)
+                ramp_out_e = de + rel_s
+                terms.append(
+                    f"if(between(t,{ramp_in_s:.3f},{ds:.3f}),1-(1-{fl:.3f})*(t-{ramp_in_s:.3f})/{att_s:.3f},"
+                    f"if(between(t,{ds:.3f},{de:.3f}),{fl:.3f},"
+                    f"if(between(t,{de:.3f},{ramp_out_e:.3f}),{fl:.3f}+(1-{fl:.3f})*(t-{de:.3f})/{rel_s:.3f},1)))"
+                )
+            duck_expr = "*".join(terms)
+            chain.append(f"volume='{duck_expr}':eval=frame")
+
         lbl = f"[s{i}]"
         filter_parts.append(",".join(chain) + lbl)
         labels.append(lbl)
@@ -260,3 +304,28 @@ def build_film_audio_mix(
     if proc.returncode != 0 or not os.path.exists(out_wav):
         raise RuntimeError(f"Audio mixdown failed: {proc.stderr.strip()}")
     return out_wav
+
+
+def configure_film_audio_ducking(
+    root,
+    film_id: str,
+    enabled: bool = True,
+    duck_db: float = -8.0,
+    attack_ms: int = 120,
+    release_ms: int = 350,
+) -> dict:
+    """Update automatic music ducking settings inside films/<film_id>/film.json."""
+    import json
+    from pathlib import Path
+
+    fjson = Path(root) / "films" / str(film_id) / "film.json"
+    if not fjson.exists():
+        return {"ok": False, "error": f"Film not found: {film_id}"}
+    film = json.loads(fjson.read_text(encoding="utf-8"))
+    audio = film.setdefault("audio", {})
+    audio["autoDuck"] = bool(enabled)
+    audio["duckDb"] = float(max(-30.0, min(0.0, duck_db)))
+    audio["duckAttackMs"] = int(max(20, min(1000, attack_ms)))
+    audio["duckReleaseMs"] = int(max(40, min(2000, release_ms)))
+    fjson.write_text(json.dumps(film, ensure_ascii=False, indent=2), encoding="utf-8")
+    return {"ok": True, "filmId": film_id, "audio": audio}

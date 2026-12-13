@@ -1,6 +1,6 @@
-# CelStudio v8.2 — Photo-Sketch Fusion, 2D Animationsmotor & Agent-First Engine (Mac M1, 0 kr.)
+# CelStudio v8.4 — Video Subject Matting, Smart Director UI & Photo-Sketch Fusion (Mac M1, 0 kr.)
 
-CelStudio er et selvstændigt, lokalt 2D-animations- og filmværksted bygget til både **visuel direktion i browseren** og **fuld AI-styret animation via MCP (`mcp_server.py` v8.2, 34 værktøjer)** — 100 % lokalt på macOS med Apple Vision, NumPy, Pillow og FFmpeg uden betalte runtime-API'er.
+CelStudio er et selvstændigt, lokalt 2D-animations- og filmværksted bygget til både **visuel direktion i browseren** og **fuld AI-styret animation via MCP (`mcp_server.py` v8.4.0, 40 værktøjer)** — 100 % lokalt på macOS med Apple Vision, VideoToolbox GPU H.264, NumPy, Pillow og FFmpeg uden betalte runtime-API'er.
 
 ## 1-klik opstart på Mac (M1 / M2 / M3 / M4)
 
@@ -11,6 +11,14 @@ CelStudio er et selvstændigt, lokalt 2D-animations- og filmværksted bygget til
    ```bash
    brew install ffmpeg
    ```
+
+## Hvad CelStudio v8.4 tilføjer ("Video Matting & Smart Director Platform")
+
+- **Frame-by-Frame Video Person/Subject Matting (`engine/video_matte.py`, `scripts/vision_segment.swift --batch`):** Udtrækker tidskodede alpha-mattes direkte fra real-life videoklip i én delt `CIContext`-kørsel, så tekst, ruter og 2D-animation kan glide naturligt **bag** bevægelige personer via `occlusionMatteDir`.
+- **Hardware-Accelereret H.264 Eksport (`h264_videotoolbox`):** `render_film_mp4(..., hw_accel=True)` bruger Apple Silicon VideoToolbox (`-allow_sw 1`) med automatisk fald tilbage til `libx264`.
+- **Automatisk Musik-Ducking & Sektionsanalyse (`engine/audio_mix.py`, `engine/beats.py`):** `autoDuck` dæmper musiksporet dynamisk omkring aktive SFX-/taleboble-vinduer (`duckDb`, `duckAttackMs`, `duckReleaseMs`), og `analyze_music_sections` kortlægger taktslag til `intro`, `buildup`, `drop`, `chorus`, `quiet` og `outro`.
+- **Smart Scrub Preview, Projektfilter & Feedback-Pins Loop (`static/scene.js`, `engine/agent_tools.py`):** Pause-scrubbing viser rigtig server-renderet PNG-preview (`Smart Preview`), sidebaren filtrerer scener pr. projekt/film (`/api/projects/summary`), og agenter kan liste/løse fastgjorte feedback-pins via `/api/feedback/open`, `/api/feedback/resolve` og 40 MCP-værktøjer.
+- **Én-Kommando Mac App & Git Release Sync (`scripts/release_mac_app.sh` + GitHub Actions CI):** Kompilerer `bin/vision_segment`, kører alle 6 testsuiter (`test_v3`–`test_v84`), synkroniserer runtime til `CelStudio.app` og spejler kildekoden rent til GitHub-klonen.
 
 ## Hvad CelStudio v8.2 tilføjer ("Photo-Sketch Fusion")
 

@@ -50,6 +50,7 @@ from engine.sketch_fusion import (
     get_watercolor_bleed_noise,
     stylize_photo_watercolor,
 )
+from engine.video_matte import load_matte_manifest, pick_matte_frame_path
 from engine.spiderverse import (
     PALETTE,
     apply_cmyk_split,
@@ -243,10 +244,12 @@ def _paste(canvas, sprite, m, alpha=1.0, pivot=(0.5, 0.5), occlusion_mask=None, 
 
 
 def _resolve_asset_path(root: str, scene_id: str, file_ref: str) -> str:
-    """Resolve either scene-local assets/ path or library/ relative path."""
+    """Resolve scene-local assets/ path, workspace-relative (library/raw-media/scenes), or abs path."""
     if not file_ref:
         return ""
-    if file_ref.startswith(("library/", "raw-media/")):
+    if os.path.isabs(file_ref):
+        return file_ref
+    if file_ref.startswith(("library/", "raw-media/", "scenes/")):
         return os.path.join(root, file_ref)
     cand = os.path.join(root, "scenes", scene_id, "assets", file_ref)
     if os.path.exists(cand):
@@ -298,8 +301,21 @@ class SceneRenderer:
         self._style_cache = {}
         self._scrapbook_cache = {}
         self._dof_cache = {}
+        self._matte_manifest_cache = {}
         self._act_cache = {}
         self._video_cache = {}
+
+    def _matte_frame(self, matte_dir: str, local_t_ms: float, loop: bool = True) -> Image.Image | None:
+        if not matte_dir or not os.path.isdir(matte_dir):
+            return None
+        if matte_dir not in self._matte_manifest_cache:
+            self._matte_manifest_cache[matte_dir] = load_matte_manifest(matte_dir)
+        mf = self._matte_manifest_cache[matte_dir]
+        mp = pick_matte_frame_path(matte_dir, mf, local_t_ms, loop=loop)
+        if not mp:
+            return None
+        with Image.open(mp) as mi:
+            return mi.convert("L")
 
     def _img(self, path, spiderverse_filter=False):
         if not path:
@@ -473,7 +489,11 @@ class SceneRenderer:
             typ = layer.get("type")
             blend_mode = str(layer.get("blendMode") or "normal")
             occ_mask = None
-            if layer.get("occlusionMask"):
+            if layer.get("occlusionMatteDir"):
+                mdir = _resolve_asset_path(self.root, sc["id"], layer["occlusionMatteDir"])
+                in_m = float(layer.get("matteInMs") if layer.get("matteInMs") is not None else (layer.get("inMs") or 0.0))
+                occ_mask = self._matte_frame(mdir, max(0.0, t_layer - in_m), loop=bool(layer.get("matteLoop", True)))
+            elif layer.get("occlusionMask"):
                 occ_mask = self._img(_resolve_asset_path(self.root, sc["id"], layer["occlusionMask"]))
 
             def _apply_photo_fusion_fx(sp: Image.Image, src_path: str | None = None, allow_live_match: bool = False) -> Image.Image:
@@ -624,6 +644,8 @@ class SceneRenderer:
                     ov = ov.resize(canvas.size, Image.Resampling.BILINEAR)
                 if opacity < 1.0:
                     ov.putalpha(ov.getchannel("A").point(lambda v: int(v * opacity)))
+                if occ_mask is not None:
+                    ov = apply_occlusion_mask(ov, occ_mask)
                 if blend_mode != "normal":
                     canvas = blend_rgba(canvas, ov, mode=blend_mode)
                 else:
@@ -634,6 +656,8 @@ class SceneRenderer:
                     ov = ov.resize(canvas.size, Image.Resampling.BILINEAR)
                 if opacity < 1.0:
                     ov.putalpha(ov.getchannel("A").point(lambda v: int(v * opacity)))
+                if occ_mask is not None:
+                    ov = apply_occlusion_mask(ov, occ_mask)
                 canvas.alpha_composite(ov)
             elif typ == "vectorOverlay":
                 preset = layer.get("preset", "time_cover")
@@ -1117,6 +1141,24 @@ def _render_film_chunk_worker(task: tuple) -> list[bytes]:
     ]
 
 
+_VIDEOTOOLBOX_OK: bool | None = None
+
+
+def _has_videotoolbox() -> bool:
+    global _VIDEOTOOLBOX_OK
+    if _VIDEOTOOLBOX_OK is not None:
+        return _VIDEOTOOLBOX_OK
+    if sys.platform != "darwin":
+        _VIDEOTOOLBOX_OK = False
+        return False
+    try:
+        proc = subprocess.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True, text=True, timeout=8)
+        _VIDEOTOOLBOX_OK = (proc.returncode == 0 and "h264_videotoolbox" in proc.stdout)
+    except Exception:
+        _VIDEOTOOLBOX_OK = False
+    return _VIDEOTOOLBOX_OK
+
+
 def render_film_mp4(
     root: str,
     film: dict,
@@ -1124,6 +1166,7 @@ def render_film_mp4(
     scene_id: str | None = None,
     show_easter_eggs: bool = True,
     workers: int | None = None,
+    hw_accel: bool = True,
 ) -> dict:
     """Deterministic 30 fps frame-by-frame render directly into FFmpeg H.264 MP4."""
     W = int(film.get("width") or 1080)
@@ -1187,10 +1230,17 @@ def render_film_mp4(
     else:
         cmd += ["-an"]
 
-    cmd += [
-        "-c:v", "libx264", "-preset", "fast", "-crf", "20",
-        "-pix_fmt", "yuv420p", "-movflags", "+faststart", out_mp4_path,
-    ]
+    use_vt = bool(hw_accel and _has_videotoolbox())
+    if use_vt:
+        cmd += [
+            "-c:v", "h264_videotoolbox", "-b:v", "10M", "-maxrate", "16M", "-allow_sw", "1",
+            "-pix_fmt", "yuv420p", "-movflags", "+faststart", out_mp4_path,
+        ]
+    else:
+        cmd += [
+            "-c:v", "libx264", "-preset", "fast", "-crf", "20",
+            "-pix_fmt", "yuv420p", "-movflags", "+faststart", out_mp4_path,
+        ]
 
     try:
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -1259,6 +1309,7 @@ def render_film_mp4(
     return {
         "ok": True,
         "path": out_mp4_path,
+        "encoder": "h264_videotoolbox" if use_vt else "libx264",
         "width": W,
         "height": H,
         "fps": fps,

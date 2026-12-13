@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CelStudio MCP Server v8.2 — Photo-Sketch Fusion (JSON-RPC 2.0 over stdio).
+"""CelStudio MCP Server v8.4.0 — Photo-Sketch Fusion (JSON-RPC 2.0 over stdio).
 
 Ingen eksterne MCP-pakker kræves: ren Python 3 stdlib + CelStudios egen Pillow/NumPy/FFmpeg-motor.
 Giver AI-assistenter fulde agent-first værktøjer til at:
@@ -19,14 +19,20 @@ import sys
 ROOT = os.path.abspath(os.environ.get("CELSTUDIO_ROOT") or os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
+from pathlib import Path
 from engine.acting import ACTING_PRESETS, apply_acting_preset
 from engine.agent_tools import (
     build_puppet_rig,
     extract_scene_anchor,
     import_chroma_action,
+    list_open_feedback_pins,
+    list_projects_summary,
+    resolve_feedback_pin,
     validate_scene_qa,
 )
 from engine.analysis import apply_timing_preset, compute_gap_scores
+from engine.audio_mix import configure_film_audio_ducking
+from engine.beats import analyze_music_sections
 from engine.depth_matte import extract_ink_contours, slice_photo_depth_layers
 from engine.interpolator import ensure_action_smooth_rife
 from engine.lipsync import analyze_lipsync
@@ -40,6 +46,7 @@ from engine.preview import (
     to_png_bytes,
 )
 from engine.rig_landmarks import detect_character_anchors, resolve_layer_anchor_world
+from engine.video_matte import generate_video_occlusion_matte
 
 ASPECT_PRESETS = {
     "9:16": (1080, 1920),
@@ -317,7 +324,7 @@ def tool_add_layer(args: dict) -> dict:
         "playbackRate", "loop", "videoFps", "targetW", "targetH", "lineBoil", "breathing",
         "contactShadow", "footLock", "motionBlur", "bob", "parent", "config", "preset",
         "role", "loopPhaseOffset", "flipX", "cues", "mouthSize", "visemeFiles",
-        "liveActionMatch", "occlusionMask", "eyeWidth", "intervalMs", "skinColor", "closedFile", "defaultFile",
+        "liveActionMatch", "occlusionMask", "occlusionMatteDir", "eyeWidth", "intervalMs", "skinColor", "closedFile", "defaultFile",
         "blendMode", "photoStyle", "watercolorMask", "scrapbookFrame", "freezeFrame", "fit",
         "points", "curved", "drawStartMs", "drawEndMs", "color", "width", "arrowEnd", "dashed",
         "markers", "label", "labelAt", "labelOffset", "title", "subtitle", "sealLabel", "caption", "textPosition",
@@ -347,7 +354,7 @@ def tool_update_layer(args: dict) -> dict:
         "bubbleStyle", "tailDir", "fontSize", "popAnim", "parent", "bob",
         "pivotX", "pivotY", "lineBoil", "breathing", "contactShadow",
         "footLock", "motionBlur", "steppedFps", "role", "loopPhaseOffset", "photoFilter",
-        "liveActionMatch", "occlusionMask", "blendMode", "photoStyle", "watercolorMask",
+        "liveActionMatch", "occlusionMask", "occlusionMatteDir", "blendMode", "photoStyle", "watercolorMask",
         "scrapbookFrame", "freezeFrame", "fit",
     )
     for k in allowed:
@@ -766,8 +773,72 @@ def tool_render_film_mp4(args: dict) -> dict:
         scene_id=args.get("sceneId"),
         show_easter_eggs=bool(args.get("showEasterEggs", True)),
         workers=args.get("workers"),
+        hw_accel=bool(args.get("hwAccel", True)),
     )
     return _text_res(res)
+
+
+def tool_generate_video_matte(args: dict) -> dict:
+    src = args["videoPath"]
+    out_dir = args["outDir"]
+    abs_src = src if os.path.isabs(src) else os.path.join(ROOT, src)
+    abs_out = out_dir if os.path.isabs(out_dir) else os.path.join(ROOT, out_dir)
+    mode = args.get("mode") or args.get("subjectType") or "person"
+    res = generate_video_occlusion_matte(
+        ROOT,
+        video_path=abs_src,
+        out_dir=abs_out,
+        fps=int(args.get("fps", 15)),
+        target_w=int(args.get("targetW", 1080)),
+        target_h=int(args.get("targetH", 1920)),
+        max_frames=int(args.get("maxFrames", 180)),
+        mode=mode,
+        feather_px=int(args.get("featherPx", 3)),
+    )
+    return _text_res(res)
+
+
+def tool_analyze_music_sections(args: dict) -> dict:
+    ap = args["audioPath"]
+    abs_ap = ap if os.path.isabs(ap) else os.path.join(ROOT, ap)
+    return _text_res(analyze_music_sections(
+        abs_ap,
+        target_bpm=float(args.get("targetBpm") or args.get("bpm") or 112.0),
+        offset_ms=int(args.get("offsetMs") if args.get("offsetMs") is not None else args.get("startOffsetMs", 0)),
+        max_duration_s=float(args.get("maxDurationS", 180.0)),
+    ))
+
+
+def tool_list_open_feedback_pins(args: dict) -> dict:
+    return _text_res(list_open_feedback_pins(
+        Path(ROOT),
+        film_id=args.get("filmId"),
+        include_resolved=bool(args.get("includeResolved", False)),
+    ))
+
+
+def tool_resolve_feedback_pin(args: dict) -> dict:
+    return _text_res(resolve_feedback_pin(
+        Path(ROOT),
+        scene_id=args["sceneId"],
+        comment_id=args["commentId"],
+        resolution_note=args.get("resolutionNote"),
+    ))
+
+
+def tool_list_projects_summary(args: dict) -> dict:
+    return _text_res(list_projects_summary(Path(ROOT)))
+
+
+def tool_configure_audio_ducking(args: dict) -> dict:
+    return _text_res(configure_film_audio_ducking(
+        Path(ROOT),
+        film_id=_slug(args["filmId"]),
+        enabled=bool(args.get("enabled", True)),
+        duck_db=float(args.get("duckDb", -8.0)),
+        attack_ms=int(args.get("attackMs", 120)),
+        release_ms=int(args.get("releaseMs", 350)),
+    ))
 
 
 def tool_render_scene_preview(args: dict) -> dict:
@@ -807,7 +878,7 @@ def tool_render_action_contact_sheet(args: dict) -> dict:
     return _img_res(img, f"Frame-kontaktark for {cid}/{aid} ({img.size[0]}×{img.size[1]} px)")
 
 
-# ---------- MCP værktøjs-katalog (34 tools) ----------
+# ---------- MCP værktøjs-katalog (40 tools) ----------
 TOOLS = [
     ("list_project", "Vis oversigt over alle karakterer, handlinger, scener og film i CelStudio.",
      {"type": "object", "properties": {}}, tool_list_project),
@@ -849,7 +920,7 @@ TOOLS = [
          "blendMode": {"type": "string"}, "photoStyle": {"type": ["number", "object"]},
          "watercolorMask": {"type": "object"}, "scrapbookFrame": {"type": ["boolean", "object"]},
          "freezeFrame": {"type": "object"}, "fit": {"type": "string"},
-         "liveActionMatch": {"type": ["boolean", "object"]}, "occlusionMask": {"type": "string"},
+         "liveActionMatch": {"type": ["boolean", "object"]}, "occlusionMask": {"type": "string"}, "occlusionMatteDir": {"type": ["string", "null"]},
          "inMs": {"type": "number"}, "outMs": {"type": "number"}}}, tool_add_layer),
     ("delete_layer", "Fjern et lag fra en scene.",
      {"type": "object", "required": ["sceneId", "layerId"], "properties": {
@@ -864,7 +935,7 @@ TOOLS = [
          "lineBoil": {"type": ["boolean", "object", "null"]}, "breathing": {"type": ["boolean", "object", "null"]},
          "contactShadow": {"type": ["boolean", "object", "null"]}, "footLock": {"type": ["object", "null"]},
          "motionBlur": {"type": ["boolean", "object", "null"]}, "liveActionMatch": {"type": ["boolean", "object", "null"]},
-         "occlusionMask": {"type": ["string", "null"]}, "parent": {"type": ["object", "null"]}, "bob": {"type": "object"}}}, tool_update_layer),
+         "occlusionMask": {"type": ["string", "null"]}, "occlusionMatteDir": {"type": ["string", "null"]}, "parent": {"type": ["object", "null"]}, "bob": {"type": "object"}}}, tool_update_layer),
     ("update_scene_fx", "Konfigurér Multiplane DOF, liveActionMatch, handheld kameradrift, ambient partikler, filmGrade og scene-SFX.",
      {"type": "object", "required": ["sceneId"], "properties": {
          "sceneId": {"type": "string"}, "styleMode": {"type": "string"},
@@ -955,11 +1026,11 @@ TOOLS = [
     ("update_film_audio_sfx", "Opdatér hovedmusik og film-omspændende SFX-spor (preset eller lydfil) i en film.",
      {"type": "object", "required": ["filmId"], "properties": {
          "filmId": {"type": "string"}, "audio": {"type": "object"}, "sfxTracks": {"type": "array"}}}, tool_update_film_audio_sfx),
-    ("render_film_mp4", "Eksportér hel film eller enkelt scene som multi-core H.264 MP4 inkl. multi-track lyd.",
+    ("render_film_mp4", "Eksportér hel film eller enkelt scene som multi-core H.264 MP4 inkl. multi-track lyd og VideoToolbox GPU-acceleration.",
      {"type": "object", "required": ["filmId"], "properties": {
          "filmId": {"type": "string"}, "sceneId": {"type": "string"},
          "outPath": {"type": "string"}, "showEasterEggs": {"type": "boolean"},
-         "workers": {"type": "integer"}}}, tool_render_film_mp4),
+         "workers": {"type": "integer"}, "hwAccel": {"type": "boolean"}}}, tool_render_film_mp4),
     ("render_scene_preview", "Render et stillbillede af en scene ved tidspunkt tMs (returnerer PNG-billede).",
      {"type": "object", "required": ["sceneId"], "properties": {
          "sceneId": {"type": "string"}, "tMs": {"type": "number"}, "width": {"type": "integer"}}}, tool_render_scene_preview),
@@ -974,6 +1045,32 @@ TOOLS = [
      {"type": "object", "required": ["charId", "actionId"], "properties": {
          "charId": {"type": "string"}, "actionId": {"type": "string"},
          "cols": {"type": "integer"}, "width": {"type": "integer"}}}, tool_render_action_contact_sheet),
+    ("generate_video_matte", "Ekstrahér frame-for-frame Apple Vision forgrunds-/person-mattesekvens fra en real-life video til dynamisk occlusionMask.",
+     {"type": "object", "required": ["videoPath", "outDir"], "properties": {
+         "videoPath": {"type": "string"}, "outDir": {"type": "string"},
+         "fps": {"type": "integer"}, "mode": {"type": "string", "enum": ["person", "foreground"]},
+         "subjectType": {"type": "string", "enum": ["person", "foreground"]},
+         "targetW": {"type": "integer"}, "targetH": {"type": "integer"},
+         "maxFrames": {"type": "integer"}, "featherPx": {"type": "integer"}}}, tool_generate_video_matte),
+    ("analyze_music_sections", "Analysér taktslag, energikurve og musikalske sektioner (intro/buildup/drop/chorus/quiet/outro) fra lydfil.",
+     {"type": "object", "required": ["audioPath"], "properties": {
+         "audioPath": {"type": "string"}, "targetBpm": {"type": "number"}, "bpm": {"type": "number"},
+         "offsetMs": {"type": "integer"}, "startOffsetMs": {"type": "integer"},
+         "maxDurationS": {"type": "number"}}}, tool_analyze_music_sections),
+    ("list_open_feedback_pins", "List alle åbne (eller alle) fastgjorte brugerkommentarer/feedback-pins på tværs af scener.",
+     {"type": "object", "properties": {
+         "filmId": {"type": "string"}, "includeResolved": {"type": "boolean"}}}, tool_list_open_feedback_pins),
+    ("resolve_feedback_pin", "Markér en feedback-pin som løst og gem valgfri løsningsnote.",
+     {"type": "object", "required": ["sceneId", "commentId"], "properties": {
+         "sceneId": {"type": "string"}, "commentId": {"type": "string"},
+         "resolutionNote": {"type": "string"}}}, tool_resolve_feedback_pin),
+    ("list_projects_summary", "Gruppér alle scener pr. projekt/film og vis åbne feedback-tællere.",
+     {"type": "object", "properties": {}}, tool_list_projects_summary),
+    ("configure_audio_ducking", "Aktivér/justér automatisk musik-ducking under SFX/voiceover i en film (film.json).",
+     {"type": "object", "required": ["filmId"], "properties": {
+         "filmId": {"type": "string"}, "enabled": {"type": "boolean"},
+         "duckDb": {"type": "number"}, "attackMs": {"type": "integer"},
+         "releaseMs": {"type": "integer"}}}, tool_configure_audio_ducking),
 ]
 
 TOOL_MAP = {name: fn for name, _, _, fn in TOOLS}
@@ -1001,7 +1098,7 @@ def handle_request(req: dict) -> dict | None:
             "result": {
                 "protocolVersion": proto,
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "celstudio", "version": "8.2.0"},
+                "serverInfo": {"name": "celstudio", "version": "8.4.0"},
             },
         }
     if method == "tools/list":

@@ -16,7 +16,7 @@
         <div class="brand-mark">CS</div>
         <div>
           <div class="brand-title">CelStudio</div>
-          <div class="brand-sub">Director's Studio v7 · Local Mac Engine</div>
+          <div class="brand-sub">Director's Studio v8.4 · Local Mac Engine</div>
         </div>
       </div>
 
@@ -437,6 +437,9 @@
             <span class="section-label">Scenes</span>
             <button id="btnNewScene" class="btn btn-xs">+ New Scene</button>
           </div>
+          <select id="sceneProjectFilter" class="select" style="margin-bottom:6px;padding:4px 6px;font-size:11.5px;">
+            <option value="">All Projects</option>
+          </select>
           <div id="sceneList" class="list-stack"></div>
         </div>
 
@@ -489,6 +492,7 @@
             <label class="toggle-chip"><input id="sOptSafe" type="checkbox" /> Frame</label>
             <label class="toggle-chip"><input id="sOptSafeZones" type="checkbox" /> IG Safe Zones</label>
             <label class="toggle-chip"><input id="sOptEasterEggs" type="checkbox" checked /> Easter Eggs</label>
+            <label class="toggle-chip" title="Server-rendered WYSIWYG frame when paused"><input id="sOptSmartPreview" type="checkbox" checked /> Smart Preview</label>
           </div>
           <div class="toolbar-group">
             <button id="sBtnFocalMode" class="btn btn-xs" title="Click on canvas to set zoom focal point (X/Y)">🎯 Set Focal Point</button>

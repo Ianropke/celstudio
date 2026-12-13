@@ -134,3 +134,95 @@ def analyze_audio_beats(
         "bars": bars,
         "accents": accents,
     }
+
+
+def analyze_music_sections(
+    audio_path: str,
+    target_bpm: float = 112.0,
+    offset_ms: int = 0,
+    max_duration_s: float = 180.0,
+) -> dict:
+    """Segment an audio track into energy-labeled musical sections (intro, buildup, drop, chorus, quiet, outro)."""
+    base = analyze_audio_beats(audio_path, target_bpm=target_bpm, offset_ms=offset_ms, max_duration_s=max_duration_s)
+    sr = 22050
+    cmd = ["ffmpeg", "-v", "error"]
+    if offset_ms > 0:
+        cmd += ["-ss", f"{offset_ms / 1000.0:.3f}"]
+    cmd += ["-i", audio_path, "-t", f"{max_duration_s:.2f}", "-vn", "-ac", "1", "-ar", str(sr), "-f", "f32le", "pipe:1"]
+    proc = subprocess.run(cmd, capture_output=True, timeout=30)
+    if proc.returncode != 0:
+        return {**base, "energyCurve": [], "sections": []}
+
+    samples = np.frombuffer(proc.stdout, dtype=np.float32)
+    analyzed_ms = int(base.get("analyzedMs") or round((samples.size / sr) * 1000))
+    bars = list(base.get("bars") or [])
+    if len(bars) < 2:
+        step = 2000
+        bars = list(range(0, max(step, analyzed_ms), step))
+    if bars[-1] < analyzed_ms - 400:
+        bars.append(analyzed_ms)
+
+    bar_energies: list[dict] = []
+    raw_vals: list[float] = []
+    for a, b in zip(bars, bars[1:]):
+        i0 = max(0, min(samples.size - 1, int(round((a / 1000.0) * sr))))
+        i1 = max(i0 + 1, min(samples.size, int(round((b / 1000.0) * sr))))
+        seg = samples[i0:i1]
+        e = float(np.sqrt(np.mean(seg * seg) + 1e-10)) if seg.size else 0.0
+        raw_vals.append(e)
+        bar_energies.append({"startMs": int(a), "endMs": int(b), "raw": e})
+
+    peak = max(1e-5, float(np.percentile(raw_vals, 95)) if raw_vals else 1.0)
+    energy_curve = []
+    for item in bar_energies:
+        norm_e = round(min(1.0, item["raw"] / peak), 3)
+        energy_curve.append({"startMs": item["startMs"], "endMs": item["endMs"], "energy": norm_e})
+
+    if not energy_curve:
+        return {**base, "energyCurve": [], "sections": []}
+
+    vals = [c["energy"] for c in energy_curve]
+    hi_th = float(np.percentile(vals, 68)) if len(vals) >= 4 else 0.65
+    lo_th = float(np.percentile(vals, 28)) if len(vals) >= 4 else 0.25
+
+    def _classify_bar(i: int, e: float) -> str:
+        n = len(energy_curve)
+        if i == 0 and e < hi_th:
+            return "intro"
+        if i >= n - 1 and e < hi_th:
+            return "outro"
+        if i > 0 and e >= hi_th and (e - energy_curve[i - 1]["energy"]) >= 0.22:
+            return "drop"
+        if e >= hi_th:
+            return "chorus"
+        if e <= lo_th:
+            return "quiet"
+        return "buildup"
+
+    sections: list[dict] = []
+    for idx, c in enumerate(energy_curve):
+        lbl = _classify_bar(idx, c["energy"])
+        if sections and sections[-1]["label"] == lbl and lbl != "drop":
+            sec = sections[-1]
+            sec["endMs"] = c["endMs"]
+            sec["_vals"].append(c["energy"])
+            sec["meanEnergy"] = round(sum(sec["_vals"]) / len(sec["_vals"]), 3)
+        else:
+            fx_hint = (
+                {"speedLines": 0.45, "bassPulse": 0.08, "transition": "snap-zoom"}
+                if lbl in ("drop", "chorus")
+                else {"transition": "watercolor-bleed" if lbl in ("quiet", "intro", "outro") else "cut"}
+            )
+            sections.append({
+                "label": lbl,
+                "startMs": c["startMs"],
+                "endMs": c["endMs"],
+                "meanEnergy": c["energy"],
+                "recommendedFx": fx_hint,
+                "_vals": [c["energy"]],
+            })
+
+    for s in sections:
+        s.pop("_vals", None)
+
+    return {**base, "energyCurve": energy_curve, "sections": sections}

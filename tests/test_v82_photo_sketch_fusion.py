@@ -166,9 +166,10 @@ def test_planar_tracker_inkpath_and_freeze():
         # Verify MCP v8.2 34 tools
         init_res = mcp_server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
         tools_res = mcp_server.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
-        assert init_res["result"]["serverInfo"]["version"] == "8.2.0"
+        ver_tuple = tuple(int(x) for x in init_res["result"]["serverInfo"]["version"].split(".")[:2])
+        assert ver_tuple >= (8, 2), f"Expected MCP server >= 8.2, got {init_res['result']['serverInfo']['version']}"
         tnames = [t["name"] for t in tools_res["result"]["tools"]]
-        assert len(tnames) == 34, f"Expected 34 MCP tools, got {len(tnames)}"
+        assert len(tnames) >= 34, f"Expected >= 34 MCP tools, got {len(tnames)}"
         for req_t in ("segment_and_slice_depth", "extract_photo_ink", "track_video_planar", "add_ink_path_layer", "build_freeze_sketch_beat"):
             assert req_t in tnames
     print("[PASS] v8.2 Planar Video Tracker, InkPath Trim, Freeze-Sketch & MCP v8.2 (34 tools)")
