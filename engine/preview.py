@@ -6,13 +6,17 @@ CMYK 808 misregistration, speed lines, comic bubbles/SFX, vector TIME cover, Eas
 match-cut transitions, and deterministic 30 fps H.264 MP4 rendering.
 """
 
+import concurrent.futures
 import hashlib
 import io
 import json
 import math
+import multiprocessing
 import os
 import subprocess
+import sys
 import tempfile
+import threading
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
 
@@ -24,7 +28,8 @@ from engine.compositor import (
     draw_contact_shadow,
     render_ambient_particles,
 )
-from engine.lipsync import draw_vector_mouth, pick_viseme_at
+from engine.lipsync import draw_vector_blink, draw_vector_mouth, is_blinking_at, pick_viseme_at
+from engine.mixed_media import apply_occlusion_mask, match_layer_lighting
 from engine.motion import (
     apply_directional_motion_blur,
     apply_line_boil,
@@ -165,7 +170,7 @@ def _invert(m):
     return (ia, ib, -(ia * tx + ib * ty), ic, id_, -(ic * tx + id_ * ty))
 
 
-def _paste(canvas, sprite, m, alpha=1.0, pivot=(0.5, 0.5)):
+def _paste(canvas, sprite, m, alpha=1.0, pivot=(0.5, 0.5), occlusion_mask=None):
     iw, ih = sprite.size
     px, py = float(pivot[0]), float(pivot[1])
     full = _mul(m, _translate(-iw * px, -ih * py))
@@ -176,6 +181,8 @@ def _paste(canvas, sprite, m, alpha=1.0, pivot=(0.5, 0.5)):
     if alpha < 1.0:
         a = warped.getchannel("A").point(lambda v: int(v * alpha))
         warped.putalpha(a)
+    if occlusion_mask is not None:
+        warped = apply_occlusion_mask(warped, occlusion_mask)
     canvas.alpha_composite(warped)
 
 
@@ -398,8 +405,11 @@ class SceneRenderer:
             pivot = (float(layer.get("pivotX", 0.5)), float(layer.get("pivotY", 0.5)))
             opacity = max(0.0, min(1.0, float(layer.get("opacity", 1.0)) * float(tr.get("opacity", 1.0))))
             typ = layer.get("type")
+            occ_mask = None
+            if layer.get("occlusionMask"):
+                occ_mask = self._img(_resolve_asset_path(self.root, sc["id"], layer["occlusionMask"]))
 
-            def _post_fx_sprite(sp: Image.Image, smear_force: tuple[float, float] | None = None) -> Image.Image:
+            def _post_fx_sprite(sp: Image.Image, smear_force: tuple[float, float] | None = None, allow_live_match: bool = False) -> Image.Image:
                 if sp is None:
                     return None
                 boil_cfg = layer.get("lineBoil")
@@ -420,6 +430,11 @@ class SceneRenderer:
                     sp = apply_directional_motion_blur(sp, vx, vy, strength=strength, min_speed=2.0 if smear_force else 4.0)
                 if dof_cfg:
                     sp = apply_depth_of_field(sp, p, dof_cfg)
+                lam_cfg = layer.get("liveActionMatch")
+                if lam_cfg is None and allow_live_match:
+                    lam_cfg = fx.get("liveActionMatch")
+                if lam_cfg and not is_realism:
+                    sp = match_layer_lighting(sp, canvas, (m[2], m[5]), lam_cfg)
                 return sp
 
             def _maybe_shadow(w_est: float):
@@ -437,12 +452,42 @@ class SceneRenderer:
 
             if typ == "bubble":
                 sprite = _post_fx_sprite(draw_comic_bubble(layer, t))
-                _paste(canvas, sprite, m, opacity, pivot=pivot)
+                _paste(canvas, sprite, m, opacity, pivot=pivot, occlusion_mask=occ_mask)
             elif typ == "particles":
                 ov = render_ambient_particles(W, H, t_layer, layer.get("config") or layer, cam_x=cam["x"] * p, cam_y=cam["y"] * p)
                 if abs(k - 1.0) > 0.01:
                     ov = ov.resize(canvas.size, Image.Resampling.BILINEAR)
                 canvas.alpha_composite(ov)
+            elif typ == "eyeBlink":
+                closed_amt = is_blinking_at(
+                    t_layer,
+                    interval_ms=float(layer.get("intervalMs") or 3400.0),
+                    blink_dur_ms=float(layer.get("blinkDurMs") or 135.0),
+                    seed=int(layer.get("seed") or 7),
+                )
+                if closed_amt > 0.15:
+                    sp_im = None
+                    if layer.get("closedFile"):
+                        sp_im = self._img(_resolve_asset_path(self.root, sc["id"], layer["closedFile"]))
+                    if sp_im is None:
+                        sp_im = draw_vector_blink(
+                            closed_amt,
+                            width=int(layer.get("eyeWidth") or 110),
+                            skin_color=str(layer.get("skinColor") or "#E6B998"),
+                            ink=str(layer.get("strokeColor") or "#141418"),
+                        )
+                    _paste(canvas, _post_fx_sprite(sp_im), m, opacity, pivot=pivot, occlusion_mask=occ_mask)
+            elif typ == "expression":
+                cues = layer.get("cues") or []
+                local_t = max(0.0, t_layer - float(layer.get("inMs") or 0.0))
+                chosen_file = layer.get("defaultFile") or ""
+                for cue in cues:
+                    if float(cue.get("tMs", 0)) <= local_t and cue.get("file"):
+                        chosen_file = cue["file"]
+                if chosen_file:
+                    sp_im = self._img(_resolve_asset_path(self.root, sc["id"], chosen_file))
+                    if sp_im is not None:
+                        _paste(canvas, _post_fx_sprite(sp_im), m, opacity, pivot=pivot, occlusion_mask=occ_mask)
             elif typ == "mouth":
                 vis = pick_viseme_at(layer.get("cues") or [], max(0.0, t_layer - float(layer.get("inMs") or 0.0)))
                 sprites_map = layer.get("visemeFiles") or {}
@@ -451,7 +496,7 @@ class SceneRenderer:
                     sp_im = self._img(_resolve_asset_path(self.root, sc["id"], sprites_map[vis]))
                 if sp_im is None:
                     sp_im = draw_vector_mouth(vis, size=int(layer.get("mouthSize") or 120), ink=layer.get("strokeColor") or "#141418")
-                _paste(canvas, _post_fx_sprite(sp_im), m, opacity, pivot=pivot)
+                _paste(canvas, _post_fx_sprite(sp_im), m, opacity, pivot=pivot, occlusion_mask=occ_mask)
             elif typ == "vectorOverlay":
                 preset = layer.get("preset", "time_cover")
                 if preset == "time_cover":
@@ -468,11 +513,11 @@ class SceneRenderer:
                     cb = float(layer.get("clipBottom") or 0)
                     if cb > 0:
                         vis_h = int(im.size[1] * (1 - cb))
-                        crop = _post_fx_sprite(im.crop((0, 0, im.size[0], vis_h)))
+                        crop = _post_fx_sprite(im.crop((0, 0, im.size[0], vis_h)), allow_live_match=bool(layer.get("liveActionMatch")))
                         shift = _translate(0, -(im.size[1] - vis_h) / 2)
-                        _paste(canvas, crop, _mul(m, shift), opacity, pivot=pivot)
+                        _paste(canvas, crop, _mul(m, shift), opacity, pivot=pivot, occlusion_mask=occ_mask)
                     else:
-                        _paste(canvas, _post_fx_sprite(im), m, opacity, pivot=pivot)
+                        _paste(canvas, _post_fx_sprite(im, allow_live_match=bool(layer.get("liveActionMatch"))), m, opacity, pivot=pivot, occlusion_mask=occ_mask)
             elif typ == "video":
                 fp = _resolve_asset_path(self.root, sc["id"], layer.get("file", ""))
                 vfps = int(layer.get("videoFps") or sc.get("fps") or 24)
@@ -490,7 +535,7 @@ class SceneRenderer:
                     im = Image.open(vframes[f_idx]).convert("RGBA")
                     if (not is_realism) and (layer.get("photoFilter") == "spiderverse"):
                         im = apply_spiderverse_grade(im, halftone=0.20, grain=0.04, warm_boost=1.08)
-                    _paste(canvas, _post_fx_sprite(im), m, opacity, pivot=pivot)
+                    _paste(canvas, _post_fx_sprite(im), m, opacity, pivot=pivot, occlusion_mask=occ_mask)
             elif typ == "character":
                 clips = layer.get("actionClips") or []
                 active = next((c for c in clips if c["startMs"] <= t_layer <= c["endMs"]), clips[-1] if clips else None)
@@ -522,7 +567,7 @@ class SceneRenderer:
                 if im.size != (fw, fh):
                     im = im.resize((fw, fh), Image.Resampling.LANCZOS)
                 smear_vec = (18.0, -4.0) if (f.get("skipInterpAfter") and layer.get("autoSmear", True)) else None
-                _paste(canvas, _post_fx_sprite(im, smear_force=smear_vec), _mul(m, fm), opacity, pivot=pivot)
+                _paste(canvas, _post_fx_sprite(im, smear_force=smear_vec, allow_live_match=True), _mul(m, fm), opacity, pivot=pivot, occlusion_mask=occ_mask)
 
         # Ambient scene-level particles + post-composite Spider-Verse FX
         if fx.get("ambient"):
@@ -789,12 +834,77 @@ def render_transition_frame(
     return img_b
 
 
+def _render_frame_from_spans(
+    renderers: dict[str, SceneRenderer],
+    resolved_clips: list[dict],
+    clip_spans: list[tuple[int, int, int, dict]],
+    bridge_cache: dict[str, list[str]],
+    root: str,
+    fidx: int,
+    W: int,
+    H: int,
+    fps: int,
+    show_easter_eggs: bool,
+) -> bytes:
+    t_ms = (fidx * 1000.0) / fps
+    cur_span = clip_spans[-1]
+    for sp in clip_spans:
+        if t_ms < sp[2]:
+            cur_span = sp
+            break
+    idx, start_ms, _, cl = cur_span
+    local_ms = max(0.0, t_ms - start_ms)
+    trans = cl.get("transition", "cut") if idx > 0 else "cut"
+    max_trans = cl["durationMs"] * (0.75 if trans == "video-bridge" else 0.6)
+    trans_ms = 0 if trans == "cut" else min(max_trans, float(cl.get("transitionMs") or (1200 if trans == "video-bridge" else 420)))
+
+    cur_r = renderers[cl["sceneId"]]
+    if trans == "video-bridge" and trans_ms > 0 and cl.get("transitionVideo"):
+        bpath = _resolve_asset_path(root, cl["sceneId"], cl["transitionVideo"])
+        bframes = bridge_cache.get(bpath, [])
+        if bframes and local_ms < trans_ms:
+            u = max(0.0, min(1.0, local_ms / trans_ms))
+            b_idx = min(len(bframes) - 1, int(round(u * (len(bframes) - 1))))
+            frame_rgb = Image.open(bframes[b_idx]).convert("RGB")
+        else:
+            sc_dur = float(cur_r.sc.get("durationMs") or cl["durationMs"])
+            sample_t = max(0.0, local_ms - trans_ms)
+            if sc_dur > 0:
+                sample_t = min(sc_dur, sample_t)
+            frame_rgb = cur_r.render(sample_t, out_w=W, use_camera=True, show_easter_eggs=show_easter_eggs)
+    elif trans != "cut" and trans_ms > 0 and local_ms < trans_ms:
+        prev_cl = resolved_clips[idx - 1]
+        prev_r = renderers[prev_cl["sceneId"]]
+        prev_end_t = min(float(prev_cl["scene"].get("durationMs") or prev_cl["durationMs"]), float(prev_cl["durationMs"]))
+        img_a = prev_r.render(prev_end_t, out_w=W, use_camera=True, show_easter_eggs=show_easter_eggs)
+        img_b = cur_r.render(local_ms, out_w=W, use_camera=True, show_easter_eggs=show_easter_eggs)
+        frame_rgb = render_transition_frame(img_a, img_b, trans, local_ms / trans_ms, W, H)
+    else:
+        sc_dur = float(cur_r.sc.get("durationMs") or cl["durationMs"])
+        sample_t = min(sc_dur, local_ms) if sc_dur > 0 else local_ms
+        frame_rgb = cur_r.render(sample_t, out_w=W, use_camera=True, show_easter_eggs=show_easter_eggs)
+
+    if frame_rgb.size != (W, H):
+        frame_rgb = frame_rgb.resize((W, H), Image.Resampling.BILINEAR)
+    return frame_rgb.tobytes()
+
+
+def _render_film_chunk_worker(task: tuple) -> list[bytes]:
+    root, resolved_clips, clip_spans, bridge_cache, indices, W, H, fps, show_easter_eggs = task
+    renderers = {cl["sceneId"]: SceneRenderer(root, cl["scene"]) for cl in resolved_clips}
+    return [
+        _render_frame_from_spans(renderers, resolved_clips, clip_spans, bridge_cache, root, fidx, W, H, fps, show_easter_eggs)
+        for fidx in indices
+    ]
+
+
 def render_film_mp4(
     root: str,
     film: dict,
     out_mp4_path: str,
     scene_id: str | None = None,
     show_easter_eggs: bool = True,
+    workers: int | None = None,
 ) -> dict:
     """Deterministic 30 fps frame-by-frame render directly into FFmpeg H.264 MP4."""
     W = int(film.get("width") or 1080)
@@ -867,7 +977,7 @@ def render_film_mp4(
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
         assert proc.stdin is not None
 
-        # Precompute clip start times + any native video-bridge frame caches
+        # Precompute clip start times + pre-warm bridge and scene video caches in main process
         bridge_cache: dict[str, list[str]] = {}
         clip_spans = []
         acc = 0
@@ -876,52 +986,48 @@ def render_film_mp4(
                 bpath = _resolve_asset_path(root, cl["sceneId"], cl["transitionVideo"])
                 if bpath and bpath not in bridge_cache:
                     bridge_cache[bpath] = _extract_video_frames(root, bpath, fps=fps, out_w=W, out_h=H)
+            cur_r = renderers[cl["sceneId"]]
+            for l in cur_r.sc.get("layers") or []:
+                if l.get("type") == "video" and l.get("file"):
+                    fp = _resolve_asset_path(root, cl["sceneId"], l["file"])
+                    cur_r._video_frames(fp, fps=int(l.get("videoFps") or cur_r.sc.get("fps") or 24), out_w=int(l.get("targetW") or W), out_h=int(l.get("targetH") or H))
             clip_spans.append((idx, acc, acc + cl["durationMs"], cl))
             acc += cl["durationMs"]
 
-        for fidx in range(total_frames):
-            t_ms = (fidx * 1000.0) / fps
-            cur_span = clip_spans[-1]
-            for sp in clip_spans:
-                if t_ms < sp[2]:
-                    cur_span = sp
-                    break
-            idx, start_ms, _, cl = cur_span
-            local_ms = max(0.0, t_ms - start_ms)
-            trans = cl.get("transition", "cut") if idx > 0 else "cut"
-            max_trans = cl["durationMs"] * (0.75 if trans == "video-bridge" else 0.6)
-            trans_ms = 0 if trans == "cut" else min(max_trans, float(cl.get("transitionMs") or (1200 if trans == "video-bridge" else 420)))
+        n_workers = workers if workers is not None else min(4, max(1, (os.cpu_count() or 2) // 2))
+        use_parallel = (int(n_workers) > 1) and (total_frames >= 60)
 
-            cur_r = renderers[cl["sceneId"]]
-            if trans == "video-bridge" and trans_ms > 0 and cl.get("transitionVideo"):
-                bpath = _resolve_asset_path(root, cl["sceneId"], cl["transitionVideo"])
-                bframes = bridge_cache.get(bpath, [])
-                if bframes and local_ms < trans_ms:
-                    u = max(0.0, min(1.0, local_ms / trans_ms))
-                    b_idx = min(len(bframes) - 1, int(round(u * (len(bframes) - 1))))
-                    frame_rgb = Image.open(bframes[b_idx]).convert("RGB")
+        if use_parallel:
+            try:
+                can_spawn = bool(sys.argv and sys.argv[0] and os.path.exists(sys.argv[0]))
+                if os.name == "posix" and threading.active_count() == 1:
+                    mp_ctx = multiprocessing.get_context("fork")
+                elif can_spawn:
+                    mp_ctx = multiprocessing.get_context("spawn")
                 else:
-                    # Start receiving scene cleanly at t=0 right after the video bridge's last frame
-                    sc_dur = float(cur_r.sc.get("durationMs") or cl["durationMs"])
-                    sample_t = max(0.0, local_ms - trans_ms)
-                    if sc_dur > 0:
-                        sample_t = min(sc_dur, sample_t)
-                    frame_rgb = cur_r.render(sample_t, out_w=W, use_camera=True, show_easter_eggs=show_easter_eggs)
-            elif trans != "cut" and trans_ms > 0 and local_ms < trans_ms:
-                prev_cl = resolved_clips[idx - 1]
-                prev_r = renderers[prev_cl["sceneId"]]
-                prev_end_t = min(float(prev_cl["scene"].get("durationMs") or prev_cl["durationMs"]), float(prev_cl["durationMs"]))
-                img_a = prev_r.render(prev_end_t, out_w=W, use_camera=True, show_easter_eggs=show_easter_eggs)
-                img_b = cur_r.render(local_ms, out_w=W, use_camera=True, show_easter_eggs=show_easter_eggs)
-                frame_rgb = render_transition_frame(img_a, img_b, trans, local_ms / trans_ms, W, H)
-            else:
-                sc_dur = float(cur_r.sc.get("durationMs") or cl["durationMs"])
-                sample_t = min(sc_dur, local_ms) if sc_dur > 0 else local_ms
-                frame_rgb = cur_r.render(sample_t, out_w=W, use_camera=True, show_easter_eggs=show_easter_eggs)
+                    mp_ctx = None
+                if mp_ctx is None:
+                    use_parallel = False
+                else:
+                    chunk_size = max(16, math.ceil(total_frames / (int(n_workers) * 2)))
+                    chunks = [list(range(i, min(total_frames, i + chunk_size))) for i in range(0, total_frames, chunk_size)]
+                    tasks = [
+                        (root, resolved_clips, clip_spans, bridge_cache, ch, W, H, fps, show_easter_eggs)
+                        for ch in chunks
+                    ]
+                    with concurrent.futures.ProcessPoolExecutor(max_workers=int(n_workers), mp_context=mp_ctx) as pool:
+                        for frame_list in pool.map(_render_film_chunk_worker, tasks):
+                            for raw_bytes in frame_list:
+                                proc.stdin.write(raw_bytes)
+            except Exception:
+                use_parallel = False
 
-            if frame_rgb.size != (W, H):
-                frame_rgb = frame_rgb.resize((W, H), Image.Resampling.BILINEAR)
-            proc.stdin.write(frame_rgb.tobytes())
+        if not use_parallel:
+            for fidx in range(total_frames):
+                raw_bytes = _render_frame_from_spans(
+                    renderers, resolved_clips, clip_spans, bridge_cache, root, fidx, W, H, fps, show_easter_eggs
+                )
+                proc.stdin.write(raw_bytes)
 
         proc.stdin.close()
         stderr = proc.stderr.read().decode("utf-8", "ignore") if proc.stderr else ""

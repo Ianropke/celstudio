@@ -1,18 +1,13 @@
 #!/usr/bin/env python3
-"""CelStudio MCP Server v8.0 — lokal Model Context Protocol-server (JSON-RPC 2.0 over stdio).
+"""CelStudio MCP Server v8.1 — lokal Model Context Protocol-server (JSON-RPC 2.0 over stdio).
 
 Ingen eksterne MCP-pakker kræves: ren Python 3 stdlib + CelStudios egen Pillow/NumPy/FFmpeg-motor.
-Kør med:
-  ~/CelStudio/.venv/bin/python ~/CelStudio/mcp_server.py
-
-Giver AI-assistenter fulde værktøjer til at bygge ægte 2D-animation lokalt:
-  - scener, multiplane lag (image/video/character/particles/mouth/bubble/vectorOverlay)
-  - keyframes m. easing-kurver (backOut/overshoot/elasticOut/cubic-bezier) & arcs (arc/arcX)
-  - line boil, breathing, fodlåsning, motion blur, kontaktskygger, multiplane DOF, handheld drift & global filmGrade
-  - leddelte 2D puppet rigs (pivots + parent chains)
-  - multi-track lyd, procedurel SFX & J/L-cuts
-  - lokal lip-sync (Rhubarb / NumPy spectral visemes), RIFE 2x/4x & Chroma-key Action Importer
-  - scene-til-scene anker-udtræk med lys/farveprofil & direkte MP4-eksport
+Giver AI-assistenter fulde agent-first værktøjer til at:
+  - animere ægte lokal 2D-animation (easing, arcs, line boil, breathing, fodlåsning, motion blur, blink, acting presets)
+  - integrere animation med real-life fotos & video (live-action lysmatch, 2D punkt-tracker, occlusion mattes)
+  - autodetektere karakter-landmarks (øjne, mund, skuldre, hænder, fødder)
+  - mixe multi-track lyd, procedurel SFX, J/L-cuts & lokal lip-sync
+  - validere QA (Safe Zones, læsehastighed, ansigtsoverlap) & rendere multi-core H.264 MP4
 """
 
 import base64
@@ -24,10 +19,17 @@ import sys
 ROOT = os.path.abspath(os.environ.get("CELSTUDIO_ROOT") or os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-from engine.agent_tools import build_puppet_rig, extract_scene_anchor, import_chroma_action
+from engine.acting import ACTING_PRESETS, apply_acting_preset
+from engine.agent_tools import (
+    build_puppet_rig,
+    extract_scene_anchor,
+    import_chroma_action,
+    validate_scene_qa,
+)
 from engine.analysis import apply_timing_preset, compute_gap_scores
 from engine.interpolator import ensure_action_smooth_rife
 from engine.lipsync import analyze_lipsync
+from engine.mixed_media import track_video_point
 from engine.preview import (
     action_contact_sheet,
     film_contact_sheet,
@@ -36,6 +38,7 @@ from engine.preview import (
     scene_contact_sheet,
     to_png_bytes,
 )
+from engine.rig_landmarks import detect_character_anchors, resolve_layer_anchor_world
 
 ASPECT_PRESETS = {
     "9:16": (1080, 1920),
@@ -43,18 +46,6 @@ ASPECT_PRESETS = {
     "1:1": (1080, 1080),
     "16:9": (1280, 720),
 }
-
-EASE_TYPES = [
-    "linear", "easeIn", "easeOut", "easeInOut",
-    "backOut", "overshoot", "backIn", "backInOut",
-    "elasticOut", "bounceOut", "cubic-bezier",
-]
-
-TRANSITION_TYPES = [
-    "cut", "fade", "fadeBlack", "wipeLeft", "iris",
-    "whip-pan", "object-drop-cut", "smoke-wipe", "snap-zoom",
-    "beat-flash", "comic-slash", "video-bridge",
-]
 
 
 def _slug(s: str) -> str:
@@ -325,6 +316,7 @@ def tool_add_layer(args: dict) -> dict:
         "playbackRate", "loop", "videoFps", "targetW", "targetH", "lineBoil", "breathing",
         "contactShadow", "footLock", "motionBlur", "bob", "parent", "config", "preset",
         "role", "loopPhaseOffset", "flipX", "cues", "mouthSize", "visemeFiles",
+        "liveActionMatch", "occlusionMask", "eyeWidth", "intervalMs", "skinColor", "closedFile", "defaultFile",
     ):
         if args.get(opt) is not None:
             layer[opt] = args[opt]
@@ -351,6 +343,7 @@ def tool_update_layer(args: dict) -> dict:
         "bubbleStyle", "tailDir", "fontSize", "popAnim", "parent", "bob",
         "pivotX", "pivotY", "lineBoil", "breathing", "contactShadow",
         "footLock", "motionBlur", "steppedFps", "role", "loopPhaseOffset", "photoFilter",
+        "liveActionMatch", "occlusionMask",
     )
     for k in allowed:
         if k in args:
@@ -366,7 +359,7 @@ def tool_update_scene_fx(args: dict) -> dict:
     if args.get("sfx") is not None:
         sc["sfx"] = args["sfx"]
     fx = sc.setdefault("fx", {})
-    for k in ("dof", "handheld", "ambient", "filmGrade", "shakeHits", "cmykHitMs", "beatHitMs", "speedLines", "bassPulse"):
+    for k in ("dof", "handheld", "ambient", "filmGrade", "liveActionMatch", "shakeHits", "cmykHitMs", "beatHitMs", "speedLines", "bassPulse"):
         if k in args:
             fx[k] = args[k]
     _write_json(p, sc)
@@ -383,6 +376,96 @@ def tool_build_puppet_rig(args: dict) -> dict:
         args["parts"],
     )
     return _text_res(res)
+
+
+def tool_detect_character_anchors(args: dict) -> dict:
+    ip = args.get("imagePath")
+    if ip:
+        if not os.path.isabs(ip):
+            ip = _safe(".", ip)
+    else:
+        cid, aid = _slug(args["charId"]), _slug(args.get("actionId") or "idle")
+        fdir = _safe("library", cid, "actions", aid, "frames")
+        files = sorted(f for f in os.listdir(fdir) if f.endswith(".png"))
+        if not files:
+            raise ValueError(f"Ingen frames i {cid}/{aid}")
+        ip = os.path.join(fdir, files[0])
+    return _text_res(detect_character_anchors(ip))
+
+
+def tool_apply_acting_preset(args: dict) -> dict:
+    res = apply_acting_preset(
+        ROOT,
+        _slug(args["sceneId"]),
+        args["layerId"],
+        args["preset"],
+        start_ms=float(args.get("startMs", 0.0)),
+        duration_ms=float(args.get("durationMs", 1600.0)),
+        opts=args.get("opts") or {},
+    )
+    return _text_res(res)
+
+
+def tool_add_eye_blink(args: dict) -> dict:
+    p, sc = _load_scene(args["sceneId"])
+    pid = args["parentLayerId"]
+    t_in = float(args.get("inMs") or 0.0)
+    pt = resolve_layer_anchor_world(ROOT, sc, pid, "eyes", t_in)
+    if not pt:
+        pt = (float(args.get("x", 540)), float(args.get("y", 700)))
+    lid = _slug(args.get("layerId") or f"{pid}_eyeblink")
+    layer = {
+        "id": lid,
+        "name": args.get("name") or f"Eye Blink ({pid})",
+        "type": "eyeBlink",
+        "eyeWidth": int(args.get("eyeWidth") or 92),
+        "intervalMs": float(args.get("intervalMs") or 3200.0),
+        "skinColor": str(args.get("skinColor") or "#E6B998"),
+        "closedFile": args.get("closedFile"),
+        "parallax": float(args.get("parallax", 1.0)),
+        "visible": True,
+        "inMs": round(t_in),
+        "outMs": args.get("outMs"),
+        "parent": {"layerId": pid, "startMs": round(t_in)},
+        "keyframes": [{"t": round(t_in), "x": pt[0], "y": pt[1], "scale": float(args.get("scale", 1.0))}],
+    }
+    sc["layers"] = [l for l in sc.get("layers", []) if l.get("id") != lid]
+    sc["layers"].append(layer)
+    _write_json(p, sc)
+    return _text_res({"sceneId": sc["id"], "layerId": lid, "snappedTo": pt})
+
+
+def tool_track_video_point(args: dict) -> dict:
+    vp = args["videoPath"]
+    if not os.path.isabs(vp):
+        vp = _safe(".", vp)
+    res = track_video_point(
+        vp,
+        float(args["xNorm"]),
+        float(args["yNorm"]),
+        target_w=int(args.get("targetW", 1080)),
+        target_h=int(args.get("targetH", 1920)),
+        fps=int(args.get("fps", 15)),
+        max_frames=int(args.get("maxFrames", 150)),
+    )
+    if args.get("sceneId") and args.get("layerId"):
+        p, sc = _load_scene(args["sceneId"])
+        layer = next((l for l in sc.get("layers", []) if l.get("id") == args["layerId"]), None)
+        if not layer:
+            raise ValueError(f"Laget '{args['layerId']}' findes ikke i '{sc['id']}'")
+        ox, oy = float(args.get("offsetX", 0.0)), float(args.get("offsetY", 0.0))
+        t_off = int(args.get("inMs") or 0)
+        layer["keyframes"] = [
+            {"t": kf["t"] + t_off, "x": round(kf["x"] + ox, 1), "y": round(kf["y"] + oy, 1), "scale": float(args.get("scale", 1.0)), "ease": "linear"}
+            for kf in res["keyframes"]
+        ]
+        _write_json(p, sc)
+        res["appliedToLayer"] = args["layerId"]
+    return _text_res(res)
+
+
+def tool_validate_scene_qa(args: dict) -> dict:
+    return _text_res(validate_scene_qa(ROOT, _slug(args["sceneId"])))
 
 
 def tool_import_chroma_action(args: dict) -> dict:
@@ -419,25 +502,36 @@ def tool_generate_lipsync_layer(args: dict) -> dict:
         ap = os.path.join(ROOT, ap)
     res = analyze_lipsync(ap, fps=int(args.get("fps", 24)))
     lid = _slug(args.get("layerId") or "mouth_sync")
+    t_in = int(args.get("inMs") or 0)
+
+    x_val, y_val = args.get("x"), args.get("y")
+    if (x_val is None or y_val is None) and args.get("parentLayerId"):
+        snapped = resolve_layer_anchor_world(ROOT, sc, args["parentLayerId"], "mouth", t_in)
+        if snapped:
+            x_val = snapped[0] if x_val is None else x_val
+            y_val = snapped[1] if y_val is None else y_val
+    x_val = float(x_val if x_val is not None else 540)
+    y_val = float(y_val if y_val is not None else 720)
+
     layer = {
         "id": lid,
         "name": args.get("name") or f"Mouth LipSync ({res['engine']})",
         "type": "mouth",
         "cues": res["cues"],
-        "mouthSize": int(args.get("mouthSize", 120)),
+        "mouthSize": int(args.get("mouthSize", 80)),
         "visemeFiles": args.get("visemeFiles") or {},
         "parallax": float(args.get("parallax", 1.0)),
         "visible": True,
-        "inMs": int(args.get("inMs") or 0),
+        "inMs": t_in,
         "outMs": args.get("outMs"),
-        "keyframes": [{"t": int(args.get("inMs") or 0), "x": float(args.get("x", 540)), "y": float(args.get("y", 720)), "scale": float(args.get("scale", 1.0)), "rot": 0}],
+        "keyframes": [{"t": t_in, "x": x_val, "y": y_val, "scale": float(args.get("scale", 1.0)), "rot": 0}],
     }
     if args.get("parentLayerId"):
-        layer["parent"] = {"layerId": args["parentLayerId"], "startMs": int(args.get("inMs") or 0)}
+        layer["parent"] = {"layerId": args["parentLayerId"], "startMs": t_in}
     sc["layers"] = [l for l in sc.get("layers", []) if l.get("id") != lid]
     sc["layers"].append(layer)
     _write_json(p, sc)
-    return _text_res({"sceneId": sc["id"], "layerId": lid, "engine": res["engine"], "cues": len(res["cues"]), "durationMs": res["durationMs"]})
+    return _text_res({"sceneId": sc["id"], "layerId": lid, "snappedPos": [x_val, y_val], "engine": res["engine"], "cues": len(res["cues"]), "durationMs": res["durationMs"]})
 
 
 def tool_get_gap_report(args: dict) -> dict:
@@ -532,6 +626,7 @@ def tool_render_film_mp4(args: dict) -> dict:
         out_p,
         scene_id=args.get("sceneId"),
         show_easter_eggs=bool(args.get("showEasterEggs", True)),
+        workers=args.get("workers"),
     )
     return _text_res(res)
 
@@ -573,7 +668,7 @@ def tool_render_action_contact_sheet(args: dict) -> dict:
     return _img_res(img, f"Frame-kontaktark for {cid}/{aid} ({img.size[0]}×{img.size[1]} px)")
 
 
-# ---------- MCP værktøjs-katalog (24 tools) ----------
+# ---------- MCP værktøjs-katalog (29 tools) ----------
 TOOLS = [
     ("list_project", "Vis oversigt over alle karakterer, handlinger, scener og film i CelStudio.",
      {"type": "object", "properties": {}}, tool_list_project),
@@ -605,18 +700,19 @@ TOOLS = [
          "x": {"type": "number"}, "y": {"type": "number"}, "fontSize": {"type": "integer"},
          "inMs": {"type": "number"}, "outMs": {"type": "number"}, "eyebrow": {"type": "string"},
          "parentLayerId": {"type": "string"}, "popAnim": {"type": "boolean"}, "lineBoil": {"type": ["boolean", "object"]}}}, tool_add_bubble),
-    ("add_layer", "Tilføj vilkårligt lag (image, video, character, particles, mouth, vectorOverlay).",
+    ("add_layer", "Tilføj lag (image, video, character, particles, mouth, eyeBlink, expression, vectorOverlay).",
      {"type": "object", "required": ["sceneId", "type"], "properties": {
-         "sceneId": {"type": "string"}, "type": {"type": "string", "enum": ["image", "video", "character", "particles", "mouth", "vectorOverlay"]},
+         "sceneId": {"type": "string"}, "type": {"type": "string", "enum": ["image", "video", "character", "particles", "mouth", "eyeBlink", "expression", "vectorOverlay"]},
          "layerId": {"type": "string"}, "name": {"type": "string"}, "file": {"type": "string"},
          "charId": {"type": "string"}, "actionClips": {"type": "array"}, "config": {"type": "object"},
          "x": {"type": "number"}, "y": {"type": "number"}, "scale": {"type": "number"},
          "pivotX": {"type": "number"}, "pivotY": {"type": "number"}, "parallax": {"type": "number"},
+         "liveActionMatch": {"type": ["boolean", "object"]}, "occlusionMask": {"type": "string"},
          "inMs": {"type": "number"}, "outMs": {"type": "number"}}}, tool_add_layer),
     ("delete_layer", "Fjern et lag fra en scene.",
      {"type": "object", "required": ["sceneId", "layerId"], "properties": {
          "sceneId": {"type": "string"}, "layerId": {"type": "string"}}}, tool_delete_layer),
-    ("update_layer", "Opdatér pivot, lineBoil, breathing, contactShadow, footLock, motionBlur, parenting, bob m.m.",
+    ("update_layer", "Opdatér pivot, lineBoil, breathing, contactShadow, liveActionMatch, occlusionMask, footLock, motionBlur m.m.",
      {"type": "object", "required": ["sceneId", "layerId"], "properties": {
          "sceneId": {"type": "string"}, "layerId": {"type": "string"},
          "visible": {"type": "boolean"}, "opacity": {"type": "number"},
@@ -625,18 +721,41 @@ TOOLS = [
          "pivotX": {"type": "number"}, "pivotY": {"type": "number"},
          "lineBoil": {"type": ["boolean", "object", "null"]}, "breathing": {"type": ["boolean", "object", "null"]},
          "contactShadow": {"type": ["boolean", "object", "null"]}, "footLock": {"type": ["object", "null"]},
-         "motionBlur": {"type": ["boolean", "object", "null"]}, "parent": {"type": ["object", "null"]}, "bob": {"type": "object"}}}, tool_update_layer),
-    ("update_scene_fx", "Konfigurér Multiplane DOF, handheld kameradrift, ambient partikler, global filmGrade og scene-SFX.",
+         "motionBlur": {"type": ["boolean", "object", "null"]}, "liveActionMatch": {"type": ["boolean", "object", "null"]},
+         "occlusionMask": {"type": ["string", "null"]}, "parent": {"type": ["object", "null"]}, "bob": {"type": "object"}}}, tool_update_layer),
+    ("update_scene_fx", "Konfigurér Multiplane DOF, liveActionMatch, handheld kameradrift, ambient partikler, filmGrade og scene-SFX.",
      {"type": "object", "required": ["sceneId"], "properties": {
          "sceneId": {"type": "string"}, "styleMode": {"type": "string"},
          "dof": {"type": ["object", "null"]}, "handheld": {"type": ["boolean", "object", "null"]},
          "ambient": {"type": ["object", "null"]}, "filmGrade": {"type": ["boolean", "object", "null"]},
+         "liveActionMatch": {"type": ["boolean", "object", "null"]},
          "sfx": {"type": "array"}, "speedLines": {"type": "number"}}}, tool_update_scene_fx),
     ("build_puppet_rig", "Byg et leddelt 2D puppet-rig med pivots, parent-kæde, kontaktskygge og vejrtrækning.",
      {"type": "object", "required": ["sceneId", "rigId", "parts"], "properties": {
          "sceneId": {"type": "string"}, "rigId": {"type": "string"},
          "baseX": {"type": "number"}, "baseY": {"type": "number"},
          "parts": {"type": "array"}}}, tool_build_puppet_rig),
+    ("detect_character_anchors", "Autodetektér head, eyes, mouth, shoulders, hands, feet og groundY på en karakter-PNG.",
+     {"type": "object", "properties": {
+         "imagePath": {"type": "string"}, "charId": {"type": "string"}, "actionId": {"type": "string"}}}, tool_detect_character_anchors),
+    ("apply_acting_preset", f"Anvend 1-kalds skuespil-preset på et lag: {', '.join(ACTING_PRESETS)}.",
+     {"type": "object", "required": ["sceneId", "layerId", "preset"], "properties": {
+         "sceneId": {"type": "string"}, "layerId": {"type": "string"},
+         "preset": {"type": "string", "enum": list(ACTING_PRESETS)},
+         "startMs": {"type": "number"}, "durationMs": {"type": "number"}, "opts": {"type": "object"}}}, tool_apply_acting_preset),
+    ("add_eye_blink", "Tilføj organisk øjenblink-lag automatisk snappet til karakterens eyes-landmark.",
+     {"type": "object", "required": ["sceneId", "parentLayerId"], "properties": {
+         "sceneId": {"type": "string"}, "parentLayerId": {"type": "string"}, "layerId": {"type": "string"},
+         "eyeWidth": {"type": "integer"}, "intervalMs": {"type": "number"}, "skinColor": {"type": "string"},
+         "inMs": {"type": "number"}, "outMs": {"type": "number"}}}, tool_add_eye_blink),
+    ("track_video_point", "Track et objekt i real-life video (NCC 2D-tracker) og generér/tilknyt keyframes.",
+     {"type": "object", "required": ["videoPath", "xNorm", "yNorm"], "properties": {
+         "videoPath": {"type": "string"}, "xNorm": {"type": "number"}, "yNorm": {"type": "number"},
+         "sceneId": {"type": "string"}, "layerId": {"type": "string"},
+         "targetW": {"type": "integer"}, "targetH": {"type": "integer"}, "fps": {"type": "integer"},
+         "offsetX": {"type": "number"}, "offsetY": {"type": "number"}, "inMs": {"type": "number"}}}, tool_track_video_point),
+    ("validate_scene_qa", "Kør pre-render QA-kontrol: Instagram Safe Zones, læsehastighed, ansigtsoverlap og manglende filer.",
+     {"type": "object", "required": ["sceneId"], "properties": {"sceneId": {"type": "string"}}}, tool_validate_scene_qa),
     ("import_chroma_action", "Udtræk frames fra video og frilæg chroma-baggrund (green/blue/white) til lokal CelStudio action.",
      {"type": "object", "required": ["videoPath", "charId", "actionId"], "properties": {
          "videoPath": {"type": "string"}, "charId": {"type": "string"}, "actionId": {"type": "string"},
@@ -646,7 +765,7 @@ TOOLS = [
      {"type": "object", "required": ["sceneId"], "properties": {
          "sceneId": {"type": "string"}, "at": {"type": ["string", "number"]},
          "outPath": {"type": "string"}, "width": {"type": "integer"}}}, tool_extract_scene_anchor),
-    ("generate_lipsync_layer", "Analysér lokal tale-lyd og opret/opdatér automatisk lip-sync mouth-lag i en scene.",
+    ("generate_lipsync_layer", "Analysér tale-lyd og opret automatisk lip-sync mouth-lag (auto-snapper til mouth-landmark).",
      {"type": "object", "required": ["sceneId", "audioPath"], "properties": {
          "sceneId": {"type": "string"}, "audioPath": {"type": "string"}, "layerId": {"type": "string"},
          "x": {"type": "number"}, "y": {"type": "number"}, "mouthSize": {"type": "integer"},
@@ -669,10 +788,11 @@ TOOLS = [
     ("update_film_audio_sfx", "Opdatér hovedmusik og film-omspændende SFX-spor (preset eller lydfil) i en film.",
      {"type": "object", "required": ["filmId"], "properties": {
          "filmId": {"type": "string"}, "audio": {"type": "object"}, "sfxTracks": {"type": "array"}}}, tool_update_film_audio_sfx),
-    ("render_film_mp4", "Eksportér hel film eller enkelt scene som deterministisk H.264 MP4 inkl. multi-track lyd.",
+    ("render_film_mp4", "Eksportér hel film eller enkelt scene som multi-core H.264 MP4 inkl. multi-track lyd.",
      {"type": "object", "required": ["filmId"], "properties": {
          "filmId": {"type": "string"}, "sceneId": {"type": "string"},
-         "outPath": {"type": "string"}, "showEasterEggs": {"type": "boolean"}}}, tool_render_film_mp4),
+         "outPath": {"type": "string"}, "showEasterEggs": {"type": "boolean"},
+         "workers": {"type": "integer"}}}, tool_render_film_mp4),
     ("render_scene_preview", "Render et stillbillede af en scene ved tidspunkt tMs (returnerer PNG-billede).",
      {"type": "object", "required": ["sceneId"], "properties": {
          "sceneId": {"type": "string"}, "tMs": {"type": "number"}, "width": {"type": "integer"}}}, tool_render_scene_preview),
@@ -714,7 +834,7 @@ def handle_request(req: dict) -> dict | None:
             "result": {
                 "protocolVersion": proto,
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "celstudio", "version": "8.0.0"},
+                "serverInfo": {"name": "celstudio", "version": "8.1.0"},
             },
         }
     if method == "tools/list":

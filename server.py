@@ -81,9 +81,12 @@ from engine.preview import (
     scene_contact_sheet,
     to_png_bytes,
 )
-from engine.agent_tools import build_puppet_rig, extract_scene_anchor, import_chroma_action
+from engine.acting import apply_acting_preset
+from engine.agent_tools import build_puppet_rig, extract_scene_anchor, import_chroma_action, validate_scene_qa
 from engine.beats import analyze_audio_beats
 from engine.lipsync import analyze_lipsync
+from engine.mixed_media import track_video_point
+from engine.rig_landmarks import detect_character_anchors
 
 
 def compute_watch_stamp() -> str:
@@ -679,54 +682,18 @@ class CelStudioHandler(BaseHTTPRequestHandler):
                 self.wfile.write(data)
                 return
 
+            # GET /api/scenes/<sid>/qa — Pre-render scene QA audit (Safe zones, reading speed, overlap)
+            m = re.match(r"^/api/scenes/([^/]+)/qa$", path)
+            if m:
+                sid = slugify(m.group(1))
+                return self._send_json(validate_scene_qa(ROOT, sid))
+
             # Static files
             rel = "index.html" if path in ("/", "") else path.lstrip("/")
             fpath = safe_join(STATIC_DIR, rel)
             if os.path.isfile(fpath):
                 ctype, _ = mimetypes.guess_type(fpath)
                 return self._send_bytes(open(fpath, "rb").read(), ctype or "application/octet-stream")
-            # POST /api/tools/import-chroma — Chroma-key extract video into local character action
-            if path == "/api/tools/import-chroma":
-                if not has_ffmpeg():
-                    return self._send_json({"error": "ffmpeg mangler på din Mac"}, 400)
-                vp = body.get("videoPath", "")
-                if not os.path.isabs(vp):
-                    vp = safe_join(ROOT, vp)
-                res = import_chroma_action(
-                    ROOT, vp, slugify(body["charId"]), slugify(body["actionId"]),
-                    fps=int(body.get("fps", 24)),
-                    chroma_color=body.get("chromaColor", "green"),
-                    despill=bool(body.get("despill", True)),
-                )
-                return self._send_json(res)
-
-            # POST /api/tools/extract-anchor — Scene N -> N+1 continuity anchor + lighting profile
-            if path == "/api/tools/extract-anchor":
-                res = extract_scene_anchor(
-                    ROOT, slugify(body["sceneId"]),
-                    at=body.get("at", "end"),
-                    out_path=body.get("outPath"),
-                    width=body.get("width"),
-                )
-                return self._send_json(res)
-
-            # POST /api/tools/lipsync — Analyze local speech audio & attach mouth layer
-            if path == "/api/tools/lipsync":
-                ap = body.get("audioPath", "")
-                if not os.path.isabs(ap):
-                    ap = safe_join(ROOT, ap)
-                res = analyze_lipsync(ap, fps=int(body.get("fps", 24)))
-                return self._send_json({"ok": True, **res})
-
-            # POST /api/tools/puppet-rig — Build articulated 2D cutout puppet hierarchy
-            if path == "/api/tools/puppet-rig":
-                res = build_puppet_rig(
-                    ROOT, slugify(body["sceneId"]), slugify(body.get("rigId") or "puppet"),
-                    float(body.get("baseX", 540)), float(body.get("baseY", 1200)),
-                    body.get("parts") or [],
-                )
-                return self._send_json(res)
-
             return self._send_json({"error": "Not found"}, 404)
 
         except Exception as exc:
@@ -1381,6 +1348,38 @@ class CelStudioHandler(BaseHTTPRequestHandler):
                 )
                 return self._send_json(res)
 
+            # POST /api/tools/detect-anchors — Auto-detect anatomical character landmarks
+            if path == "/api/tools/detect-anchors":
+                ip = body.get("imagePath", "")
+                if ip and not os.path.isabs(ip):
+                    ip = safe_join(ROOT, ip)
+                return self._send_json(detect_character_anchors(ip))
+
+            # POST /api/tools/acting-preset — One-call choreography preset on a layer
+            if path == "/api/tools/acting-preset":
+                res = apply_acting_preset(
+                    ROOT, slugify(body["sceneId"]), body["layerId"], body["preset"],
+                    start_ms=float(body.get("startMs", 0.0)),
+                    duration_ms=float(body.get("durationMs", 1600.0)),
+                    opts=body.get("opts") or {},
+                )
+                return self._send_json(res)
+
+            # POST /api/tools/track-video — 2D NCC point tracking across real-life video
+            if path == "/api/tools/track-video":
+                if not has_ffmpeg():
+                    return self._send_json({"error": "ffmpeg mangler på din Mac"}, 400)
+                vp = body.get("videoPath", "")
+                if not os.path.isabs(vp):
+                    vp = safe_join(ROOT, vp)
+                res = track_video_point(
+                    vp, float(body["xNorm"]), float(body["yNorm"]),
+                    target_w=int(body.get("targetW", 1080)),
+                    target_h=int(body.get("targetH", 1920)),
+                    fps=int(body.get("fps", 15)),
+                )
+                return self._send_json(res)
+
             return self._send_json({"error": "Not found"}, 404)
         except Exception as exc:
             return self._send_json({"error": str(exc)}, 500)
@@ -1466,48 +1465,6 @@ class CelStudioHandler(BaseHTTPRequestHandler):
                         cur[key] = body[key]
                 write_json(fjson, cur)
                 return self._send_json({"ok": True, "film": cur})
-
-            # POST /api/tools/import-chroma — Chroma-key extract video into local character action
-            if path == "/api/tools/import-chroma":
-                if not has_ffmpeg():
-                    return self._send_json({"error": "ffmpeg mangler på din Mac"}, 400)
-                vp = body.get("videoPath", "")
-                if not os.path.isabs(vp):
-                    vp = safe_join(ROOT, vp)
-                res = import_chroma_action(
-                    ROOT, vp, slugify(body["charId"]), slugify(body["actionId"]),
-                    fps=int(body.get("fps", 24)),
-                    chroma_color=body.get("chromaColor", "green"),
-                    despill=bool(body.get("despill", True)),
-                )
-                return self._send_json(res)
-
-            # POST /api/tools/extract-anchor — Scene N -> N+1 continuity anchor + lighting profile
-            if path == "/api/tools/extract-anchor":
-                res = extract_scene_anchor(
-                    ROOT, slugify(body["sceneId"]),
-                    at=body.get("at", "end"),
-                    out_path=body.get("outPath"),
-                    width=body.get("width"),
-                )
-                return self._send_json(res)
-
-            # POST /api/tools/lipsync — Analyze local speech audio & attach mouth layer
-            if path == "/api/tools/lipsync":
-                ap = body.get("audioPath", "")
-                if not os.path.isabs(ap):
-                    ap = safe_join(ROOT, ap)
-                res = analyze_lipsync(ap, fps=int(body.get("fps", 24)))
-                return self._send_json({"ok": True, **res})
-
-            # POST /api/tools/puppet-rig — Build articulated 2D cutout puppet hierarchy
-            if path == "/api/tools/puppet-rig":
-                res = build_puppet_rig(
-                    ROOT, slugify(body["sceneId"]), slugify(body.get("rigId") or "puppet"),
-                    float(body.get("baseX", 540)), float(body.get("baseY", 1200)),
-                    body.get("parts") or [],
-                )
-                return self._send_json(res)
 
             return self._send_json({"error": "Not found"}, 404)
         except Exception as exc:

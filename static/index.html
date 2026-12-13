@@ -792,6 +792,34 @@
                   <input id="sSpeedLines" type="range" min="0" max="1" step="0.05" value="0" style="accent-color:var(--accent);" />
                 </div>
               </div>
+              <div style="display:flex;flex-wrap:wrap;gap:10px;padding-top:6px;border-top:1px solid var(--border);">
+                <label class="toggle-inline"><input id="sFxHandheld" type="checkbox" /> Handheld Drift</label>
+                <label class="toggle-inline"><input id="sFxDof" type="checkbox" /> Multiplane DOF</label>
+                <label class="toggle-inline"><input id="sFxLiveMatch" type="checkbox" /> Live-Action Light Match</label>
+              </div>
+              <div class="grid-2">
+                <div class="field">
+                  <label>Ambient Particles</label>
+                  <select id="sFxAmbient" class="select">
+                    <option value="">None</option>
+                    <option value="dust">✨ Dust Motes</option>
+                    <option value="steam">☕ Steam</option>
+                    <option value="embers">🔥 Embers</option>
+                    <option value="rain">🌧 Rain</option>
+                    <option value="snow">❄ Snow</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label>Global Film Grade</label>
+                  <select id="sFxGrade" class="select">
+                    <option value="">None</option>
+                    <option value="sunlit_comic">☀ Sunlit Comic</option>
+                    <option value="warm_cinema">🎞 Warm Cinema</option>
+                    <option value="nordic_noir">🌑 Nordic Noir</option>
+                    <option value="vintage_16mm">📽 Vintage 16mm</option>
+                  </select>
+                </div>
+              </div>
             </div>
           </div>
 

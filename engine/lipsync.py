@@ -132,3 +132,50 @@ def draw_vector_mouth(viseme: str, size: int = 120, ink: str = "#141418") -> Ima
         d.chord((cx - rx * 0.72, cy + ry * 0.05, cx + rx * 0.72, cy + ry * 0.95), 180, 360, fill="#FF6B7A")
 
     return img
+
+
+def is_blinking_at(
+    t_ms: float,
+    interval_ms: float = 3400.0,
+    blink_dur_ms: float = 135.0,
+    seed: int = 7,
+) -> float:
+    """Return smooth closedness in [0.0, 1.0] for an organic jittered eye-blink cycle."""
+    t_ms = float(t_ms)
+    if t_ms < 180.0:
+        return 0.0
+    interval_ms = max(900.0, float(interval_ms))
+    blink_dur_ms = max(60.0, min(400.0, float(blink_dur_ms)))
+    cycle_idx = int(math.floor(t_ms / interval_ms))
+    # Deterministic organic jitter per cycle so blinks feel natural rather than metronomic
+    jitter = ((math.sin((cycle_idx + 1) * 12.9898 + seed * 78.233) * 0.5 + 0.5) * 0.45 + 0.25) * interval_ms
+    blink_start = cycle_idx * interval_ms + jitter
+    dt = t_ms - blink_start
+    if 0.0 <= dt <= blink_dur_ms:
+        return math.sin(math.pi * (dt / blink_dur_ms))
+    return 0.0
+
+
+def draw_vector_blink(
+    closed_amt: float,
+    width: int = 120,
+    skin_color: str = "#E6B998",
+    ink: str = "#141418",
+) -> Image.Image:
+    """Render crisp closed comic eyelids centered at anchor while closed_amt > 0.15."""
+    w = max(32, int(width))
+    h = max(16, int(round(w * 0.34)))
+    img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    if closed_amt <= 0.15:
+        return img
+
+    d = ImageDraw.Draw(img)
+    cy = h * 0.55
+    eye_w = w * 0.27
+    eye_h = max(3.0, h * 0.30 * closed_amt)
+    lw = max(2, int(round(w * 0.032)))
+    for cx in (w * 0.27, w * 0.73):
+        d.ellipse((cx - eye_w * 0.55, cy - eye_h * 0.8, cx + eye_w * 0.55, cy + eye_h * 0.7), fill=skin_color)
+        d.arc((cx - eye_w * 0.52, cy - eye_h * 0.4, cx + eye_w * 0.52, cy + eye_h * 0.8), 10, 170, fill=ink, width=lw)
+    return img
+

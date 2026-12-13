@@ -8,7 +8,9 @@ from collections import Counter, deque
 import numpy as np
 from PIL import Image
 
-from engine.preview import SceneRenderer
+from engine.motion import eval_keyframes_v8
+from engine.preview import SceneRenderer, _resolve_asset_path
+from engine.rig_landmarks import resolve_layer_anchor_world
 
 
 def _key_chroma_frame(im: Image.Image, chroma_color: str = "green", despill: bool = True) -> Image.Image:
@@ -296,3 +298,95 @@ def build_puppet_rig(
         json.dump(sc, f, indent=2, ensure_ascii=False)
 
     return {"ok": True, "sceneId": scene_id, "rigId": rig_id, "layersCreated": created_ids}
+
+
+def validate_scene_qa(root: str, scene_id: str) -> dict:
+    """Pre-render scene QA audit: Instagram Safe Zones, reading speed, face overlap, missing assets & motion blur."""
+    sp = os.path.join(root, "scenes", scene_id, "scene.json")
+    if not os.path.exists(sp):
+        raise FileNotFoundError(f"Scene not found: {scene_id}")
+    sc = json.load(open(sp, encoding="utf-8"))
+    W = int(sc.get("width") or 1080)
+    H = int(sc.get("height") or 1920)
+    dur = float(sc.get("durationMs") or 5000)
+    aspect = sc.get("aspect") or ("9:16" if W < H else "16:9")
+
+    issues: list[dict] = []
+    layers = sc.get("layers") or []
+
+    # Collect character head boxes to detect dialogue bubble overlap
+    head_pts: list[tuple[str, float, float]] = []
+    for l in layers:
+        if l.get("visible") is False or l.get("type") not in ("character", "image"):
+            continue
+        lid = l.get("id", "")
+        if l.get("type") == "character" or "hero" in lid or "rig" in lid or "ian" in lid:
+            pt = resolve_layer_anchor_world(root, sc, lid, "head", float(l.get("inMs") or 0.0))
+            if pt:
+                head_pts.append((lid, pt[0], pt[1]))
+
+    for l in layers:
+        if l.get("visible") is False:
+            continue
+        lid = l.get("id", "?")
+        typ = l.get("type")
+
+        # 1. Missing assets check
+        if typ in ("image", "video") and l.get("file"):
+            fp = _resolve_asset_path(root, scene_id, l["file"])
+            if not os.path.exists(fp):
+                issues.append({"severity": "error", "layerId": lid, "code": "missing_asset", "message": f"Missing file: {l['file']}"})
+        if l.get("occlusionMask"):
+            mp = _resolve_asset_path(root, scene_id, l["occlusionMask"])
+            if not os.path.exists(mp):
+                issues.append({"severity": "error", "layerId": lid, "code": "missing_occlusion_mask", "message": f"Missing occlusionMask: {l['occlusionMask']}"})
+        if typ == "character" and l.get("charId"):
+            for ac in l.get("actionClips") or []:
+                aj = os.path.join(root, "library", l["charId"], "actions", ac.get("actionId", ""), "action.json")
+                if not os.path.exists(aj):
+                    issues.append({"severity": "error", "layerId": lid, "code": "missing_action", "message": f"Missing action: {l['charId']}/{ac.get('actionId')}"})
+
+        # 2. Reading speed & Instagram 9:16 Safe Zones on bubbles
+        if typ == "bubble":
+            txt = str(l.get("text") or "")
+            style = l.get("bubbleStyle") or "speech"
+            in_t = float(l.get("inMs") or 0.0)
+            out_t = float(l["outMs"]) if l.get("outMs") is not None else dur
+            vis_ms = max(0.0, out_t - in_t)
+            words = len([w for w in txt.split() if w.strip()])
+            if style in ("speech", "thought", "shout", "factBox") and (words > 8 or vis_ms < 1600.0):
+                issues.append({
+                    "severity": "warning", "layerId": lid, "code": "reading_speed",
+                    "message": f"Bubble has {words} words visible for {vis_ms/1000:.2f}s (aim <= 8 words / >= 2.0s).",
+                })
+            tr = eval_keyframes_v8(l.get("keyframes"), in_t, {"x": W / 2, "y": H / 2})
+            bx, by = float(tr["x"]), float(tr["y"])
+            if aspect == "9:16" and style != "badge":
+                if by < 150 or by > (H - 320) or bx > (W - 120):
+                    issues.append({
+                        "severity": "warning", "layerId": lid, "code": "ig_safe_zone",
+                        "message": f"Bubble center ({int(bx)}, {int(by)}) sits near Instagram 9:16 UI danger zone.",
+                    })
+            for hid, hx, hy in head_pts:
+                if abs(bx - hx) < 110 and abs(by - hy) < 110:
+                    issues.append({
+                        "severity": "warning", "layerId": lid, "code": "head_overlap",
+                        "message": f"Bubble '{lid}' overlaps detected head center of '{hid}'.",
+                    })
+
+        # 3. Fast lateral motion without motionBlur hint
+        kfs = l.get("keyframes") or []
+        if typ in ("image", "character") and len(kfs) >= 2 and not l.get("motionBlur"):
+            for a, b in zip(kfs, kfs[1:]):
+                dt_s = max(0.05, (float(b["t"]) - float(a["t"])) / 1000.0)
+                dist = ((float(b.get("x", 0)) - float(a.get("x", 0))) ** 2 + (float(b.get("y", 0)) - float(a.get("y", 0))) ** 2) ** 0.5
+                if dist / dt_s > 900.0:
+                    issues.append({
+                        "severity": "info", "layerId": lid, "code": "fast_motion_no_blur",
+                        "message": f"Fast motion ({int(dist/dt_s)} px/s) without motionBlur enabled.",
+                    })
+                    break
+
+    errs = sum(1 for i in issues if i["severity"] == "error")
+    warns = sum(1 for i in issues if i["severity"] == "warning")
+    return {"ok": errs == 0, "sceneId": scene_id, "errorCount": errs, "warningCount": warns, "issues": issues}

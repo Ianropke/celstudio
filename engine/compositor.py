@@ -6,6 +6,9 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter
 
 
+_VIGNETTE_CACHE: dict[tuple[int, int, float], np.ndarray] = {}
+
+
 def apply_depth_of_field(sprite: Image.Image, parallax: float, dof_cfg: dict | None) -> Image.Image:
     """Apply subtle Multiplane Gaussian blur to background/foreground planes away from focal depth."""
     if not isinstance(dof_cfg, dict) or not dof_cfg.get("enabled", True):
@@ -225,11 +228,16 @@ def apply_global_film_grade(img: Image.Image, t_ms: float, cfg: dict | bool | No
 
     h, w, _ = arr.shape
     if vig_amt > 0.005:
-        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
-        nx = (xx / max(1.0, w - 1.0)) * 2.0 - 1.0
-        ny = (yy / max(1.0, h - 1.0)) * 2.0 - 1.0
-        r2 = np.clip((nx * nx + ny * ny) * 0.5, 0.0, 1.4)
-        mask = np.clip(1.0 - vig_amt * np.maximum(0.0, r2 - 0.25), 0.45, 1.0)[:, :, None]
+        vkey = (w, h, round(vig_amt, 3))
+        mask = _VIGNETTE_CACHE.get(vkey)
+        if mask is None:
+            yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+            nx = (xx / max(1.0, w - 1.0)) * 2.0 - 1.0
+            ny = (yy / max(1.0, h - 1.0)) * 2.0 - 1.0
+            r2 = np.clip((nx * nx + ny * ny) * 0.5, 0.0, 1.4)
+            mask = np.clip(1.0 - vig_amt * np.maximum(0.0, r2 - 0.25), 0.45, 1.0)[:, :, None]
+            if len(_VIGNETTE_CACHE) < 16:
+                _VIGNETTE_CACHE[vkey] = mask
         arr = arr * mask
 
     if grain_amt > 0.002:

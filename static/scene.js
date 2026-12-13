@@ -403,6 +403,11 @@ async function selectScene(sceneId) {
     $('sSpeedLines').value = sl;
     if ($('sSpeedLinesVal')) $('sSpeedLinesVal').textContent = `${Math.round(sl * 100)}%`;
   }
+  if ($('sFxHandheld')) $('sFxHandheld').checked = !!(sc.fx?.handheld && sc.fx.handheld.enabled !== false);
+  if ($('sFxDof')) $('sFxDof').checked = !!(sc.fx?.dof && sc.fx.dof.enabled !== false);
+  if ($('sFxLiveMatch')) $('sFxLiveMatch').checked = !!(sc.fx?.liveActionMatch && sc.fx.liveActionMatch.enabled !== false);
+  if ($('sFxAmbient')) $('sFxAmbient').value = sc.fx?.ambient?.preset || '';
+  if ($('sFxGrade')) $('sFxGrade').value = sc.fx?.filmGrade?.preset || '';
 
   $('sBtnPlay').textContent = 'Pause';
   $('actionNameInput').value = sc.name || sceneId;
@@ -1011,6 +1016,20 @@ window.renderSceneObject = function renderSceneObject(c, rawSc, tMs, opts = {}) 
         const px = (((i * 197) + ts * 18) % W + W) % W;
         const py = (((i * 283) - ts * 32) % H + H) % H;
         c.beginPath(); c.arc(px, py, 2 + (i % 3), 0, Math.PI * 2); c.fill();
+      }
+    } else if (layer.type === 'eyeBlink') {
+      const iv = Math.max(900, Number(layer.intervalMs || 3400));
+      const bd = Math.max(60, Math.min(400, Number(layer.blinkDurMs || 135)));
+      const seed = Number(layer.seed || 7);
+      const cyc = Math.floor(tLayer / iv);
+      const jit = ((Math.sin((cyc + 1) * 12.9898 + seed * 78.233) * 0.5 + 0.5) * 0.45 + 0.25) * iv;
+      const dt = tLayer - (cyc * iv + jit);
+      if (tLayer >= 180 && dt >= 0 && dt <= bd) {
+        const ew = Number(layer.eyeWidth || 100);
+        c.strokeStyle = '#141418'; c.fillStyle = layer.skinColor || '#E6B998'; c.lineWidth = 3;
+        [-0.23, 0.23].forEach(ox => {
+          c.beginPath(); c.ellipse(ew * ox, 0, ew * 0.14, 6, 0, 0, Math.PI * 2); c.fill(); c.stroke();
+        });
       }
     } else if (layer.type === 'mouth') {
       const cues = layer.cues || [];
@@ -1961,6 +1980,11 @@ $('slPhaseOff')?.addEventListener('change', e => { const l = getSelectedLayer();
 $('sStyleMode')?.addEventListener('change', e => { if (sceneState.scene) { pushSceneUndo(); sceneState.scene.styleMode = e.target.value; scheduleSceneSave(); } });
 $('sBassPulse')?.addEventListener('input', e => { if (sceneState.scene) { pushSceneUndo('fx_bp'); sceneState.scene.fx = sceneState.scene.fx || {}; sceneState.scene.fx.bassPulse = parseFloat(e.target.value); if ($('sBassPulseVal')) $('sBassPulseVal').textContent = `${Math.round(sceneState.scene.fx.bassPulse * 100)}%`; scheduleSceneSave(); } });
 $('sSpeedLines')?.addEventListener('input', e => { if (sceneState.scene) { pushSceneUndo('fx_sl'); sceneState.scene.fx = sceneState.scene.fx || {}; sceneState.scene.fx.speedLines = parseFloat(e.target.value); if ($('sSpeedLinesVal')) $('sSpeedLinesVal').textContent = `${Math.round(sceneState.scene.fx.speedLines * 100)}%`; scheduleSceneSave(); } });
+$('sFxHandheld')?.addEventListener('change', e => { if (sceneState.scene) { pushSceneUndo(); sceneState.scene.fx = sceneState.scene.fx || {}; sceneState.scene.fx.handheld = e.target.checked ? { enabled: true, ampPx: 6, freqHz: 0.35 } : null; scheduleSceneSave(); } });
+$('sFxDof')?.addEventListener('change', e => { if (sceneState.scene) { pushSceneUndo(); sceneState.scene.fx = sceneState.scene.fx || {}; sceneState.scene.fx.dof = e.target.checked ? { enabled: true, focusParallax: 1.0, strength: 6.5, maxBlur: 6.0 } : null; scheduleSceneSave(); } });
+$('sFxLiveMatch')?.addEventListener('change', e => { if (sceneState.scene) { pushSceneUndo(); sceneState.scene.fx = sceneState.scene.fx || {}; sceneState.scene.fx.liveActionMatch = e.target.checked ? { enabled: true, strength: 0.42 } : null; scheduleSceneSave(); } });
+$('sFxAmbient')?.addEventListener('change', e => { if (sceneState.scene) { pushSceneUndo(); sceneState.scene.fx = sceneState.scene.fx || {}; sceneState.scene.fx.ambient = e.target.value ? { preset: e.target.value, count: 28, opacity: 0.65 } : null; scheduleSceneSave(); } });
+$('sFxGrade')?.addEventListener('change', e => { if (sceneState.scene) { pushSceneUndo(); sceneState.scene.fx = sceneState.scene.fx || {}; sceneState.scene.fx.filmGrade = e.target.value ? { preset: e.target.value, grain: 0.028, vignette: 0.14 } : null; scheduleSceneSave(); } });
 $('slParallax').addEventListener('input', e => { const l = getSelectedLayer(); if (l) { pushSceneUndo('sl_par'); l.parallax = parseFloat(e.target.value); $('slParallaxVal').textContent = `${l.parallax.toFixed(2)}×`; renderLayerStack(); scheduleSceneSave(); } });
 $('slOpacity').addEventListener('input', e => { const l = getSelectedLayer(); if (l) { pushSceneUndo('sl_op'); l.opacity = parseFloat(e.target.value); $('slOpacityVal').textContent = `${Math.round(l.opacity * 100)}%`; scheduleSceneSave(); } });
 $('slFlipX').addEventListener('change', e => { const l = getSelectedLayer(); if (l) { pushSceneUndo(); l.flipX = e.target.checked; scheduleSceneSave(); } });
