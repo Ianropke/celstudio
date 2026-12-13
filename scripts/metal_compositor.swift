@@ -219,7 +219,7 @@ func applyPostFX(
     if abs(warmth) > 0.01 {
         if let tt = CIFilter(name: "CITemperatureAndTint") {
             tt.setValue(img, forKey: kCIInputImageKey)
-            tt.setValue(CIVector(x: 6500.0 + CGFloat(warmth) * 900.0, y: 0), forKey: "inputTargetNeutral")
+            tt.setValue(CIVector(x: 6500.0 - CGFloat(warmth) * 850.0, y: 0), forKey: "inputTargetNeutral")
             tt.setValue(CIVector(x: 6500.0, y: 0), forKey: "inputNeutral")
             if let out = tt.outputImage?.cropped(to: extent) { img = out }
         }

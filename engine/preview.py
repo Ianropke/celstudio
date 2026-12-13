@@ -447,15 +447,22 @@ class SceneRenderer:
 
         # Draw speed lines BEFORE vectorOverlay so TIME cover typography stays razor-sharp!
         speed_lines_drawn = False
-        for layer in sc.get("layers", []):
+        ddof = fx.get("depthDof")
+        depth_im = None
+        if isinstance(ddof, dict) and ddof.get("depthMap") and float(ddof.get("blurRadius", 0)) > 0.25:
+            depth_im = self._img(_resolve_asset_path(self.root, sc["id"], ddof["depthMap"]))
+        HUD_TYPES = ("subtitle", "titleCard", "bubble", "vectorOverlay")
+
+        def _render_layer(layer: dict) -> None:
+            nonlocal canvas, speed_lines_drawn
             if layer.get("visible") is False:
-                continue
+                return
             if not show_easter_eggs and layer.get("role") == "easterEgg":
-                continue
+                return
             if layer.get("inMs") is not None and t < float(layer["inMs"]):
-                continue
+                return
             if layer.get("outMs") is not None and t > float(layer["outMs"]):
-                continue
+                return
 
             if not is_realism and not speed_lines_drawn and speed_lines_amt > 0.01 and layer.get("type") == "vectorOverlay":
                 step_seed = int(quantize_stepped_time(t, 12) // 80)
@@ -753,23 +760,23 @@ class SceneRenderer:
                 clips = layer.get("actionClips") or []
                 active = next((c for c in clips if c["startMs"] <= t_layer <= c["endMs"]), clips[-1] if clips else None)
                 if not active:
-                    continue
+                    return
                 adata = self._action(layer.get("charId"), active["actionId"], use_rife=bool(active.get("useRife", True)))
                 if not adata:
-                    continue
+                    return
                 phase_off = float(layer.get("loopPhaseOffset") or active.get("loopPhaseOffset") or 0)
                 cycle_total = sum(float(fr.get("durationMs") or 100) for fr in adata.get("frames", []) if fr.get("enabled", True) is not False)
                 fl_ms = compute_foot_locked_ms(layer, t_layer, sc, cycle_total)
                 act_local_ms = fl_ms if fl_ms is not None else (t_layer - active["startMs"])
                 f = self._pick_frame(adata, act_local_ms, 1.0 if fl_ms is not None else active.get("speed"), active.get("loop"), phase_off)
                 if not f:
-                    continue
+                    return
                 sub_dir = "frames_rife" if f.get("rifeFile") else "frames"
                 fname = f.get("rifeFile") or f["file"]
                 fp = os.path.join(self.root, "library", layer["charId"], "actions", active["actionId"], sub_dir, fname)
                 im = self._img(fp)
                 if im is None:
-                    continue
+                    return
                 fw, fh = adata.get("canvasW", 440), adata.get("canvasH", 620)
                 gy = adata.get("groundY", 592)
                 _maybe_shadow(fw * 0.52)
@@ -781,6 +788,36 @@ class SceneRenderer:
                     im = im.resize((fw, fh), Image.Resampling.LANCZOS)
                 smear_vec = (18.0, -4.0) if (f.get("skipInterpAfter") and layer.get("autoSmear", True)) else None
                 _paste(canvas, _post_fx_sprite(im, smear_force=smear_vec, allow_live_match=True), _mul(m, fm), opacity, pivot=pivot, occlusion_mask=occ_mask, blend_mode=blend_mode)
+
+        layers_all = sc.get("layers", [])
+        if depth_im is not None:
+            for layer in layers_all:
+                if layer.get("type") not in HUD_TYPES:
+                    _render_layer(layer)
+            dof_params = {
+                "dofRadius": float(ddof.get("blurRadius", 7.0)) * k,
+                "focusDepth": float(ddof.get("focusDepth", 0.65)),
+                "focusBand": float(ddof.get("focusBand", 0.16)),
+            }
+            dof_done = False
+            if gpu_accel and get_metal_info(self.root).get("metal"):
+                g_out, g_st = get_metal_client(self.root).process_postfx(canvas, dof_params, depth_im=depth_im)
+                if g_st.get("backend") == "metal_gpu":
+                    canvas = g_out
+                    dof_done = True
+            if not dof_done:
+                canvas = apply_depth_aware_bokeh(
+                    canvas, depth_im,
+                    focus_depth=dof_params["focusDepth"],
+                    blur_radius=dof_params["dofRadius"],
+                    focus_band=dof_params["focusBand"],
+                )
+            for layer in layers_all:
+                if layer.get("type") in HUD_TYPES:
+                    _render_layer(layer)
+        else:
+            for layer in layers_all:
+                _render_layer(layer)
 
         # Ambient scene-level particles + post-composite Spider-Verse FX + Physical Paper Texture
         if fx.get("ambient"):
@@ -799,16 +836,12 @@ class SceneRenderer:
                 focal_y=float(cam.get("focalY", 0.5)),
             )
 
-        # Batched Metal GPU post-FX pass (depthDof + paperTexture + cmykSplit + filmGrade) when available
-        ddof = fx.get("depthDof")
-        depth_im = None
-        if isinstance(ddof, dict) and ddof.get("depthMap") and float(ddof.get("blurRadius", 0)) > 0.25:
-            depth_im = self._img(_resolve_asset_path(self.root, sc["id"], ddof["depthMap"]))
+        # Batched Metal GPU post-FX pass (paperTexture + cmykSplit + filmGrade preset/custom)
         pt = fx.get("paperTexture") if not is_realism else None
         fg_cfg = fx.get("filmGrade") if not is_realism else None
         gpu_handled = False
 
-        if gpu_accel and get_metal_info(self.root).get("metal") and (depth_im is not None or pt or cmyk_offset > 0 or fg_cfg):
+        if gpu_accel and get_metal_info(self.root).get("metal") and (pt or cmyk_offset > 0 or fg_cfg):
             paper_im = None
             paper_str = 0.0
             paper_mode = "multiply"
@@ -819,39 +852,38 @@ class SceneRenderer:
                 paper_im = get_paper_tile_rgb(canvas.size[0], canvas.size[1], paper_path=pt_file)
 
             gpu_params: dict = {}
-            if depth_im is not None:
-                gpu_params["dofRadius"] = float(ddof.get("blurRadius", 7.0)) * k
-                gpu_params["focusDepth"] = float(ddof.get("focusDepth", 0.65))
-                gpu_params["focusBand"] = float(ddof.get("focusBand", 0.16))
             if paper_im is not None and paper_str > 0.01:
                 gpu_params["paperStrength"] = paper_str
                 gpu_params["paperMode"] = paper_mode
             if not is_realism and cmyk_offset > 0:
                 gpu_params["cmykOffset"] = max(3, int(round(cmyk_offset * k)))
-            if isinstance(fg_cfg, dict):
-                gpu_params["warmth"] = float(fg_cfg.get("warmth", 0.10))
-                gpu_params["contrast"] = float(fg_cfg.get("contrast", 1.06))
-                gpu_params["saturation"] = float(fg_cfg.get("saturation", 1.08))
-                gpu_params["vignette"] = float(fg_cfg.get("vignette", 0.12))
-            elif fg_cfg:
-                gpu_params.update({"warmth": 0.10, "contrast": 1.06, "saturation": 1.08, "vignette": 0.12})
+            if isinstance(fg_cfg, dict) and fg_cfg.get("enabled", True) is not False:
+                preset = str(fg_cfg.get("preset", "sunlit_comic")).lower()
+                preset_map = {
+                    "sunlit_comic": (0.14, 1.06, 1.08),
+                    "warm_cinema": (0.16, 1.09, 1.04),
+                    "nordic_noir": (-0.16, 1.12, 0.84),
+                    "cool_night": (-0.18, 1.08, 0.96),
+                    "vintage_16mm": (0.14, 1.04, 0.92),
+                    "clean": (0.0, 1.0, 1.0),
+                }
+                pw, pc, ps = preset_map.get(preset, (0.10, 1.06, 1.08))
+                gpu_params["warmth"] = float(fg_cfg.get("warmth", pw))
+                gpu_params["contrast"] = float(fg_cfg.get("contrast", pc))
+                gpu_params["saturation"] = float(fg_cfg.get("saturation", ps))
+                gpu_params["vignette"] = float(fg_cfg.get("vignette", 0.14))
+            elif isinstance(fg_cfg, bool) and fg_cfg:
+                gpu_params.update({"warmth": 0.14, "contrast": 1.06, "saturation": 1.08, "vignette": 0.14})
 
             if gpu_params:
                 gpu_out, gpu_st = get_metal_client(self.root).process_postfx(
-                    canvas, gpu_params, depth_im=depth_im, paper_im=paper_im
+                    canvas, gpu_params, depth_im=None, paper_im=paper_im
                 )
                 if gpu_st.get("backend") == "metal_gpu":
                     canvas = gpu_out
                     gpu_handled = True
 
         if not gpu_handled:
-            if depth_im is not None:
-                canvas = apply_depth_aware_bokeh(
-                    canvas, depth_im,
-                    focus_depth=float(ddof.get("focusDepth", 0.65)),
-                    blur_radius=float(ddof.get("blurRadius", 7.0)) * k,
-                    focus_band=float(ddof.get("focusBand", 0.16)),
-                )
             if pt:
                 pt_file = _resolve_asset_path(self.root, sc["id"], pt.get("file", "")) if isinstance(pt, dict) and pt.get("file") else None
                 pt_str = float(pt.get("strength", 0.18)) if isinstance(pt, dict) else 0.18

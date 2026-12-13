@@ -85,11 +85,21 @@ class MetalCompositorClient:
 
     def __init__(self, root: str | None = None):
         self.root = root
+        self._pid = os.getpid()
         self._lock = threading.Lock()
         self._proc: subprocess.Popen | None = None
         atexit.register(self.close)
 
+    def _reset_if_forked(self) -> None:
+        cur_pid = os.getpid()
+        if cur_pid != self._pid:
+            # Never touch or close parent's inherited pipe/subprocess after fork()
+            self._proc = None
+            self._pid = cur_pid
+            self._lock = threading.Lock()
+
     def _ensure_proc(self) -> subprocess.Popen | None:
+        self._reset_if_forked()
         if self._proc is not None and self._proc.poll() is None:
             return self._proc
         bin_p = ensure_metal_binary(self.root)
@@ -117,6 +127,7 @@ class MetalCompositorClient:
         has_depth = depth_im is not None
         has_paper = paper_im is not None
 
+        self._reset_if_forked()
         with self._lock:
             proc = self._ensure_proc()
             if proc is None or proc.stdin is None or proc.stdout is None:
@@ -158,6 +169,9 @@ class MetalCompositorClient:
                 return rgba_im, {"ok": False, "backend": "cpu_fallback", "error": str(exc)}
 
     def close(self) -> None:
+        if os.getpid() != getattr(self, "_pid", os.getpid()):
+            self._proc = None
+            return
         if self._proc is not None:
             try:
                 if self._proc.stdin and not self._proc.stdin.closed:
@@ -183,7 +197,8 @@ _CLIENT_LOCAL = threading.local()
 
 def get_metal_client(root: str | None = None) -> MetalCompositorClient:
     cli = getattr(_CLIENT_LOCAL, "client", None)
-    if cli is None or cli.root != root:
+    cur_pid = os.getpid()
+    if cli is None or cli.root != root or getattr(cli, "_pid", None) != cur_pid:
         cli = MetalCompositorClient(root=root)
         _CLIENT_LOCAL.client = cli
     return cli

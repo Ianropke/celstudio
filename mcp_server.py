@@ -830,7 +830,10 @@ def tool_apply_depth_parallax_fx(args: dict) -> dict:
 def tool_transcribe_audio_subtitles(args: dict) -> dict:
     aud_p = args["audioPath"]
     abs_aud = aud_p if os.path.isabs(aud_p) else os.path.join(ROOT, aud_p)
-    return _text_res(transcribe_audio_whisper(abs_aud, language=str(args.get("language") or "auto"), root=ROOT))
+    prompt = args.get("initialPrompt") or args.get("prompt")
+    return _text_res(transcribe_audio_whisper(
+        abs_aud, language=str(args.get("language") or "auto"), root=ROOT, initial_prompt=prompt,
+    ))
 
 
 def tool_add_subtitle_track(args: dict) -> dict:
@@ -839,7 +842,10 @@ def tool_add_subtitle_track(args: dict) -> dict:
     if cues is None and args.get("audioPath"):
         ap = args["audioPath"]
         abs_ap = ap if os.path.isabs(ap) else os.path.join(ROOT, ap)
-        cues = transcribe_audio_whisper(abs_ap, language=str(args.get("language") or "auto"), root=ROOT).get("cues", [])
+        prompt = args.get("initialPrompt") or args.get("prompt")
+        cues = transcribe_audio_whisper(
+            abs_ap, language=str(args.get("language") or "auto"), root=ROOT, initial_prompt=prompt,
+        ).get("cues", [])
     lid = args.get("layerId") or f"sub_{len(sc.get('layers', [])) + 1}"
     layer = {
         "id": lid,
@@ -869,7 +875,8 @@ def tool_generate_voiceover_and_captions(args: dict) -> dict:
         voice=str(args.get("voice") or "Daniel"),
         rate_wpm=int(args.get("rateWpm", 175)),
     )
-    tr = transcribe_audio_whisper(out_wav, language=str(args.get("language") or "en"), root=ROOT)
+    prompt = args.get("initialPrompt") or args.get("prompt")
+    tr = transcribe_audio_whisper(out_wav, language=str(args.get("language") or "en"), root=ROOT, initial_prompt=prompt)
     sfx_entry = {"id": "vo_sfx", "file": vo_name, "atMs": float(args.get("atMs", 150.0)), "volume": 0.95}
     sc.setdefault("sfx", []).append(sfx_entry)
     sub_layer = {
@@ -1212,11 +1219,11 @@ TOOLS = [
          "maxShiftPx": {"type": "number"}, "dofBlurRadius": {"type": "number"}}}, tool_apply_depth_parallax_fx),
     ("transcribe_audio_subtitles", "Transskribér tale fra lyd/video lokalt via Whisper.cpp (ggml-base) med ord-tidsstempler.",
      {"type": "object", "required": ["audioPath"], "properties": {
-         "audioPath": {"type": "string"}, "language": {"type": "string"}}}, tool_transcribe_audio_subtitles),
+         "audioPath": {"type": "string"}, "language": {"type": "string"}, "initialPrompt": {"type": "string"}}}, tool_transcribe_audio_subtitles),
     ("add_subtitle_track", "Tilføj karaoke-, kinetic-, comic- eller editorial-undertekster til en scene fra lyd eller cues.",
      {"type": "object", "required": ["sceneId"], "properties": {
          "sceneId": {"type": "string"}, "audioPath": {"type": "string"},
-         "language": {"type": "string"}, "cues": {"type": "array"},
+         "language": {"type": "string"}, "initialPrompt": {"type": "string"}, "cues": {"type": "array"},
          "style": {"type": "string", "enum": ["karaoke", "kinetic", "comic", "editorial"]},
          "fontSize": {"type": "integer"}, "maxWordsPerLine": {"type": "integer"},
          "y": {"type": "integer"}, "inMs": {"type": "number"}, "outMs": {"type": "number"}}}, tool_add_subtitle_track),

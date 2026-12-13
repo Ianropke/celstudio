@@ -83,6 +83,7 @@ def transcribe_audio_whisper(
     language: str = "auto",
     root: str | None = None,
     model_path: str | None = None,
+    initial_prompt: str | None = None,
 ) -> dict:
     """Transcribe speech from any audio/video file using local whisper-cli + word timestamps."""
     if not audio_path or not os.path.exists(audio_path):
@@ -114,6 +115,8 @@ def transcribe_audio_whisper(
             "-ojf", "-of", out_prefix,
             "-ml", "44", "-sow",
         ]
+        if initial_prompt and str(initial_prompt).strip():
+            cmd += ["--prompt", str(initial_prompt).strip()]
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
         json_p = f"{out_prefix}.json"
         if proc.returncode != 0 or not os.path.exists(json_p):

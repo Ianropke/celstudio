@@ -44,13 +44,13 @@ def generate_video_occlusion_matte(
 
         vision_bin = ensure_vision_binary()
         vision_hits = 0
+        vision_ok = False
         if vision_bin:
             proc = subprocess.run(
                 [vision_bin, "--batch", tmp_in, tmp_raw, mode],
                 capture_output=True, text=True, timeout=180,
             )
-            if proc.returncode == 0:
-                pass
+            vision_ok = (proc.returncode == 0)
 
         frame_names: list[str] = []
         fg_ratios: list[float] = []
@@ -67,6 +67,9 @@ def generate_video_occlusion_matte(
                     if 0.005 <= ratio <= 0.96:
                         mask_im = cand
                         vision_hits += 1
+                    elif mode == "person" and vision_ok and ratio < 0.005:
+                        # Strict empty-person frame: keep unoccluded instead of leaking background saliency
+                        mask_im = Image.new("L", (target_w, target_h), 0)
 
             if mask_im is None:
                 with Image.open(os.path.join(tmp_in, fn)) as src_im:

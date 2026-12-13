@@ -358,6 +358,18 @@ class CelStudioHandler(BaseHTTPRequestHandler):
         raw = self.rfile.read(length) if length > 0 else b"{}"
         return json.loads(raw.decode("utf-8"))
 
+    @staticmethod
+    def _resolve_safe_workspace_path(rel_or_abs: str) -> str:
+        raw = str(rel_or_abs or "").strip()
+        if not raw:
+            raise ValueError("Missing path parameter")
+        root_real = os.path.realpath(ROOT)
+        cand = raw if os.path.isabs(raw) else os.path.join(root_real, raw)
+        resolved = os.path.realpath(cand)
+        if resolved != root_real and not resolved.startswith(root_real + os.sep):
+            raise ValueError(f"Path escapes workspace: {rel_or_abs}")
+        return resolved
+
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
@@ -607,7 +619,7 @@ class CelStudioHandler(BaseHTTPRequestHandler):
                     return self._send_json({"error": "Scene not found"}, 404)
                 qs = urllib.parse.parse_qs(parsed.query)
                 t_ms = float(qs.get("t", ["0"])[0])
-                w = int(qs.get("w", ["800"])[0])
+                w = max(64, min(2160, int(qs.get("w", ["800"])[0])))
                 show_ee = qs.get("showEasterEggs", ["1"])[0] != "0"
                 gpu_accel = qs.get("gpu", ["1"])[0] != "0"
                 show_sub = qs.get("showSubtitles", ["1"])[0] != "0"
@@ -736,8 +748,8 @@ class CelStudioHandler(BaseHTTPRequestHandler):
             # GET /api/tools/benchmark-metal — Measure Metal GPU vs CPU post-FX frame timing
             if path == "/api/tools/benchmark-metal":
                 qs = urllib.parse.parse_qs(parsed.query)
-                bw = int(qs.get("w", ["1080"])[0])
-                bh = int(qs.get("h", ["1920"])[0])
+                bw = max(64, min(2160, int(qs.get("w", ["1080"])[0])))
+                bh = max(64, min(2160, int(qs.get("h", ["1920"])[0])))
                 bf = max(2, min(20, int(qs.get("frames", ["6"])[0])))
                 return self._send_json(benchmark_metal_vs_cpu(ROOT, width=bw, height=bh, frames=bf))
 
@@ -1540,8 +1552,8 @@ class CelStudioHandler(BaseHTTPRequestHandler):
             if path == "/api/tools/video-matte":
                 src = body.get("videoPath") or ""
                 out_dir = body.get("outDir") or ""
-                abs_src = src if os.path.isabs(src) else os.path.join(ROOT, src)
-                abs_out = out_dir if os.path.isabs(out_dir) else os.path.join(ROOT, out_dir)
+                abs_src = self._resolve_safe_workspace_path(src)
+                abs_out = self._resolve_safe_workspace_path(out_dir)
                 mode = body.get("mode") or body.get("subjectType") or "person"
                 res = generate_video_occlusion_matte(
                     ROOT,
@@ -1559,7 +1571,7 @@ class CelStudioHandler(BaseHTTPRequestHandler):
             # POST /api/tools/music-sections — Musical energy curve & labeled structure (intro/drop/chorus)
             if path == "/api/tools/music-sections":
                 audio_p = body.get("audioPath") or ""
-                abs_audio = audio_p if os.path.isabs(audio_p) else os.path.join(ROOT, audio_p)
+                abs_audio = self._resolve_safe_workspace_path(audio_p)
                 res = analyze_music_sections(
                     abs_audio,
                     target_bpm=float(body.get("targetBpm") or body.get("bpm") or 112.0),
@@ -1585,38 +1597,44 @@ class CelStudioHandler(BaseHTTPRequestHandler):
             if path == "/api/tools/depth-map":
                 img_p = body.get("imagePath") or ""
                 out_p = body.get("outPath") or ""
-                abs_in = img_p if os.path.isabs(img_p) else os.path.join(ROOT, img_p)
+                abs_in = self._resolve_safe_workspace_path(img_p)
                 if not out_p:
                     stem = os.path.splitext(os.path.basename(abs_in))[0]
                     abs_out = os.path.join(ROOT, "library", "depth_maps", f"{stem}_depth.png")
                 else:
-                    abs_out = out_p if os.path.isabs(out_p) else os.path.join(ROOT, out_p)
+                    abs_out = self._resolve_safe_workspace_path(out_p)
                 return self._send_json(estimate_depth_map(abs_in, abs_out, root=ROOT))
 
             # POST /api/tools/transcribe — Local Whisper.cpp transcription with word timestamps
             if path == "/api/tools/transcribe":
                 aud_p = body.get("audioPath") or ""
-                abs_aud = aud_p if os.path.isabs(aud_p) else os.path.join(ROOT, aud_p)
+                abs_aud = self._resolve_safe_workspace_path(aud_p)
                 lang = str(body.get("language") or "auto")
-                return self._send_json(transcribe_audio_whisper(abs_aud, language=lang, root=ROOT))
+                prompt = body.get("initialPrompt") or body.get("prompt")
+                return self._send_json(transcribe_audio_whisper(abs_aud, language=lang, root=ROOT, initial_prompt=prompt))
 
             # POST /api/tools/voiceover — Local macOS `say` voiceover WAV + optional Whisper cues
             if path == "/api/tools/voiceover":
                 txt = body.get("text") or ""
                 out_w = body.get("outPath") or os.path.join(ROOT, ".audio_cache", "voiceover.wav")
-                abs_w = out_w if os.path.isabs(out_w) else os.path.join(ROOT, out_w)
+                abs_w = self._resolve_safe_workspace_path(out_w)
                 vo_res = generate_voiceover_wav(
                     txt, abs_w,
                     voice=str(body.get("voice") or "Daniel"),
                     rate_wpm=int(body.get("rateWpm", 175)),
                 )
                 if body.get("transcribe", True):
-                    tr = transcribe_audio_whisper(abs_w, language=str(body.get("language") or "en"), root=ROOT)
+                    prompt = body.get("initialPrompt") or body.get("prompt")
+                    tr = transcribe_audio_whisper(abs_w, language=str(body.get("language") or "en"), root=ROOT, initial_prompt=prompt)
                     vo_res["cues"] = tr.get("cues", [])
                     vo_res["whisperBackend"] = tr.get("backend")
                 return self._send_json(vo_res)
 
             return self._send_json({"error": "Not found"}, 404)
+        except FileNotFoundError as exc:
+            return self._send_json({"error": str(exc)}, 404)
+        except ValueError as exc:
+            return self._send_json({"error": str(exc)}, 400)
         except Exception as exc:
             return self._send_json({"error": str(exc)}, 500)
 

@@ -218,9 +218,169 @@ def test_mcp_v90_and_system_caps():
     print("[PASS] v9.0 MCP Server (9.0.0, 46 tools) & one-call voiceover+captions tool")
 
 
+def test_metal_fork_safety_and_warmth_parity():
+    info = get_metal_info(ROOT)
+    # 1. Warmth polarity check: positive warmth MUST raise R and lower B on neutral gray
+    if sys.platform == "darwin" and info.get("metal"):
+        gray = Image.new("RGBA", (128, 128), (128, 128, 128, 255))
+        cli = get_metal_client(ROOT)
+        warm_out, st = cli.process_postfx(gray, {"warmth": 0.25})
+        assert st.get("backend") == "metal_gpu"
+        px = warm_out.getpixel((64, 64))
+        assert px[0] > 128 and px[2] < 128 and (px[0] - px[2]) >= 5, f"Expected positive warmth to boost R over B, got {px}"
+
+    # 2. Fork-safety stress test: parent client already warm -> 66-frame workers=4 fork() render!
+    with tempfile.TemporaryDirectory() as tmp:
+        tpath = Path(tmp)
+        sdir = tpath / "scenes" / "sc_fork"
+        (sdir / "assets").mkdir(parents=True, exist_ok=True)
+        Image.new("RGBA", (360, 640), (60, 120, 180, 255)).save(sdir / "assets" / "bg.png")
+        _write_json(sdir / "scene.json", {
+            "id": "sc_fork",
+            "name": "Fork Safe Metal Test",
+            "width": 360,
+            "height": 640,
+            "aspect": "9:16",
+            "durationMs": 2200,
+            "fps": 30,
+            "styleMode": "spiderverse",
+            "fx": {
+                "paperTexture": {"strength": 0.16, "mode": "multiply"},
+                "filmGrade": {"preset": "warm_cinema", "vignette": 0.12},
+            },
+            "layers": [
+                {"id": "bg", "type": "image", "file": "bg.png", "fit": "cover",
+                 "keyframes": [{"t": 0, "x": 180, "y": 320, "scale": 1.0}]},
+            ],
+        })
+        film = {
+            "id": "f_fork",
+            "width": 360,
+            "height": 640,
+            "fps": 30,
+            "audio": {"muteOnExport": True},
+            "clips": [{"id": "c1", "sceneId": "sc_fork", "durationMs": 2200, "transition": "cut"}],
+        }
+        mp4_p = os.path.join(tmp, "fork_safe.mp4")
+        res = render_film_mp4(tmp, film, mp4_p, workers=4, hw_accel=True, gpu_accel=True)
+        assert res["ok"] and res["frames"] == 66 and os.path.exists(mp4_p)
+    print("[PASS] v9.0 Metal warmth polarity + 66-frame workers=4 fork() safety verified")
+
+
+def test_depth_dof_preserves_sharp_hud_overlays():
+    with tempfile.TemporaryDirectory() as tmp:
+        tpath = Path(tmp)
+        sdir = tpath / "scenes" / "sc_hud"
+        (sdir / "assets").mkdir(parents=True, exist_ok=True)
+        bg = Image.new("RGBA", (540, 960), (40, 95, 165, 255))
+        ImageDraw.Draw(bg).rectangle((100, 100, 440, 400), fill=(220, 235, 250, 255))
+        bg.save(sdir / "assets" / "bg.png")
+        # Depth map = 0 at top where titleCard sits (far sky -> max blur on world layer!)
+        depth = Image.fromarray(np.linspace(0, 255, 960, dtype=np.uint8)[:, None].repeat(540, axis=1), mode="L")
+        depth.save(sdir / "assets" / "depth.png")
+
+        base_scene = {
+            "id": "sc_hud",
+            "name": "HUD Sharpness Over DepthDof",
+            "width": 540,
+            "height": 960,
+            "aspect": "9:16",
+            "durationMs": 1000,
+            "fps": 30,
+            "styleMode": "classic",
+            "layers": [
+                {"id": "bg", "type": "image", "file": "bg.png", "fit": "cover",
+                 "keyframes": [{"t": 0, "x": 270, "y": 480, "scale": 1.0}]},
+                {"id": "hdr", "type": "titleCard", "title": "EIBSEE · BAVARIA", "subtitle": "Razor Sharp",
+                 "sealLabel": "v9.0", "textPosition": "top",
+                 "keyframes": [{"t": 0, "x": 270, "y": 220, "scale": 1.0}]},
+            ],
+        }
+        r_plain = np.asarray(render_scene_frame(tmp, base_scene, 200.0, width=540, gpu_accel=True).convert("L"), dtype=np.float32)
+        dof_scene = {
+            **base_scene,
+            "fx": {"depthDof": {"depthMap": "depth.png", "focusDepth": 0.90, "blurRadius": 12.0, "focusBand": 0.10}},
+        }
+        r_dof = np.asarray(render_scene_frame(tmp, dof_scene, 200.0, width=540, gpu_accel=True).convert("L"), dtype=np.float32)
+
+        def _grad_energy(crop: np.ndarray) -> float:
+            gx = np.abs(np.diff(crop, axis=1)).mean()
+            gy = np.abs(np.diff(crop, axis=0)).mean()
+            return float(gx + gy)
+
+        e_plain = _grad_energy(r_plain[120:320, 80:460])
+        e_dof = _grad_energy(r_dof[120:320, 80:460])
+        assert e_dof >= e_plain * 0.85, f"HUD titleCard blurred under depthDof: plain={e_plain:.2f}, dof={e_dof:.2f}"
+    print("[PASS] v9.0 HUD overlays stay razor-sharp above fx.depthDof world blur")
+
+
+def test_whisper_prompt_and_danish_roundtrip():
+    if not (find_whisper_cli() and find_whisper_model(ROOT)):
+        print("[SKIP] Whisper CLI/model unavailable; prompt/Danish check skipped")
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        vo_en = os.path.join(tmp, "eibsee_en.wav")
+        generate_voiceover_wav("Eibsee Bavaria, pure alpine magic in twenty twenty six.", vo_en, voice="Daniel", rate_wpm=165)
+        tr_en = transcribe_audio_whisper(vo_en, language="en", root=ROOT, initial_prompt="Eibsee, Alps, Germany.")
+        assert "eibsee" in tr_en["text"].lower(), f"Expected 'eibsee' with prompt hint, got: {tr_en['text']}"
+
+        vo_da = os.path.join(tmp, "bayern_da.wav")
+        generate_voiceover_wav("Velkommen til Bayern i 2026.", vo_da, voice="Sara", rate_wpm=165)
+        tr_da = transcribe_audio_whisper(vo_da, language="da", root=ROOT, initial_prompt="Bayern, Tyskland.")
+        txt_da = tr_da["text"].lower()
+        assert "velkommen" in txt_da or "bayern" in txt_da, f"Expected Danish Whisper recognition, got: {tr_da['text']}"
+    print("[PASS] v9.0 Whisper --prompt proper nouns ('Eibsee') + Danish voiceover roundtrip ('Sara')")
+
+
+def test_server_v9_security_and_error_codes():
+    import threading
+    import urllib.error
+    import urllib.request
+    import server as cel_srv
+
+    srv = cel_srv.ThreadingHTTPServer(("127.0.0.1", 0), cel_srv.CelStudioHandler)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+        def _req(path: str, payload: dict | None = None):
+            data = json.dumps(payload).encode("utf-8") if payload is not None else None
+            headers = {"Content-Type": "application/json"} if payload is not None else {}
+            r = urllib.request.Request(base + path, data=data, headers=headers, method="POST" if payload is not None else "GET")
+            try:
+                with opener.open(r, timeout=15) as resp:
+                    return resp.status, json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as e:
+                raw = e.read().decode("utf-8", "ignore")
+                try:
+                    return e.code, json.loads(raw)
+                except Exception:
+                    return e.code, {"error": raw}
+
+        st_trav, body_trav = _req("/api/tools/depth-map", {"imagePath": "../../etc/passwd"})
+        assert st_trav == 400 and "escapes workspace" in body_trav.get("error", "").lower(), f"Expected 400 traversal block, got {st_trav} {body_trav}"
+
+        st_miss, body_miss = _req("/api/tools/transcribe", {"audioPath": "library/does_not_exist_v9_qa.wav"})
+        assert st_miss == 404, f"Expected 404 for missing file, got {st_miss} {body_miss}"
+
+        st_bench, body_bench = _req("/api/tools/benchmark-metal?w=99999&h=99999&frames=2")
+        assert st_bench == 200 and body_bench.get("width", 99999) <= 2160 and body_bench.get("height", 99999) <= 2160
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    print("[PASS] v9.0 HTTP security: traversal blocked (400), missing file (404), benchmark bounds clamped (<=2160)")
+
+
 if __name__ == "__main__":
     test_coreml_depth_and_parallax()
     test_metal_gpu_compositor_and_benchmark()
     test_whisper_subtitles_and_voiceover_roundtrip()
     test_mcp_v90_and_system_caps()
+    test_metal_fork_safety_and_warmth_parity()
+    test_depth_dof_preserves_sharp_hud_overlays()
+    test_whisper_prompt_and_danish_roundtrip()
+    test_server_v9_security_and_error_codes()
     print("\nALL CELSTUDIO v9.0 NEURAL DEPTH, METAL GPU & SUBTITLE TESTS PASSED!")
