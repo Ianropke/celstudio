@@ -226,8 +226,8 @@ def _vision_morph_scene(
     sc = _base_scene(
         sid, name, dur,
         cam_kfs=[
-            {"t": 0, "x": -18, "y": 14, "zoom": 1.02, "ease": "easeInOut"},
-            {"t": dur, "x": 18, "y": -14, "zoom": 1.11, "ease": "easeInOut"},
+            {"t": 0, "x": -10, "y": 10, "zoom": 1.02, "ease": "easeInOut"},
+            {"t": dur, "x": 10, "y": -10, "zoom": 1.10, "ease": "easeInOut"},
         ],
         particles=particles,
     )
@@ -498,22 +498,22 @@ def build_all():
         # Act 1
         (_art_scene("bav_01_opening_art", "Akt 1 · Åbning", 5000, "art/paint_01_opening.jpg", "Sydtyskland i akvarel", "August 2026 · Alper & Sommer", "2026", "top"), "cut", 0),
         (_map_scene("bav_02_painted_map", 6200), "watercolor-bleed", 550),
-        (_scrapbook_diptych_scene("bav_03_arrival_diptych", "Ankomst i Grainau", 5700, "01_arrival_plane.jpg", "02_grainau_walk.jpg", "Ankomst og de første skridt i Grainau", doodle_pts=[[0.24, 0.25], [0.48, 0.44], [0.68, 0.56]]), "watercolor-bleed", 500),
+        (_scrapbook_diptych_scene("bav_03_arrival_diptych", "Ankomst i Grainau", 5700, "01_arrival_plane.jpg", "02_grainau_walk.jpg", "Ankomst og de første skridt i Grainau"), "watercolor-bleed", 500),
         (_vision_morph_scene("bav_04_morph_village", "Bayerske altaner", 6200, "04_bavarian_balcony.jpg", "Bayerske blomsteraltaner"), "watercolor-bleed", 550),
         (_video_scene("bav_05_church_vid", "Alpekirken", 4600, "03_grainau_church_vid.mp4", "fullBleed", "Alpekirken under sommerskyer"), "whip-pan", 380),
         (_video_scene("bav_06_dawn_tree_vid", "Morgenlys", 4700, "05_dawn_tree_vid.mp4", "painterlySheet", "Morgenlys over de første enge"), "watercolor-bleed", 480),
         # Act 2
-        (_vision_morph_scene("bav_07_morph_lake", "Eibsee · Vision 2.5D", 6400, "06_eibsee_vista.jpg", "Eibsee ved foden af Zugspitze", doodle_pts=[[0.18, 0.45], [0.46, 0.41], [0.68, 0.48]], doodle_label="Zugspitze", particles={"preset": "dust", "count": 18, "opacity": 0.4}), "watercolor-bleed", 580),
+        (_vision_morph_scene("bav_07_morph_lake", "Eibsee · Vision 2.5D", 6400, "06_eibsee_vista.jpg", "Eibsee ved foden af Zugspitze", particles={"preset": "dust", "count": 18, "opacity": 0.4}), "watercolor-bleed", 580),
         (_video_scene("bav_08_eibsee_pan_vid", "Eibsee Panorama Track", 4400, "07_eibsee_pan_vid.mp4", "fullBleed", tracked_kfs=tr_eib, callout_file="callout_eibsee.png"), "fade", 360),
         (_scrapbook_single_scene("bav_09_eibsee_pines", "Fyrretræer", 4900, "08_eibsee_pines.jpg", "Krystalklart vand mellem høje fyrretræer"), "watercolor-bleed", 480),
-        (_freeze_video_scene("bav_10_lake_swim_vid", "Alpesø Freeze-Sketch", 4800, "09_lake_swim_vid.mp4", "En dukkert i alpesøen", 1300, 950, "14°C alpesø!", [[0.58, 0.35], [0.48, 0.50]]), "snap-zoom", 360),
+        (_freeze_video_scene("bav_10_lake_swim_vid", "Alpesø Freeze-Sketch", 4800, "09_lake_swim_vid.mp4", "En dukkert i alpesøen", 1300, 950, "14°C alpesø!"), "snap-zoom", 360),
         (_scrapbook_diptych_scene("bav_11_swim_diptych", "Badedag", 5700, "10_lake_dip_photo.jpg", "11_lake_swim_wide.jpg", "Badedag i det grønne og blå"), "watercolor-bleed", 500),
         (_video_scene("bav_12_lake_shore_vid", "Søbredden", 4700, "12_lake_shore_vid.mp4", "painterlySheet", "Sommerro ved søbredden"), "fade", 360),
         (_video_scene("bav_13_lake_pan_vid", "Sø Panorama", 4200, "13_lake_pan_vid.mp4", "fullBleed"), "whip-pan", 360),
         (_video_scene("bav_14_forest_sun_vid", "Solstrejf i skoven", 4700, "14_forest_sun_vid.mp4", "painterlySheet", "Solstrejf i skovbunden"), "watercolor-bleed", 480),
         # Act 3
         (_art_scene("bav_15_summer_art", "Akt 3 · Alperne", 4900, "art/paint_03_summer_bavaria.jpg", "Høje tinder & grønne enge", "Alperne i fuldt lys", "ALPEN", "top"), "watercolor-bleed", 550),
-        (_vision_morph_scene("bav_16_morph_alps", "Alpetinder · Vision 2.5D", 6400, "15_alpine_peaks.jpg", "Tættere på sneen og tinderne", doodle_pts=[[0.24, 0.42], [0.54, 0.28], [0.80, 0.36]], doodle_label="2.962 m", particles={"preset": "snow", "count": 20, "opacity": 0.45}), "watercolor-bleed", 550),
+        (_vision_morph_scene("bav_16_morph_alps", "Alpetinder · Vision 2.5D", 6400, "15_alpine_peaks.jpg", "Tættere på sneen og tinderne", particles={"preset": "snow", "count": 20, "opacity": 0.45}), "watercolor-bleed", 550),
         (_video_scene("bav_17_meadow_walk_vid", "Alpeeng", 1900, "16_meadow_walk_vid.mp4", "fullBleed"), "cut", 0),
         (_scrapbook_diptych_scene("bav_18_goats_cabin", "Stenbukke & Hytte", 5700, "17_mountain_goats.jpg", "18_high_alps_cabin.jpg", "Stenbukke i solen og hytte under tinderne"), "watercolor-bleed", 480),
         (_scrapbook_diptych_scene("bav_19_alpspix_diptych", "AlpspiX", 5700, "19_alpspix_family_heic.jpg", "20_cablecar_window.jpg", "Over skyerne ved AlpspiX"), "watercolor-bleed", 480),
@@ -530,7 +530,7 @@ def build_all():
         # Act 5
         (_scrapbook_diptych_scene("bav_29_nora_family", "Sommerdage & Grin", 5700, "31_nora_church_laugh.jpg", "32_family_street.jpg", "Små grin og sommerdage sammen"), "watercolor-bleed", 500),
         (_scrapbook_diptych_scene("bav_30_bread_book", "Brezels & Bog", 5700, "33_brezel_bakery.jpg", "34_meadow_book_hat.jpg", "Friske brezels og stille læsning i græsset"), "watercolor-bleed", 480),
-        (_freeze_video_scene("bav_31_beergarden_vid", "Biergarten Freeze-Sketch", 5100, "35_beergarden_mug_vid.mp4", None, 1400, 1000, "Prost i sommersolen!", [[0.62, 0.36], [0.50, 0.56]]), "fade", 360),
+        (_freeze_video_scene("bav_31_beergarden_vid", "Biergarten Freeze-Sketch", 5100, "35_beergarden_mug_vid.mp4", None, 1400, 1000, "Prost i sommersolen!"), "fade", 360),
         (_video_scene("bav_32_brass_band_vid", "Brass Band", 4700, "36_brass_band_vid.mp4", "painterlySheet", "Sommermusik under kastanjetræerne"), "watercolor-bleed", 480),
         (_scrapbook_single_scene("bav_33_spaghetti_ice", "Spaghettieis", 4900, "37_spaghetti_ice.jpg", "Tysk Spaghettieis i sommersolen"), "watercolor-bleed", 480),
         # Act 6
@@ -567,9 +567,9 @@ def build_all():
     tr_specs = [
         (_art_scene("bav_tr_01_open", "Trailer · Åbning", 2200, "art/paint_01_opening.jpg", "Sydtyskland", "Trailer · August 2026", "STORY", "top"), "cut", 0),
         (_map_scene("bav_tr_02_map", 2500), "watercolor-bleed", 380),
-        (_vision_morph_scene("bav_tr_03_morph_lake", "Eibsee · Vision 2.5D", 2700, "06_eibsee_vista.jpg", "Eibsee ved Zugspitze", doodle_pts=[[0.20, 0.45], [0.48, 0.41], [0.68, 0.48]], doodle_label="Zugspitze"), "watercolor-bleed", 400),
+        (_vision_morph_scene("bav_tr_03_morph_lake", "Eibsee · Vision 2.5D", 2700, "06_eibsee_vista.jpg", "Eibsee ved Zugspitze"), "watercolor-bleed", 400),
         (_video_scene("bav_tr_04_eibsee_vid", "Eibsee Tracked", 2100, "07_eibsee_pan_vid.mp4", "fullBleed", tracked_kfs=tr_eib, callout_file="callout_eibsee.png"), "fade", 280),
-        (_freeze_video_scene("bav_tr_05_swim_vid", "Sø Freeze-Sketch", 2400, "09_lake_swim_vid.mp4", "Badedag i alpesøen", 750, 750, "14°C alpesø!", [[0.58, 0.36], [0.48, 0.50]]), "snap-zoom", 260),
+        (_freeze_video_scene("bav_tr_05_swim_vid", "Sø Freeze-Sketch", 2400, "09_lake_swim_vid.mp4", "Badedag i alpesøen", 750, 750, "14°C alpesø!"), "snap-zoom", 260),
         (_vision_morph_scene("bav_tr_06_morph_alps", "Alper · Vision 2.5D", 2500, "15_alpine_peaks.jpg"), "watercolor-bleed", 360),
         (_video_scene("bav_tr_07_cliff_vid", "AlpspiX Tracked", 2200, "21_alpspix_cliff_vid.mp4", "fullBleed", tracked_kfs=tr_alp, callout_file="callout_alpspix.png"), "snap-zoom", 280),
         (_scrapbook_diptych_scene("bav_tr_08_alpspix", "AlpspiX Collage", 2400, "19_alpspix_family_heic.jpg", "20_cablecar_window.jpg", "Over skyerne ved AlpspiX"), "watercolor-bleed", 360),
@@ -638,6 +638,16 @@ def build_all():
     assert tr_used == tr_expected, f"Trailer missing: {tr_expected - tr_used}"
     assert 188000 <= full_ms <= 196000, f"Full duration out of range: {full_ms}ms"
     assert 32000 <= tr_ms <= 34000, f"Trailer duration out of range: {tr_ms}ms"
+
+    # Assert ZERO stray inkPath strokes outside painted map scenes
+    for film_obj in (full_film, trailer_film):
+        for cl in film_obj["clips"]:
+            sid = cl["sceneId"]
+            sc = json.load(open(os.path.join(SCENES_DIR, sid, "scene.json"), encoding="utf-8"))
+            has_ink = any(l.get("type") == "inkPath" for l in sc.get("layers", []))
+            if has_ink:
+                assert sid in ("bav_02_painted_map", "bav_tr_02_map"), f"Stray inkPath in non-map scene: {sid}"
+    print("[PASS] Zero stray inkPath lines verified across all non-map scenes")
 
     print(f"[PASS] Full Film verified: {len(full_clips)} scenes, {len(full_used)}/{len(all_reel)} real media, {full_ms/1000:.2f}s (vs 241.00s = {(full_ms/241000 - 1)*100:+.1f}%)")
     print(f"[PASS] Trailer verified:   {len(tr_clips)} scenes, {len(tr_used)}/{len(tr_expected)} real media, {tr_ms/1000:.2f}s (vs 41.30s = {(tr_ms/41300 - 1)*100:+.1f}%)")
