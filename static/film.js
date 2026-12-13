@@ -7,6 +7,7 @@ const filmState = {
   film: null,
   scenesMeta: [],
   sceneObjs: new Map(), // sceneId -> full scene JSON
+  bridgeVideos: new Map(), // transitionVideo -> HTMLVideoElement
   selectedClipIdx: 0,
   playing: false,
   tMs: 0,
@@ -29,6 +30,7 @@ const fCtxB = fBufB.getContext('2d');
 
 const TRANS_LABELS = {
   cut: '✂ Cut',
+  'video-bridge': '🎬 Bridge',
   'whip-pan': '💨 Whip-Pan',
   'object-drop-cut': '🍳 Drop-Cut',
   'smoke-wipe': '☁ Smoke-Wipe',
@@ -169,6 +171,18 @@ async function ensureFilmScenesLoaded(film) {
         }
       } catch (_) {}
     })());
+  }
+  for (const c of (film.clips || [])) {
+    if (c.transition === 'video-bridge' && c.transitionVideo && !filmState.bridgeVideos.has(c.transitionVideo)) {
+      const vid = document.createElement('video');
+      vid.muted = true;
+      vid.playsInline = true;
+      vid.preload = 'auto';
+      vid.src = c.transitionVideo.startsWith('library/')
+        ? `/api/${c.transitionVideo}`
+        : `/api/scenes/${c.sceneId}/assets/${encodeURIComponent(c.transitionVideo)}`;
+      filmState.bridgeVideos.set(c.transitionVideo, vid);
+    }
   }
   await Promise.all(jobs);
 }
@@ -459,9 +473,36 @@ function renderFilmFrame(ctx, tMs, film = filmState.film) {
   if (!curSc) return;
 
   const trans = loc.idx > 0 ? (loc.clip.transition || 'cut') : 'cut';
-  const transMs = trans === 'cut' ? 0 : Math.min(loc.clipDur * 0.6, Number(loc.clip.transitionMs) || 450);
+  const maxTrans = loc.clipDur * (trans === 'video-bridge' ? 0.75 : 0.6);
+  const transMs = trans === 'cut' ? 0 : Math.min(maxTrans, Number(loc.clip.transitionMs) || (trans === 'video-bridge' ? 1200 : 450));
 
-  if (trans !== 'cut' && transMs > 0 && loc.localMs < transMs) {
+  if (trans === 'video-bridge' && transMs > 0 && loc.clip.transitionVideo) {
+    const bvid = filmState.bridgeVideos.get(loc.clip.transitionVideo);
+    if (loc.localMs < transMs) {
+      if (bvid && bvid.readyState >= 2 && Number.isFinite(bvid.duration) && bvid.duration > 0) {
+        const u = Math.max(0, Math.min(1, loc.localMs / transMs));
+        const targetSec = Math.min(bvid.duration - 0.02, u * bvid.duration);
+        if (Math.abs((bvid.currentTime || 0) - targetSec) > 0.04) {
+          try { bvid.currentTime = targetSec; } catch (_) {}
+        }
+        ctx.drawImage(bvid, 0, 0, W, H);
+      } else {
+        const prevClip = film.clips[loc.idx - 1];
+        const prevSc = prevClip ? filmState.sceneObjs.get(prevClip.sceneId) : null;
+        if (fBufA.width !== W || fBufA.height !== H) { fBufA.width = W; fBufA.height = H; }
+        if (fBufB.width !== W || fBufB.height !== H) { fBufB.width = W; fBufB.height = H; }
+        if (prevSc) window.renderSceneObject(fCtxA, prevSc, Number(prevSc.durationMs || 5000), { targetW: W, targetH: H, useCamera: true, showEasterEggs: filmState.showEasterEggs });
+        window.renderSceneObject(fCtxB, curSc, 0, { targetW: W, targetH: H, useCamera: true, showEasterEggs: filmState.showEasterEggs });
+        const u = Math.max(0, Math.min(1, loc.localMs / transMs));
+        ctx.drawImage(fBufA, 0, 0);
+        ctx.save(); ctx.globalAlpha = u; ctx.drawImage(fBufB, 0, 0); ctx.restore();
+      }
+    } else {
+      const scDur = Number(curSc.durationMs || loc.clipDur);
+      const sampleT = scDur > 0 ? Math.min(scDur, Math.max(0, loc.localMs - transMs)) : Math.max(0, loc.localMs - transMs);
+      window.renderSceneObject(ctx, curSc, sampleT, { targetW: W, targetH: H, useCamera: true, showEasterEggs: filmState.showEasterEggs });
+    }
+  } else if (trans !== 'cut' && transMs > 0 && loc.localMs < transMs) {
     const prevClip = film.clips[loc.idx - 1];
     const prevSc = filmState.sceneObjs.get(prevClip.sceneId);
     const u = Math.max(0, Math.min(1, loc.localMs / transMs));

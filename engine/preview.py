@@ -184,6 +184,39 @@ def _resolve_asset_path(root: str, scene_id: str, file_ref: str) -> str:
     return os.path.join(root, "library", file_ref)
 
 
+def _extract_video_frames(root: str, path: str, fps: int = 24, out_w: int = 1080, out_h: int = 1920) -> list[str]:
+    """Extract and cache video frames locally in .video_cache keyed by file mtime/size/resolution."""
+    if not path or not os.path.exists(path):
+        return []
+    fps = max(1, int(fps))
+    out_w = max(2, int(out_w))
+    out_h = max(2, int(out_h))
+    st = os.stat(path)
+    sig = hashlib.sha1(f"{path}:{st.st_size}:{int(st.st_mtime)}:{fps}:{out_w}x{out_h}".encode()).hexdigest()[:12]
+    cache_dir = os.path.join(root, ".video_cache", f"{sig}_{out_w}x{out_h}_{fps}")
+    done_flag = os.path.join(cache_dir, ".done")
+    if not os.path.exists(done_flag):
+        os.makedirs(cache_dir, exist_ok=True)
+        for fn in os.listdir(cache_dir):
+            if fn.endswith(".jpg"):
+                try:
+                    os.remove(os.path.join(cache_dir, fn))
+                except OSError:
+                    pass
+        vf = f"fps={fps},scale={out_w}:{out_h}:force_original_aspect_ratio=increase,crop={out_w}:{out_h}"
+        cmd = [
+            "ffmpeg", "-y", "-v", "error", "-i", path,
+            "-vf", vf, "-q:v", "2", os.path.join(cache_dir, "frame_%05d.jpg"),
+        ]
+        subprocess.run(cmd, check=True)
+        open(done_flag, "w").write("ok")
+    return [
+        os.path.join(cache_dir, fn)
+        for fn in sorted(os.listdir(cache_dir))
+        if fn.startswith("frame_") and fn.endswith(".jpg")
+    ]
+
+
 # ---------- Scene renderer ----------
 class SceneRenderer:
     def __init__(self, root, scene):
@@ -212,38 +245,10 @@ class SceneRenderer:
     def _video_frames(self, path, fps=24, out_w=1080, out_h=1920):
         if not path or not os.path.exists(path):
             return []
-        fps = max(1, int(fps))
-        out_w = max(2, int(out_w))
-        out_h = max(2, int(out_h))
-        key = (path, fps, out_w, out_h)
-        if key in self._video_cache:
-            return self._video_cache[key]
-        st = os.stat(path)
-        sig = hashlib.sha1(f"{path}:{st.st_size}:{int(st.st_mtime)}:{fps}:{out_w}x{out_h}".encode()).hexdigest()[:12]
-        cache_dir = os.path.join(self.root, ".video_cache", f"{sig}_{out_w}x{out_h}_{fps}")
-        done_flag = os.path.join(cache_dir, ".done")
-        if not os.path.exists(done_flag):
-            os.makedirs(cache_dir, exist_ok=True)
-            for fn in os.listdir(cache_dir):
-                if fn.endswith(".jpg"):
-                    try:
-                        os.remove(os.path.join(cache_dir, fn))
-                    except OSError:
-                        pass
-            vf = f"fps={fps},scale={out_w}:{out_h}:force_original_aspect_ratio=increase,crop={out_w}:{out_h}"
-            cmd = [
-                "ffmpeg", "-y", "-v", "error", "-i", path,
-                "-vf", vf, "-q:v", "2", os.path.join(cache_dir, "frame_%05d.jpg"),
-            ]
-            subprocess.run(cmd, check=True)
-            open(done_flag, "w").write("ok")
-        frames = [
-            os.path.join(cache_dir, fn)
-            for fn in sorted(os.listdir(cache_dir))
-            if fn.startswith("frame_") and fn.endswith(".jpg")
-        ]
-        self._video_cache[key] = frames
-        return frames
+        key = (path, max(1, int(fps)), max(2, int(out_w)), max(2, int(out_h)))
+        if key not in self._video_cache:
+            self._video_cache[key] = _extract_video_frames(self.root, path, fps=fps, out_w=out_w, out_h=out_h)
+        return self._video_cache[key]
 
     def _action(self, char_id, action_id, use_rife=True):
         key = (char_id, action_id, bool(use_rife))
@@ -786,10 +791,15 @@ def render_film_mp4(
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
     assert proc.stdin is not None
 
-    # Precompute clip start times
+    # Precompute clip start times + any native video-bridge frame caches
+    bridge_cache: dict[str, list[str]] = {}
     clip_spans = []
     acc = 0
     for idx, cl in enumerate(resolved_clips):
+        if idx > 0 and cl.get("transition") == "video-bridge" and cl.get("transitionVideo"):
+            bpath = _resolve_asset_path(root, cl["sceneId"], cl["transitionVideo"])
+            if bpath and bpath not in bridge_cache:
+                bridge_cache[bpath] = _extract_video_frames(root, bpath, fps=fps, out_w=W, out_h=H)
         clip_spans.append((idx, acc, acc + cl["durationMs"], cl))
         acc += cl["durationMs"]
 
@@ -803,10 +813,25 @@ def render_film_mp4(
         idx, start_ms, _, cl = cur_span
         local_ms = max(0.0, t_ms - start_ms)
         trans = cl.get("transition", "cut") if idx > 0 else "cut"
-        trans_ms = 0 if trans == "cut" else min(cl["durationMs"] * 0.6, float(cl.get("transitionMs") or 420))
+        max_trans = cl["durationMs"] * (0.75 if trans == "video-bridge" else 0.6)
+        trans_ms = 0 if trans == "cut" else min(max_trans, float(cl.get("transitionMs") or (1200 if trans == "video-bridge" else 420)))
 
         cur_r = renderers[cl["sceneId"]]
-        if trans != "cut" and trans_ms > 0 and local_ms < trans_ms:
+        if trans == "video-bridge" and trans_ms > 0 and cl.get("transitionVideo"):
+            bpath = _resolve_asset_path(root, cl["sceneId"], cl["transitionVideo"])
+            bframes = bridge_cache.get(bpath, [])
+            if bframes and local_ms < trans_ms:
+                u = max(0.0, min(1.0, local_ms / trans_ms))
+                b_idx = min(len(bframes) - 1, int(round(u * (len(bframes) - 1))))
+                frame_rgb = Image.open(bframes[b_idx]).convert("RGB")
+            else:
+                # Start receiving scene cleanly at t=0 right after the video bridge's last frame
+                sc_dur = float(cur_r.sc.get("durationMs") or cl["durationMs"])
+                sample_t = max(0.0, local_ms - trans_ms)
+                if sc_dur > 0:
+                    sample_t = min(sc_dur, sample_t)
+                frame_rgb = cur_r.render(sample_t, out_w=W, use_camera=True, show_easter_eggs=show_easter_eggs)
+        elif trans != "cut" and trans_ms > 0 and local_ms < trans_ms:
             prev_cl = resolved_clips[idx - 1]
             prev_r = renderers[prev_cl["sceneId"]]
             prev_end_t = min(float(prev_cl["scene"].get("durationMs") or prev_cl["durationMs"]), float(prev_cl["durationMs"]))

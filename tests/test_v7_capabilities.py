@@ -202,10 +202,59 @@ def test_phase1_rendered_mp4_if_present():
     print(f"[PASS] Phase 1 MP4 verified via ffprobe: 1080x1920 h264 yuv420p, {dur:.2f}s")
 
 
+def test_video_bridge_transition():
+    with tempfile.TemporaryDirectory() as tmp:
+        scenes_dir = os.path.join(tmp, "scenes")
+        clips_dir = os.path.join(tmp, "library", "clips")
+        os.makedirs(clips_dir, exist_ok=True)
+        os.makedirs(os.path.join(scenes_dir, "sc_a"), exist_ok=True)
+        os.makedirs(os.path.join(scenes_dir, "sc_b"), exist_ok=True)
+
+        # Solid red clip vs solid blue bridge clip -> distinct early frames
+        bridge_mp4 = os.path.join(clips_dir, "bridge.mp4")
+        subprocess.run([
+            "ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=blue:s=270x480:r=24:d=1.0",
+            "-pix_fmt", "yuv420p", bridge_mp4,
+        ], check=True)
+
+        sc_a = {
+            "id": "sc_a", "name": "Scene A", "width": 270, "height": 480, "durationMs": 500, "fps": 15,
+            "styleMode": "realism", "camera": {"keyframes": [{"t": 0, "x": 0, "y": 0, "zoom": 1.0}]},
+            "layers": [{"id": "b", "type": "bubble", "text": "A", "keyframes": [{"t": 0, "x": 135, "y": 240}]}],
+        }
+        sc_b = {
+            "id": "sc_b", "name": "Scene B", "width": 270, "height": 480, "durationMs": 1000, "fps": 15,
+            "styleMode": "realism", "camera": {"keyframes": [{"t": 0, "x": 0, "y": 0, "zoom": 1.0}]},
+            "layers": [{"id": "b", "type": "bubble", "text": "B", "keyframes": [{"t": 0, "x": 135, "y": 240}]}],
+        }
+        json.dump(sc_a, open(os.path.join(scenes_dir, "sc_a", "scene.json"), "w"))
+        json.dump(sc_b, open(os.path.join(scenes_dir, "sc_b", "scene.json"), "w"))
+
+        film = {
+            "id": "bridge_test", "width": 270, "height": 480, "fps": 15,
+            "audio": {"muteOnExport": True},
+            "clips": [
+                {"id": "c1", "sceneId": "sc_a", "durationMs": 400, "transition": "cut", "transitionMs": 0},
+                {"id": "c2", "sceneId": "sc_b", "durationMs": 1000, "transition": "video-bridge", "transitionVideo": "library/clips/bridge.mp4", "transitionMs": 500},
+            ],
+        }
+        out_mp4 = os.path.join(tmp, "out.mp4")
+        res = render_film_mp4(tmp, film, out_mp4)
+        assert res["ok"] and res["frames"] == 21
+        assert os.path.exists(out_mp4)
+        # Verify frame at 0.55s comes from blue video bridge (blue >> red)
+        frm = os.path.join(tmp, "bridge_frame.jpg")
+        subprocess.run(["ffmpeg", "-y", "-v", "error", "-ss", "0.55", "-i", out_mp4, "-vframes", "1", frm], check=True)
+        px = Image.open(frm).convert("RGB").getpixel((20, 20))
+        assert px[2] > 180 and px[0] < 60, f"Expected blue video-bridge frame, got {px}"
+        print("[PASS] Native video-bridge transition render & exact frame timing")
+
+
 if __name__ == "__main__":
     test_stepped_fps_easter_eggs_and_realism_stripoff()
     test_beat_analysis()
     test_scout_media()
     test_scene_lock_and_ab_takes_http()
+    test_video_bridge_transition()
     test_phase1_rendered_mp4_if_present()
     print("\nALL CELSTUDIO v7 CAPABILITY TESTS PASSED!")
