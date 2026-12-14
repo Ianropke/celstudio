@@ -12,6 +12,7 @@ from PIL import Image, ImageOps
 from engine.agent_tools import validate_scene_qa
 from engine.beats import analyze_music_sections
 from engine.neural_depth import estimate_depth_map
+from engine.studio_fabric import validate_fps
 from engine.subtitles import generate_voiceover_wav, transcribe_audio_whisper
 
 ASPECT_DIMS = {
@@ -192,8 +193,10 @@ def build_film_from_blueprint(
     initial_prompt: Optional[str] = None,
     enable_neural_depth: bool = True,
     max_clips: int = 12,
+    fps: int = 30,
 ) -> Dict[str, Any]:
     """Build a complete multi-scene CelStudio v9.1 project & film.json from a curated genre blueprint."""
+    fps_val = validate_fps(fps, default=30)
     bp_key = str(blueprint or "").strip().lower()
     if bp_key not in BLUEPRINTS:
         raise ValueError(f"Unknown blueprint '{blueprint}'. Choose one of: {', '.join(BLUEPRINTS)}")
@@ -318,7 +321,7 @@ def build_film_from_blueprint(
             ],
         }
         if is_vid:
-            base_layer["videoFps"] = 24
+            base_layer["videoFps"] = fps_val
             base_layer["targetW"] = W
             base_layer["targetH"] = H
 
@@ -440,7 +443,7 @@ def build_film_from_blueprint(
             "height": H,
             "aspect": aspect,
             "durationMs": dur_ms,
-            "fps": 30,
+            "fps": fps_val,
             "styleMode": style_mode,
             "fx": fx,
             "layers": layers,
@@ -474,7 +477,7 @@ def build_film_from_blueprint(
         "width": W,
         "height": H,
         "aspect": aspect,
-        "fps": 30,
+        "fps": fps_val,
         "bpm": (sec_info or {}).get("bpm") or 112.0,
         "globalEasterEggsVisible": True,
         "audio": film_audio,
@@ -496,6 +499,7 @@ def build_film_from_blueprint(
         "blueprint": bp_key,
         "title": title_clean,
         "aspect": aspect,
+        "fps": fps_val,
         "sceneIds": scene_ids,
         "skippedLockedScenes": skipped_locked,
         "clipCount": len(clips),

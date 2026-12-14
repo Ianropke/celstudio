@@ -8,6 +8,8 @@ import tempfile
 import numpy as np
 from PIL import Image, ImageFilter, ImageOps
 
+from engine.studio_fabric import heavy_compute_guard
+
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 VISION_BIN = os.path.join(ROOT_DIR, "bin", "vision_segment")
 VISION_SWIFT = os.path.join(ROOT_DIR, "scripts", "vision_segment.swift")
@@ -93,12 +95,13 @@ def segment_subject_mask(
         tmp_fd, tmp_out = tempfile.mkstemp(suffix=".png", prefix="cel_vmask_")
         os.close(tmp_fd)
         try:
-            proc = subprocess.run(
-                [vision_bin, os.path.abspath(image_path), tmp_out, mode],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=30,
-            )
+            with heavy_compute_guard("vision_segment_image", studio="celstudio"):
+                proc = subprocess.run(
+                    [vision_bin, os.path.abspath(image_path), tmp_out, mode],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=30,
+                )
             if proc.returncode == 0 and os.path.exists(tmp_out):
                 with Image.open(tmp_out) as vm:
                     cand = vm.convert("L")

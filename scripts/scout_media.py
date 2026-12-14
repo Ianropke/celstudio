@@ -12,17 +12,18 @@ import math
 import os
 import subprocess
 from datetime import datetime
+from pathlib import Path
+import sys
 from PIL import Image, ImageDraw, ImageOps, ExifTags
+
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT_DIR not in sys.path:
+    sys.path.insert(0, ROOT_DIR)
+
+from engine.photo_scout import LOCATION_BOXES, classify_gps, scout_photo_inbox
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif"}
 VIDEO_EXTS = {".mov", ".mp4", ".m4v", ".webm"}
-
-LOCATION_BOXES = [
-    ("gujarat", 20.0, 24.8, 68.0, 74.5),
-    ("tamil_nadu", 8.0, 13.6, 76.2, 80.4),
-    ("bavaria_south_germany", 47.2, 49.8, 9.5, 13.9),
-    ("copenhagen_frederiksberg", 55.5, 55.9, 12.3, 12.8),
-]
 
 
 def _rational_to_float(val) -> float | None:
@@ -260,9 +261,19 @@ def scout_media(root_dir: str, make_contact_sheets: bool = False) -> dict:
 def main():
     parser = argparse.ArgumentParser(description="CelStudio local EXIF/GPS media scouting helper")
     parser.add_argument("--root", default=os.path.dirname(os.path.dirname(os.path.abspath(__file__))), help="CelStudio root path")
+    parser.add_argument("--inbox", default=None, help="Optional folder to scout read-only via scout_photo_inbox")
+    parser.add_argument("--out", default=None, help="Optional output manifest JSON path for --inbox")
     parser.add_argument("--contact-sheets", action="store_true", help="Generate location contact sheets")
     args = parser.parse_args()
-    res = scout_media(os.path.abspath(args.root), make_contact_sheets=args.contact_sheets)
+    if args.inbox:
+        res = scout_photo_inbox(
+            args.inbox,
+            out_manifest_path=args.out,
+            make_contact_sheets=args.contact_sheets,
+            root=os.path.abspath(args.root),
+        )
+    else:
+        res = scout_media(os.path.abspath(args.root), make_contact_sheets=args.contact_sheets)
     print(json.dumps(res["summary"], indent=2))
 
 

@@ -30,7 +30,9 @@ swiftc -O "$ROOT/scripts/depth_anything.swift" -o "$ROOT/bin/depth_anything" \
   -framework CoreML -framework Vision -framework CoreImage -framework AppKit
 swiftc -O "$ROOT/scripts/metal_compositor.swift" -o "$ROOT/bin/metal_compositor" \
   -framework Metal -framework CoreImage -framework AppKit
-chmod +x "$ROOT/bin/"{vision_segment,depth_anything,metal_compositor}
+swiftc -O "$ROOT/scripts/image_meta.swift" -o "$ROOT/bin/image_meta" \
+  -framework ImageIO -framework Foundation
+chmod +x "$ROOT/bin/"{vision_segment,depth_anything,metal_compositor,image_meta}
 
 if [ "${SKIP_TESTS:-0}" != "1" ]; then
   echo "==> [2/5] Running all 8 regression test suites"
@@ -43,7 +45,8 @@ if [ "${SKIP_TESTS:-0}" != "1" ]; then
     tests/test_v82_photo_sketch_fusion.py \
     tests/test_v84_studio_platform.py \
     tests/test_v90_neural_metal_engine.py \
-    tests/test_v91_blueprints_and_packaging.py
+    tests/test_v91_blueprints_and_packaging.py \
+    tests/test_v92_studio_fabric.py
   do
     [ -f "$suite" ] && "$PY_BIN" "$suite"
   done
@@ -164,7 +167,7 @@ rsync -a --delete --exclude '__pycache__' --exclude '*.pyc' "$ROOT/engine/" "$CE
 rsync -a --delete "$ROOT/static/" "$CEL_RES/static/"
 rsync -a --delete --exclude '__pycache__' --exclude '*.pyc' "$ROOT/scripts/" "$CEL_RES/scripts/"
 rsync -a --delete --exclude '__pycache__' --exclude '*.pyc' --exclude '*.png' --exclude '*.mp4' "$ROOT/tests/" "$CEL_RES/tests/"
-for hb in vision_segment depth_anything metal_compositor; do
+for hb in vision_segment depth_anything metal_compositor image_meta; do
   cp -f "$ROOT/bin/$hb" "$CEL_RES/bin/$hb"
   chmod +x "$CEL_RES/bin/$hb"
 done
@@ -226,7 +229,8 @@ for req in \
   "$MNT_DIR/CelStudio.app/Contents/Resources/celstudio/engine/blueprints.py" \
   "$MNT_DIR/CelStudio.app/Contents/Resources/celstudio/bin/vision_segment" \
   "$MNT_DIR/CelStudio.app/Contents/Resources/celstudio/bin/depth_anything" \
-  "$MNT_DIR/CelStudio.app/Contents/Resources/celstudio/bin/metal_compositor"
+  "$MNT_DIR/CelStudio.app/Contents/Resources/celstudio/bin/metal_compositor" \
+  "$MNT_DIR/CelStudio.app/Contents/Resources/celstudio/bin/image_meta"
 do
   [ -e "$req" ] || { echo "Missing inside mounted DMG: $req" >&2; exit 1; }
 done

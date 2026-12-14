@@ -11,6 +11,8 @@ import wave
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
+from engine.studio_fabric import heavy_compute_guard
+
 ENGINE_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
@@ -28,7 +30,13 @@ def find_whisper_cli() -> str | None:
 
 
 def find_whisper_model(root: str | None = None) -> str | None:
-    """Locate GGML Whisper model weights in models/."""
+    """Locate GGML Whisper model weights in CELSTUDIO_MODELS_DIR or models/."""
+    env_dir = os.environ.get("CELSTUDIO_MODELS_DIR")
+    if env_dir and os.path.isdir(env_dir):
+        for fn in ("ggml-base.bin", "ggml-small.bin", "ggml-tiny.bin", "ggml-base.en.bin", "ggml-tiny.en.bin"):
+            cand = os.path.join(env_dir, fn)
+            if os.path.exists(cand) and os.path.getsize(cand) > 100_000:
+                return cand
     bases = [root, ENGINE_ROOT] if root else [ENGINE_ROOT]
     for b in bases:
         if not b:
@@ -117,7 +125,8 @@ def transcribe_audio_whisper(
         ]
         if initial_prompt and str(initial_prompt).strip():
             cmd += ["--prompt", str(initial_prompt).strip()]
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+        with heavy_compute_guard("whisper_cli", studio="celstudio"):
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
         json_p = f"{out_prefix}.json"
         if proc.returncode != 0 or not os.path.exists(json_p):
             raise RuntimeError(f"whisper-cli failed: {proc.stderr.strip()}")

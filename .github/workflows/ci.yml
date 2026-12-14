@@ -29,8 +29,9 @@ jobs:
           swiftc -O scripts/vision_segment.swift -o bin/vision_segment -framework Vision -framework CoreImage -framework AppKit
           swiftc -O scripts/depth_anything.swift -o bin/depth_anything -framework CoreML -framework Vision -framework CoreImage -framework AppKit
           swiftc -O scripts/metal_compositor.swift -o bin/metal_compositor -framework Metal -framework CoreImage -framework AppKit
+          swiftc -O scripts/image_meta.swift -o bin/image_meta -framework ImageIO -framework Foundation
 
-      - name: Run CelStudio v3–v9.0 unit & integration tests
+      - name: Run CelStudio v3–v9.2 unit & integration tests
         run: |
           python tests/test_v3_pipeline.py
           python tests/test_v7_capabilities.py
@@ -40,3 +41,4 @@ jobs:
           python tests/test_v84_studio_platform.py
           python tests/test_v90_neural_metal_engine.py
           python tests/test_v91_blueprints_and_packaging.py
+          python tests/test_v92_studio_fabric.py

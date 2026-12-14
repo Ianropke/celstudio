@@ -14,6 +14,7 @@ from PIL import Image
 from engine.motion import eval_keyframes_v8
 from engine.preview import SceneRenderer, _resolve_asset_path
 from engine.rig_landmarks import resolve_layer_anchor_world
+from engine.studio_fabric import ALLOWED_FPS, resolve_library_uri
 
 
 def _key_chroma_frame(im: Image.Image, chroma_color: str = "green", despill: bool = True) -> Image.Image:
@@ -303,8 +304,13 @@ def build_puppet_rig(
     return {"ok": True, "sceneId": scene_id, "rigId": rig_id, "layersCreated": created_ids}
 
 
-def validate_scene_qa(root: str, scene_id: str) -> dict:
-    """Pre-render scene QA audit: Instagram Safe Zones, reading speed, face overlap, missing assets & motion blur."""
+def validate_scene_qa(
+    root: str,
+    scene_id: str,
+    film_id: str | None = None,
+    silent_tail_ms: int | None = None,
+) -> dict:
+    """Pre-render scene QA audit: Instagram Safe Zones, reading speed, face overlap, FPS, silent tail & missing assets."""
     sp = os.path.join(root, "scenes", scene_id, "scene.json")
     if not os.path.exists(sp):
         raise FileNotFoundError(f"Scene not found: {scene_id}")
@@ -316,6 +322,44 @@ def validate_scene_qa(root: str, scene_id: str) -> dict:
 
     issues: list[dict] = []
     layers = sc.get("layers") or []
+
+    # 0. FPS contract & optional parent film / planned silent tail check
+    sc_fps = sc.get("fps")
+    if sc_fps is not None and int(round(float(sc_fps))) not in ALLOWED_FPS:
+        issues.append({
+            "severity": "warning", "layerId": None, "code": "non_standard_fps",
+            "message": f"Scene fps={sc_fps} is outside unified contract {list(ALLOWED_FPS)}.",
+        })
+
+    eff_silent_tail = float(silent_tail_ms or 0.0)
+    if film_id:
+        fp_film = os.path.join(root, "films", _slugify_id(film_id), "film.json")
+        if os.path.exists(fp_film):
+            fdoc = json.load(open(fp_film, encoding="utf-8"))
+            ffps = fdoc.get("fps")
+            if ffps is not None and sc_fps is not None and int(round(float(ffps))) != int(round(float(sc_fps))):
+                issues.append({
+                    "severity": "warning", "layerId": None, "code": "fps_mismatch",
+                    "message": f"Scene fps ({sc_fps}) differs from parent film '{film_id}' fps ({ffps}).",
+                })
+            if silent_tail_ms is None:
+                eff_silent_tail = float((fdoc.get("audio") or {}).get("silentTailMs") or fdoc.get("silentTailMs") or 0.0)
+
+    if eff_silent_tail > 0.0:
+        cutoff = max(0.0, dur - eff_silent_tail)
+        issues.append({
+            "severity": "info", "layerId": None, "code": "planned_silent_tail",
+            "message": f"Planned silent tail of {int(round(eff_silent_tail))} ms verified (audio cutoff at {int(round(cutoff))} ms).",
+        })
+        for sfx in sc.get("sfx") or []:
+            if sfx.get("enabled", True) is False:
+                continue
+            at_ms = float(sfx.get("atMs") or 0.0)
+            if at_ms >= cutoff:
+                issues.append({
+                    "severity": "warning", "layerId": sfx.get("id"), "code": "audio_in_silent_tail",
+                    "message": f"Scene SFX '{sfx.get('id')}' starts at {int(at_ms)} ms inside planned silent tail (>= {int(cutoff)} ms).",
+                })
 
     # Collect character head boxes to detect dialogue bubble overlap
     head_pts: list[tuple[str, float, float]] = []
@@ -334,10 +378,15 @@ def validate_scene_qa(root: str, scene_id: str) -> dict:
         lid = l.get("id", "?")
         typ = l.get("type")
 
-        # 1. Missing assets check
+        # 1. Missing assets check (including studio:// URIs)
         if typ in ("image", "video") and l.get("file"):
-            fp = _resolve_asset_path(root, scene_id, l["file"])
-            if not os.path.exists(fp):
+            fref = str(l["file"])
+            if fref.startswith("studio://"):
+                res_p = resolve_library_uri(fref)
+                fp = str(res_p) if res_p else ""
+            else:
+                fp = _resolve_asset_path(root, scene_id, fref)
+            if not fp or not os.path.exists(fp):
                 issues.append({"severity": "error", "layerId": lid, "code": "missing_asset", "message": f"Missing file: {l['file']}"})
         if l.get("occlusionMask"):
             mp = _resolve_asset_path(root, scene_id, l["occlusionMask"])

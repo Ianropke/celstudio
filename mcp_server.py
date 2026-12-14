@@ -34,12 +34,14 @@ from engine.analysis import apply_timing_preset, compute_gap_scores
 from engine.audio_mix import configure_film_audio_ducking
 from engine.beats import analyze_music_sections
 from engine.blueprints import build_film_from_blueprint, list_blueprints
+from engine.bridge import complete_bridge_span, ingest_bridge_span
 from engine.depth_matte import extract_ink_contours, slice_photo_depth_layers
 from engine.gpu_compositor import benchmark_metal_vs_cpu, get_metal_info
 from engine.interpolator import ensure_action_smooth_rife
 from engine.lipsync import analyze_lipsync
 from engine.mixed_media import track_video_planar, track_video_point
 from engine.neural_depth import estimate_depth_map
+from engine.photo_scout import scout_photo_inbox
 from engine.preview import (
     action_contact_sheet,
     film_contact_sheet,
@@ -49,6 +51,14 @@ from engine.preview import (
     to_png_bytes,
 )
 from engine.rig_landmarks import detect_character_anchors, resolve_layer_anchor_world
+from engine.studio_fabric import (
+    ALLOWED_FPS,
+    ASSET_TYPES,
+    BridgeSpanStore,
+    StudioLibrary,
+    evict_lru_dir_cache,
+    validate_fps,
+)
 from engine.subtitles import generate_voiceover_wav, transcribe_audio_whisper
 from engine.video_matte import generate_video_occlusion_matte
 
@@ -94,6 +104,16 @@ def _load_scene(scene_id: str) -> tuple[str, dict]:
     if not os.path.exists(p):
         raise ValueError(f"Scenen '{sid}' findes ikke")
     return p, _read_json(p)
+
+
+def _load_scene_for_edit(scene_id: str, force: bool = False) -> tuple[str, dict]:
+    """Centralized Scene Lock guard (HTTP 423 semantics) for all mutating MCP scene tools."""
+    p, sc = _load_scene(scene_id)
+    if sc.get("locked") is True and not force:
+        raise PermissionError(
+            f"HTTP 423: Scene '{sc.get('id', scene_id)}' is locked. Unlock it before editing (or pass force=True)."
+        )
+    return p, sc
 
 
 def _text_res(obj) -> dict:
@@ -165,7 +185,13 @@ def tool_list_project(_args: dict) -> dict:
                     "sfxTracks": len(fd.get("sfxTracks", [])),
                 })
 
-    return _text_res({"root": ROOT, "characters": chars, "scenes": scenes, "films": films})
+    return _text_res({
+        "root": ROOT,
+        "characters": chars,
+        "scenes": scenes,
+        "films": films,
+        "studioLibrary": StudioLibrary().status(celstudio_root=ROOT),
+    })
 
 
 def tool_get_scene(args: dict) -> dict:
@@ -178,6 +204,7 @@ def tool_create_scene(args: dict) -> dict:
     aspect = args.get("aspect", "9:16")
     if aspect not in ASPECT_PRESETS:
         raise ValueError(f"Ukendt billedformat '{aspect}' (brug 9:16, 4:5, 1:1 eller 16:9)")
+    fps_val = validate_fps(args.get("fps"), default=30)
     w, h = ASPECT_PRESETS[aspect]
     p = _safe("scenes", sid, "scene.json")
     if os.path.exists(p):
@@ -191,7 +218,8 @@ def tool_create_scene(args: dict) -> dict:
         "width": w,
         "height": h,
         "durationMs": dur,
-        "fps": int(args.get("fps", 30)),
+        "fps": fps_val,
+        "locked": False,
         "styleMode": args.get("styleMode", "spiderverse" if aspect == "9:16" else "classic"),
         "fx": args.get("fx") or {},
         "camera": {"keyframes": [{"t": 0, "x": 0, "y": 0, "zoom": 1.0, "ease": "easeInOut"}]},
@@ -199,7 +227,7 @@ def tool_create_scene(args: dict) -> dict:
         "comments": [],
     }
     _write_json(p, sc)
-    return _text_res({"created": sid, "aspect": aspect, "width": w, "height": h, "durationMs": dur})
+    return _text_res({"created": sid, "aspect": aspect, "width": w, "height": h, "durationMs": dur, "fps": fps_val})
 
 
 def _upsert_kf(kfs: list, t: float, patch: dict, snap: int = 90) -> dict:
@@ -215,7 +243,7 @@ def _upsert_kf(kfs: list, t: float, patch: dict, snap: int = 90) -> dict:
 
 
 def tool_set_camera_keyframe(args: dict) -> dict:
-    p, sc = _load_scene(args["sceneId"])
+    p, sc = _load_scene_for_edit(args["sceneId"], force=bool(args.get("force", False)))
     cam = sc.setdefault("camera", {"keyframes": []})
     for k in ("focalX", "focalY"):
         if args.get(k) is not None:
@@ -235,7 +263,7 @@ def tool_set_camera_keyframe(args: dict) -> dict:
 
 
 def tool_upsert_layer_keyframe(args: dict) -> dict:
-    p, sc = _load_scene(args["sceneId"])
+    p, sc = _load_scene_for_edit(args["sceneId"], force=bool(args.get("force", False)))
     layer = next((l for l in sc.get("layers", []) if l["id"] == args["layerId"]), None)
     if not layer:
         raise ValueError(f"Laget '{args['layerId']}' findes ikke i '{sc['id']}'")
@@ -257,7 +285,7 @@ def tool_upsert_layer_keyframe(args: dict) -> dict:
 
 
 def tool_add_bubble(args: dict) -> dict:
-    p, sc = _load_scene(args["sceneId"])
+    p, sc = _load_scene_for_edit(args["sceneId"], force=bool(args.get("force", False)))
     W, H = sc.get("width", 1080), sc.get("height", 1920)
     lid = _slug(args.get("layerId") or f"bubble_{len(sc.get('layers', [])) + 1}")
     style = args.get("bubbleStyle", "speech")
@@ -299,7 +327,7 @@ def tool_add_bubble(args: dict) -> dict:
 
 
 def tool_add_layer(args: dict) -> dict:
-    p, sc = _load_scene(args["sceneId"])
+    p, sc = _load_scene_for_edit(args["sceneId"], force=bool(args.get("force", False)))
     W, H = sc.get("width", 1080), sc.get("height", 1920)
     typ = args["type"]
     lid = _slug(args.get("layerId") or f"{typ}_{len(sc.get('layers', [])) + 1}")
@@ -342,7 +370,7 @@ def tool_add_layer(args: dict) -> dict:
 
 
 def tool_delete_layer(args: dict) -> dict:
-    p, sc = _load_scene(args["sceneId"])
+    p, sc = _load_scene_for_edit(args["sceneId"], force=bool(args.get("force", False)))
     before = len(sc.get("layers", []))
     sc["layers"] = [l for l in sc.get("layers", []) if l.get("id") != args["layerId"]]
     _write_json(p, sc)
@@ -350,7 +378,7 @@ def tool_delete_layer(args: dict) -> dict:
 
 
 def tool_update_layer(args: dict) -> dict:
-    p, sc = _load_scene(args["sceneId"])
+    p, sc = _load_scene_for_edit(args["sceneId"], force=bool(args.get("force", False)))
     layer = next((l for l in sc.get("layers", []) if l["id"] == args["layerId"]), None)
     if not layer:
         raise ValueError(f"Laget '{args['layerId']}' findes ikke i '{sc['id']}'")
@@ -370,7 +398,7 @@ def tool_update_layer(args: dict) -> dict:
 
 
 def tool_update_scene_fx(args: dict) -> dict:
-    p, sc = _load_scene(args["sceneId"])
+    p, sc = _load_scene_for_edit(args["sceneId"], force=bool(args.get("force", False)))
     if args.get("styleMode"):
         sc["styleMode"] = args["styleMode"]
     if args.get("sfx") is not None:
@@ -384,6 +412,7 @@ def tool_update_scene_fx(args: dict) -> dict:
 
 
 def tool_build_puppet_rig(args: dict) -> dict:
+    _load_scene_for_edit(args["sceneId"], force=bool(args.get("force", False)))
     res = build_puppet_rig(
         ROOT,
         _slug(args["sceneId"]),
@@ -411,6 +440,7 @@ def tool_detect_character_anchors(args: dict) -> dict:
 
 
 def tool_apply_acting_preset(args: dict) -> dict:
+    _load_scene_for_edit(args["sceneId"], force=bool(args.get("force", False)))
     res = apply_acting_preset(
         ROOT,
         _slug(args["sceneId"]),
@@ -424,7 +454,7 @@ def tool_apply_acting_preset(args: dict) -> dict:
 
 
 def tool_add_eye_blink(args: dict) -> dict:
-    p, sc = _load_scene(args["sceneId"])
+    p, sc = _load_scene_for_edit(args["sceneId"], force=bool(args.get("force", False)))
     pid = args["parentLayerId"]
     t_in = float(args.get("inMs") or 0.0)
     pt = resolve_layer_anchor_world(ROOT, sc, pid, "eyes", t_in)
@@ -466,7 +496,7 @@ def tool_track_video_point(args: dict) -> dict:
         max_frames=int(args.get("maxFrames", 150)),
     )
     if args.get("sceneId") and args.get("layerId"):
-        p, sc = _load_scene(args["sceneId"])
+        p, sc = _load_scene_for_edit(args["sceneId"], force=bool(args.get("force", False)))
         layer = next((l for l in sc.get("layers", []) if l.get("id") == args["layerId"]), None)
         if not layer:
             raise ValueError(f"Laget '{args['layerId']}' findes ikke i '{sc['id']}'")
@@ -482,7 +512,12 @@ def tool_track_video_point(args: dict) -> dict:
 
 
 def tool_validate_scene_qa(args: dict) -> dict:
-    return _text_res(validate_scene_qa(ROOT, _slug(args["sceneId"])))
+    return _text_res(validate_scene_qa(
+        ROOT,
+        _slug(args["sceneId"]),
+        film_id=args.get("filmId"),
+        silent_tail_ms=args.get("silentTailMs"),
+    ))
 
 
 def tool_segment_and_slice_depth(args: dict) -> dict:
@@ -523,7 +558,7 @@ def tool_track_video_planar(args: dict) -> dict:
         max_frames=int(args.get("maxFrames", 120)),
     )
     if args.get("sceneId") and args.get("layerId"):
-        p, sc = _load_scene(args["sceneId"])
+        p, sc = _load_scene_for_edit(args["sceneId"], force=bool(args.get("force", False)))
         layer = next((l for l in sc.get("layers", []) if l.get("id") == args["layerId"]), None)
         if not layer:
             raise ValueError(f"Laget '{args['layerId']}' findes ikke i '{sc['id']}'")
@@ -547,7 +582,7 @@ def tool_track_video_planar(args: dict) -> dict:
 
 
 def tool_add_ink_path_layer(args: dict) -> dict:
-    p, sc = _load_scene(args["sceneId"])
+    p, sc = _load_scene_for_edit(args["sceneId"], force=bool(args.get("force", False)))
     lid = _slug(args.get("layerId") or f"inkpath_{len(sc.get('layers', [])) + 1}")
     layer = {
         "id": lid,
@@ -579,7 +614,7 @@ def tool_add_ink_path_layer(args: dict) -> dict:
 
 
 def tool_build_freeze_sketch_beat(args: dict) -> dict:
-    p, sc = _load_scene(args["sceneId"])
+    p, sc = _load_scene_for_edit(args["sceneId"], force=bool(args.get("force", False)))
     layer = next((l for l in sc.get("layers", []) if l.get("id") == args["layerId"]), None)
     if not layer:
         raise ValueError(f"Laget '{args['layerId']}' findes ikke i '{sc['id']}'")
@@ -647,7 +682,7 @@ def tool_extract_scene_anchor(args: dict) -> dict:
 
 
 def tool_generate_lipsync_layer(args: dict) -> dict:
-    p, sc = _load_scene(args["sceneId"])
+    p, sc = _load_scene_for_edit(args["sceneId"], force=bool(args.get("force", False)))
     ap = args["audioPath"]
     if not os.path.isabs(ap):
         ap = os.path.join(ROOT, ap)
@@ -744,8 +779,10 @@ def tool_update_film_clips(args: dict) -> dict:
     if "aspect" in args and args["aspect"] in ASPECT_PRESETS:
         film["aspect"] = args["aspect"]
         film["width"], film["height"] = ASPECT_PRESETS[args["aspect"]]
+    if args.get("fps") is not None:
+        film["fps"] = validate_fps(args["fps"])
     _write_json(fjson, film)
-    return _text_res({"filmId": fid, "clips": clips, "totalDurationMs": sum(c["durationMs"] for c in clips)})
+    return _text_res({"filmId": fid, "clips": clips, "fps": film.get("fps", 30), "totalDurationMs": sum(c["durationMs"] for c in clips)})
 
 
 def tool_update_film_audio_sfx(args: dict) -> dict:
@@ -755,7 +792,18 @@ def tool_update_film_audio_sfx(args: dict) -> dict:
         raise ValueError(f"Filmen '{fid}' findes ikke")
     film = _read_json(fjson)
     if args.get("audio") is not None:
-        film["audio"] = args["audio"]
+        film["audio"] = dict(args["audio"])
+    aud = film.setdefault("audio", {})
+    if args.get("audioStartOffsetMs") is not None:
+        off_ms = max(0, int(args["audioStartOffsetMs"]))
+        aud["offsetMs"] = off_ms
+        aud["audioStartOffsetMs"] = off_ms
+    if args.get("muteMusicOnExport") is not None:
+        m = bool(args["muteMusicOnExport"])
+        aud["muteOnExport"] = m
+        aud["muteMusicOnExport"] = m
+    if args.get("silentTailMs") is not None:
+        aud["silentTailMs"] = max(0, int(args["silentTailMs"]))
     if args.get("sfxTracks") is not None:
         film["sfxTracks"] = args["sfxTracks"]
     _write_json(fjson, film)
@@ -771,6 +819,7 @@ def tool_render_film_mp4(args: dict) -> dict:
     out_p = args.get("outPath") or os.path.join(ROOT, "exports", f"{fid}_{args.get('sceneId') or 'render'}.mp4")
     if not os.path.isabs(out_p):
         out_p = os.path.join(ROOT, out_p)
+    req_fps = validate_fps(args["fps"]) if args.get("fps") is not None else None
     res = render_film_mp4(
         ROOT,
         film,
@@ -781,6 +830,11 @@ def tool_render_film_mp4(args: dict) -> dict:
         hw_accel=bool(args.get("hwAccel", True)),
         gpu_accel=bool(args.get("gpuAccel", True)),
         show_subtitles=bool(args.get("showSubtitles", True)),
+        mute_music_on_export=args.get("muteMusicOnExport"),
+        audio_start_offset_ms=args.get("audioStartOffsetMs"),
+        silent_tail_ms=args.get("silentTailMs"),
+        strip_audio=bool(args.get("stripAudio", False)),
+        fps=req_fps,
     )
     return _text_res(res)
 
@@ -796,7 +850,7 @@ def tool_estimate_depth_map(args: dict) -> dict:
 
 
 def tool_apply_depth_parallax_fx(args: dict) -> dict:
-    p, sc = _load_scene(args["sceneId"])
+    p, sc = _load_scene_for_edit(args["sceneId"], force=bool(args.get("force", False)))
     lid = args.get("layerId")
     layer = next((l for l in sc.get("layers", []) if l.get("id") == lid), None) if lid else next(
         (l for l in sc.get("layers", []) if l.get("type") == "image"), None
@@ -838,7 +892,7 @@ def tool_transcribe_audio_subtitles(args: dict) -> dict:
 
 
 def tool_add_subtitle_track(args: dict) -> dict:
-    p, sc = _load_scene(args["sceneId"])
+    p, sc = _load_scene_for_edit(args["sceneId"], force=bool(args.get("force", False)))
     cues = args.get("cues")
     if cues is None and args.get("audioPath"):
         ap = args["audioPath"]
@@ -867,7 +921,7 @@ def tool_add_subtitle_track(args: dict) -> dict:
 
 
 def tool_generate_voiceover_and_captions(args: dict) -> dict:
-    p, sc = _load_scene(args["sceneId"])
+    p, sc = _load_scene_for_edit(args["sceneId"], force=bool(args.get("force", False)))
     sid = sc["id"]
     vo_name = args.get("audioFile") or "voiceover_v9.wav"
     out_wav = os.path.join(ROOT, "scenes", sid, "assets", vo_name)
@@ -940,6 +994,7 @@ def tool_build_film_from_blueprint(args: dict) -> dict:
         initial_prompt=args.get("initialPrompt"),
         enable_neural_depth=bool(args.get("enableNeuralDepth", True)),
         max_clips=int(args.get("maxClips", 12)),
+        fps=validate_fps(args.get("fps"), default=30),
     )
     return _text_res(res)
 
@@ -1044,17 +1099,116 @@ def tool_render_action_contact_sheet(args: dict) -> dict:
     return _img_res(img, f"Frame-kontaktark for {cid}/{aid} ({img.size[0]}×{img.size[1]} px)")
 
 
+def tool_studio_library(args: dict) -> dict:
+    action = str(args.get("action") or "status").strip().lower()
+    lib = StudioLibrary(args.get("libraryRoot"))
+    if action == "status":
+        return _text_res(lib.status(celstudio_root=ROOT))
+    if action == "list":
+        items = lib.list_assets(
+            asset_type=args.get("assetType"),
+            query=args.get("query"),
+            resolve_paths=bool(args.get("resolvePaths", False)),
+        )
+        return _text_res({"ok": True, "count": len(items), "items": items})
+    if action == "get":
+        return _text_res(lib.get(
+            args["assetType"],
+            args["assetId"],
+            resolve_paths=bool(args.get("resolvePaths", True)),
+        ))
+    if action == "upsert":
+        doc = lib.upsert(
+            args["assetType"],
+            args["payload"],
+            copy_media=bool(args.get("copyMedia", False)),
+        )
+        return _text_res({"ok": True, "asset": doc})
+    if action == "delete":
+        removed = lib.delete(args["assetType"], args["assetId"])
+        return _text_res({"ok": True, "deleted": removed})
+    if action == "resolve":
+        return _text_res(lib.resolve_ref(args["uri"]))
+    if action == "prune_cache":
+        max_mb = max(64, int(args.get("maxVideoCacheMb") or os.environ.get("CELSTUDIO_VIDEO_CACHE_MAX_MB", "2048")))
+        ev = evict_lru_dir_cache(os.path.join(ROOT, ".video_cache"), max_mb * 1024 * 1024)
+        return _text_res({"ok": True, "maxVideoCacheMb": max_mb, **ev})
+    raise ValueError(f"Ukendt studio_library action: '{action}'")
+
+
+def tool_bridge_span(args: dict) -> dict:
+    action = str(args.get("action") or "status").strip().lower()
+    lib_root = args.get("libraryRoot")
+    if action == "ingest":
+        return _text_res(ingest_bridge_span(
+            ROOT,
+            args["spanId"],
+            scene_id=args.get("sceneId"),
+            film_id=args.get("filmId"),
+            take=args.get("take"),
+            force=bool(args.get("force", False)),
+            library_root=lib_root,
+        ))
+    if action == "complete":
+        return _text_res(complete_bridge_span(
+            ROOT,
+            args["spanId"],
+            film_id=args.get("filmId"),
+            scene_id=args.get("sceneId"),
+            mute_music_on_export=bool(args.get("muteMusicOnExport", True)),
+            audio_start_offset_ms=args.get("audioStartOffsetMs"),
+            silent_tail_ms=int(args.get("silentTailMs", 0)),
+            strip_audio=bool(args.get("stripAudio", False)),
+            hw_accel=bool(args.get("hwAccel", True)),
+            gpu_accel=bool(args.get("gpuAccel", True)),
+            workers=args.get("workers"),
+            library_root=lib_root,
+        ))
+    store = BridgeSpanStore(lib_root)
+    if action == "list":
+        spans = store.list_spans(status=args.get("status"), project_id=args.get("projectId"))
+        return _text_res({"ok": True, "count": len(spans), "spans": spans})
+    if action == "status":
+        if args.get("spanId"):
+            return _text_res({"ok": True, "span": store.load_span(args["spanId"])})
+        spans = store.list_spans(status=args.get("status"), project_id=args.get("projectId"))
+        return _text_res({"ok": True, "count": len(spans), "spans": spans})
+    raise ValueError(f"Ukendt bridge_span action: '{action}'")
+
+
+def tool_scout_photo_inbox(args: dict) -> dict:
+    mdir = args["mediaDir"]
+    abs_mdir = mdir if os.path.isabs(mdir) else os.path.join(ROOT, mdir)
+    out_m = args.get("outManifestPath")
+    abs_out = (out_m if os.path.isabs(out_m) else os.path.join(ROOT, out_m)) if out_m else None
+    cdir = args.get("contactSheetDir")
+    abs_cdir = (cdir if os.path.isabs(cdir) else os.path.join(ROOT, cdir)) if cdir else None
+    res = scout_photo_inbox(
+        abs_mdir,
+        out_manifest_path=abs_out,
+        library_root=args.get("libraryRoot"),
+        cluster_radius_km=float(args.get("clusterRadiusKm", 25.0)),
+        blur_threshold=float(args.get("blurThreshold", 45.0)),
+        dup_hamming_max=int(args.get("dupHammingMax", 6)),
+        make_contact_sheets=bool(args.get("makeContactSheets", False)),
+        contact_sheet_dir=abs_cdir,
+        include_videos=bool(args.get("includeVideos", False)),
+        root=ROOT,
+    )
+    return _text_res(res)
+
+
 # ---------- MCP værktøjs-katalog (48 tools) ----------
 TOOLS = [
     ("list_project", "Vis oversigt over alle karakterer, handlinger, scener og film i CelStudio.",
      {"type": "object", "properties": {}}, tool_list_project),
     ("get_scene", "Hent alle detaljer (lag, keyframes, kamera, fx, billedformat) for en scene.",
      {"type": "object", "required": ["sceneId"], "properties": {"sceneId": {"type": "string"}}}, tool_get_scene),
-    ("create_scene", "Opret en ny scene i valgfrit billedformat (9:16, 4:5, 1:1 eller 16:9).",
+    ("create_scene", "Opret en ny scene i valgfrit billedformat (9:16, 4:5, 1:1 eller 16:9) og fps (24, 25, 30).",
      {"type": "object", "required": ["name"], "properties": {
          "name": {"type": "string"}, "sceneId": {"type": "string"},
          "aspect": {"type": "string", "enum": ["9:16", "4:5", "1:1", "16:9"]},
-         "durationMs": {"type": "integer"}, "fps": {"type": "integer"},
+         "durationMs": {"type": "integer"}, "fps": {"type": "integer", "enum": list(ALLOWED_FPS)},
          "styleMode": {"type": "string"}, "fx": {"type": "object"}}}, tool_create_scene),
     ("set_camera_keyframe", "Sæt kamera-keyframe (pan x/y, zoom 0.5–3.5×, focalX/Y og easing-kurve).",
      {"type": "object", "required": ["sceneId", "tMs"], "properties": {
@@ -1135,8 +1289,9 @@ TOOLS = [
          "sceneId": {"type": "string"}, "layerId": {"type": "string"},
          "targetW": {"type": "integer"}, "targetH": {"type": "integer"}, "fps": {"type": "integer"},
          "offsetX": {"type": "number"}, "offsetY": {"type": "number"}, "inMs": {"type": "number"}}}, tool_track_video_point),
-    ("validate_scene_qa", "Kør pre-render QA-kontrol: Instagram Safe Zones, læsehastighed, ansigtsoverlap og manglende filer.",
-     {"type": "object", "required": ["sceneId"], "properties": {"sceneId": {"type": "string"}}}, tool_validate_scene_qa),
+    ("validate_scene_qa", "Kør pre-render QA-kontrol: Instagram Safe Zones, læsehastighed, ansigtsoverlap, FPS, silent tail og manglende filer.",
+     {"type": "object", "required": ["sceneId"], "properties": {
+         "sceneId": {"type": "string"}, "filmId": {"type": "string"}, "silentTailMs": {"type": "integer"}}}, tool_validate_scene_qa),
     ("segment_and_slice_depth", "Split foto i 2.5D dybdelag (bg, mid, fg) + geometri-låst ink overlay via Apple Vision.",
      {"type": "object", "required": ["imagePath"], "properties": {
          "imagePath": {"type": "string"}, "outDir": {"type": "string"}, "mode": {"type": "string"}}}, tool_segment_and_slice_depth),
@@ -1187,19 +1342,24 @@ TOOLS = [
      {"type": "object", "required": ["charId", "actionId"], "properties": {
          "charId": {"type": "string"}, "actionId": {"type": "string"},
          "factor": {"type": "integer"}, "modelName": {"type": "string"}}}, tool_run_rife_action),
-    ("update_film_clips", "Sæt klip-rækkefølge, varighed, overgange (inkl. video-bridge) og J/L-cut lydoverlap i film.json.",
+    ("update_film_clips", "Sæt klip-rækkefølge, varighed, fps (24/25/30), overgange (inkl. video-bridge) og J/L-cut lydoverlap i film.json.",
      {"type": "object", "required": ["filmId", "clips"], "properties": {
          "filmId": {"type": "string"}, "aspect": {"type": "string", "enum": ["9:16", "4:5", "1:1", "16:9"]},
-         "clips": {"type": "array"}}}, tool_update_film_clips),
-    ("update_film_audio_sfx", "Opdatér hovedmusik og film-omspændende SFX-spor (preset eller lydfil) i en film.",
+         "fps": {"type": "integer", "enum": list(ALLOWED_FPS)}, "clips": {"type": "array"}}}, tool_update_film_clips),
+    ("update_film_audio_sfx", "Opdatér hovedmusik, audioStartOffsetMs, muteMusicOnExport, silentTailMs og film-SFX i en film.",
      {"type": "object", "required": ["filmId"], "properties": {
-         "filmId": {"type": "string"}, "audio": {"type": "object"}, "sfxTracks": {"type": "array"}}}, tool_update_film_audio_sfx),
+         "filmId": {"type": "string"}, "audio": {"type": "object"}, "sfxTracks": {"type": "array"},
+         "audioStartOffsetMs": {"type": "integer"}, "muteMusicOnExport": {"type": "boolean"},
+         "silentTailMs": {"type": "integer"}}}, tool_update_film_audio_sfx),
     ("render_film_mp4", "Eksportér hel film eller enkelt scene som multi-core H.264 MP4 inkl. VideoToolbox + Metal GPU-acceleration.",
      {"type": "object", "required": ["filmId"], "properties": {
          "filmId": {"type": "string"}, "sceneId": {"type": "string"},
          "outPath": {"type": "string"}, "showEasterEggs": {"type": "boolean"},
          "workers": {"type": "integer"}, "hwAccel": {"type": "boolean"},
-         "gpuAccel": {"type": "boolean"}, "showSubtitles": {"type": "boolean"}}}, tool_render_film_mp4),
+         "gpuAccel": {"type": "boolean"}, "showSubtitles": {"type": "boolean"},
+         "muteMusicOnExport": {"type": "boolean"}, "audioStartOffsetMs": {"type": "integer"},
+         "silentTailMs": {"type": "integer"}, "stripAudio": {"type": "boolean"},
+         "fps": {"type": "integer", "enum": list(ALLOWED_FPS)}}}, tool_render_film_mp4),
     ("render_scene_preview", "Render et stillbillede af en scene ved tidspunkt tMs (returnerer PNG-billede).",
      {"type": "object", "required": ["sceneId"], "properties": {
          "sceneId": {"type": "string"}, "tMs": {"type": "number"}, "width": {"type": "integer"}}}, tool_render_scene_preview),
@@ -1279,7 +1439,31 @@ TOOLS = [
          "audioPath": {"type": "string"}, "voiceoverText": {"type": "string"},
          "voice": {"type": "string"}, "language": {"type": "string"},
          "initialPrompt": {"type": "string"}, "enableNeuralDepth": {"type": "boolean"},
-         "maxClips": {"type": "integer"}}}, tool_build_film_from_blueprint),
+         "maxClips": {"type": "integer"}, "fps": {"type": "integer", "enum": list(ALLOWED_FPS)}}}, tool_build_film_from_blueprint),
+    ("studio_library", "Administrér Shared Studio Library (~/StudioLibrary) på tværs af CelStudio og CutStudio samt disk-cache/resource-status.",
+     {"type": "object", "required": ["action"], "properties": {
+         "action": {"type": "string", "enum": ["status", "list", "get", "upsert", "delete", "resolve", "prune_cache"]},
+         "assetType": {"type": "string", "enum": list(ASSET_TYPES)},
+         "assetId": {"type": "string"}, "payload": {"type": "object"},
+         "query": {"type": "string"}, "uri": {"type": "string"},
+         "copyMedia": {"type": "boolean"}, "resolvePaths": {"type": "boolean"},
+         "libraryRoot": {"type": "string"}, "maxVideoCacheMb": {"type": "integer"}}}, tool_studio_library),
+    ("bridge_span", "Tovejs BridgeSpan-kontrakt mellem CutStudio og CelStudio (ingest, complete, status, list) med Scene Lock & FPS-paritet.",
+     {"type": "object", "required": ["action"], "properties": {
+         "action": {"type": "string", "enum": ["ingest", "complete", "status", "list"]},
+         "spanId": {"type": "string"}, "sceneId": {"type": "string"}, "filmId": {"type": "string"},
+         "take": {"type": "string"}, "force": {"type": "boolean"},
+         "muteMusicOnExport": {"type": "boolean"}, "audioStartOffsetMs": {"type": "integer"},
+         "silentTailMs": {"type": "integer"}, "stripAudio": {"type": "boolean"},
+         "hwAccel": {"type": "boolean"}, "gpuAccel": {"type": "boolean"}, "workers": {"type": "integer"},
+         "status": {"type": "string"}, "projectId": {"type": "string"}, "libraryRoot": {"type": "string"}}}, tool_bridge_span),
+    ("scout_photo_inbox", "Lokal read-only fotoscanning (ImageIO EXIF/GPS-klyngedannelse, slørscore, dhash-dubletter, kontaktark) til casting.",
+     {"type": "object", "required": ["mediaDir"], "properties": {
+         "mediaDir": {"type": "string"}, "outManifestPath": {"type": "string"},
+         "libraryRoot": {"type": "string"}, "clusterRadiusKm": {"type": "number"},
+         "blurThreshold": {"type": "number"}, "dupHammingMax": {"type": "integer"},
+         "makeContactSheets": {"type": "boolean"}, "contactSheetDir": {"type": "string"},
+         "includeVideos": {"type": "boolean"}}}, tool_scout_photo_inbox),
 ]
 
 TOOL_MAP = {name: fn for name, _, _, fn in TOOLS}

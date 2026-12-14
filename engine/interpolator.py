@@ -21,6 +21,7 @@ import tempfile
 from PIL import Image, ImageFilter
 
 from engine.exporter import render_composited_frame
+from engine.studio_fabric import heavy_compute_guard
 
 try:
     import numpy as np
@@ -465,11 +466,12 @@ def ensure_action_smooth_rife(
     if not os.path.exists(aj):
         raise FileNotFoundError(f"Action not found: {aj}")
     action = json.load(open(aj, encoding="utf-8"))
-    return build_interpolated_sequence(
-        root_dir=root_dir,
-        action_dir=adir,
-        action=action,
-        factor=factor,
-        model_name=model_name,
-        ink_crispness=ink_crispness,
-    )
+    with heavy_compute_guard("rife_interpolate", studio="celstudio"):
+        return build_interpolated_sequence(
+            root_dir=root_dir,
+            action_dir=adir,
+            action=action,
+            factor=factor,
+            model_name=model_name,
+            ink_crispness=ink_crispness,
+        )

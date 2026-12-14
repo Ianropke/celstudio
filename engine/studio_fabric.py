@@ -1,0 +1,844 @@
+"""Shared Studio Fabric contract (studio_fabric/1.0) mirrored across CelStudio and CutStudio.
+
+Pure Python standard-library implementation with zero external dependencies so both
+CelStudio (Python 3.14, Pillow/NumPy) and CutStudio (Python 3.13, Pydantic v2) can
+share identical schemas, relative asset resolution, BridgeSpan manifests, and
+8 GB Apple Silicon resource-hygiene primitives without packaging friction.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Iterator
+
+FABRIC_SCHEMA_VERSION = "studio_fabric/1.0"
+BRIDGE_SCHEMA_VERSION = "bridge_span/1.0"
+ALLOWED_FPS: tuple[int, ...] = (24, 25, 30)
+
+ASSET_TYPES: tuple[str, ...] = (
+    "character",
+    "prop",
+    "location",
+    "style_preset",
+    "running_gag",
+)
+
+ASSET_DIRS: dict[str, str] = {
+    "character": "characters",
+    "prop": "props",
+    "location": "locations",
+    "style_preset": "style_presets",
+    "running_gag": "running_gags",
+}
+
+_ASSET_ALIASES: dict[str, str] = {
+    **{k: k for k in ASSET_TYPES},
+    **{v: k for k, v in ASSET_DIRS.items()},
+    "style": "style_preset",
+    "styles": "style_preset",
+    "gag": "running_gag",
+    "gags": "running_gag",
+}
+
+_PATH_FIELDS_BY_TYPE: dict[str, tuple[str, ...]] = {
+    "character": ("identityRefs", "wardrobeRefs", "poseBank"),
+    "prop": ("refImages", "cutoutPath"),
+    "location": ("refImages",),
+    "style_preset": ("paperTexture", "lutPath"),
+    "running_gag": ("refImages",),
+}
+
+_SLUG_RE = re.compile(r"[^a-zA-Z0-9_-]+")
+_GUARD_LOCAL = threading.local()
+
+
+def utc_now_iso() -> str:
+    return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+
+
+def slugify_id(raw: str) -> str:
+    s = _SLUG_RE.sub("_", str(raw or "").strip().lower()).strip("_")
+    if not s:
+        raise ValueError("Invalid ID: empty after normalization.")
+    return s
+
+
+def normalize_asset_type(asset_type: str) -> str:
+    key = str(asset_type or "").strip().lower()
+    norm = _ASSET_ALIASES.get(key)
+    if not norm:
+        raise ValueError(
+            f"Unsupported asset_type '{asset_type}'. Must be one of: {', '.join(ASSET_TYPES)}"
+        )
+    return norm
+
+
+def validate_fps(fps: Any, default: int = 25) -> int:
+    """Validate project/timeline/bridge frame rate against unified contract (24, 25, 30)."""
+    if fps is None:
+        return int(default)
+    try:
+        val = float(fps)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid fps '{fps}': must be 24, 25, or 30.") from exc
+    rounded = int(round(val))
+    if rounded not in ALLOWED_FPS or abs(val - rounded) > 1e-3:
+        raise ValueError(f"Unsupported fps {fps}: allowed values are 24, 25, or 30.")
+    return rounded
+
+
+def atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def sha256_file(path: Path | str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def get_library_root(override: str | Path | None = None) -> Path:
+    if override is not None and str(override).strip():
+        return Path(override).expanduser().resolve()
+    env_dir = os.environ.get("STUDIO_LIBRARY_DIR")
+    if env_dir and env_dir.strip():
+        return Path(env_dir).expanduser().resolve()
+    return (Path.home() / "StudioLibrary").resolve()
+
+
+def to_library_relative_path(raw_path: str | Path, library_root: Path) -> str:
+    """Convert any path inside library_root into a clean library-relative POSIX path."""
+    if not raw_path:
+        return ""
+    s = str(raw_path).strip()
+    if s.startswith("studio://"):
+        return s
+    lib_abs = Path(library_root).resolve()
+    p = Path(s)
+    if p.is_absolute():
+        p_abs = p.resolve()
+        try:
+            return p_abs.relative_to(lib_abs).as_posix()
+        except ValueError:
+            return s
+    # Already relative: normalize POSIX separators without leading ./
+    cand = (lib_abs / p).resolve()
+    try:
+        return cand.relative_to(lib_abs).as_posix()
+    except ValueError:
+        return p.as_posix()
+
+
+def from_library_relative_path(raw_path: str, library_root: Path) -> str:
+    """Resolve a library-relative path to an absolute path at runtime."""
+    if not raw_path:
+        return ""
+    s = str(raw_path).strip()
+    if s.startswith("studio://"):
+        resolved = resolve_library_uri(s, library_root=library_root)
+        return str(resolved) if resolved else s
+    p = Path(s)
+    if p.is_absolute():
+        return str(p)
+    return str((Path(library_root).resolve() / p).resolve())
+
+
+def _walk_and_transform_paths(
+    value: Any,
+    library_root: Path,
+    *,
+    to_relative: bool,
+    copy_dir: Path | None = None,
+) -> Any:
+    if isinstance(value, str):
+        if to_relative:
+            if copy_dir is not None and value and not value.startswith("studio://"):
+                src = Path(value)
+                if src.is_absolute() and src.exists() and src.is_file():
+                    try:
+                        src.resolve().relative_to(library_root.resolve())
+                    except ValueError:
+                        copy_dir.mkdir(parents=True, exist_ok=True)
+                        dst = copy_dir / src.name
+                        if dst.exists() and sha256_file(dst) != sha256_file(src):
+                            stem, suf = src.stem, src.suffix
+                            dst = copy_dir / f"{stem}_{sha256_file(src)[:8]}{suf}"
+                        if not dst.exists():
+                            shutil.copy2(src, dst)
+                        value = str(dst)
+            return to_library_relative_path(value, library_root)
+        return from_library_relative_path(value, library_root)
+    if isinstance(value, list):
+        return [
+            _walk_and_transform_paths(v, library_root, to_relative=to_relative, copy_dir=copy_dir)
+            for v in value
+        ]
+    if isinstance(value, dict):
+        return {
+            k: _walk_and_transform_paths(v, library_root, to_relative=to_relative, copy_dir=copy_dir)
+            for k, v in value.items()
+        }
+    return value
+
+
+def _extract_first_media_ref(asset_type: str, doc: dict[str, Any], library_root: Path) -> Path | None:
+    candidates: list[str] = []
+    if asset_type == "prop":
+        if doc.get("cutoutPath"):
+            candidates.append(str(doc["cutoutPath"]))
+        candidates.extend(str(x) for x in (doc.get("refImages") or []))
+    elif asset_type == "character":
+        pose = doc.get("poseBank")
+        if isinstance(pose, list):
+            candidates.extend(str(x) for x in pose)
+        elif isinstance(pose, dict):
+            candidates.extend(str(v) for v in pose.values())
+        candidates.extend(str(x) for x in (doc.get("identityRefs") or []))
+        candidates.extend(str(x) for x in (doc.get("wardrobeRefs") or []))
+    elif asset_type == "location":
+        candidates.extend(str(x) for x in (doc.get("refImages") or []))
+    elif asset_type == "style_preset":
+        for k in ("lutPath", "paperTexture"):
+            if doc.get(k):
+                candidates.append(str(doc[k]))
+    elif asset_type == "running_gag":
+        candidates.extend(str(x) for x in (doc.get("refImages") or []))
+
+    for raw in candidates:
+        if not raw:
+            continue
+        p = Path(from_library_relative_path(raw, library_root))
+        if p.exists():
+            return p
+    return None
+
+
+def resolve_library_uri(uri: str, library_root: str | Path | None = None) -> Path | None:
+    """Resolve `studio://<asset_type>/<id>[/<field>[/<subkey>]]` or `studio://media/<rel>`."""
+    if not uri or not str(uri).startswith("studio://"):
+        return None
+    lib_root = get_library_root(library_root)
+    tail = str(uri)[len("studio://") :].strip("/")
+    if not tail:
+        return None
+    parts = [p for p in tail.split("/") if p]
+    if parts[0] == "media" and len(parts) >= 2:
+        rel = Path(*parts[1:])
+        target = (lib_root / "media" / rel).resolve()
+        if str(target).startswith(str(lib_root.resolve()) + os.sep):
+            return target
+        return None
+
+    asset_type = normalize_asset_type(parts[0])
+    if len(parts) < 2:
+        return None
+    asset_id = slugify_id(parts[1])
+    asset_json = lib_root / ASSET_DIRS[asset_type] / f"{asset_id}.json"
+    if not asset_json.exists():
+        return None
+    if len(parts) == 2:
+        doc = json.loads(asset_json.read_text(encoding="utf-8"))
+        return _extract_first_media_ref(asset_type, doc, lib_root) or asset_json
+
+    doc = json.loads(asset_json.read_text(encoding="utf-8"))
+    cur: Any = doc
+    for seg in parts[2:]:
+        if isinstance(cur, dict) and seg in cur:
+            cur = cur[seg]
+        elif isinstance(cur, list) and seg.isdigit() and 0 <= int(seg) < len(cur):
+            cur = cur[int(seg)]
+        else:
+            return None
+    if isinstance(cur, str):
+        return Path(from_library_relative_path(cur, lib_root))
+    if isinstance(cur, list) and cur and isinstance(cur[0], str):
+        return Path(from_library_relative_path(cur[0], lib_root))
+    return None
+
+
+def _normalize_asset_payload(
+    asset_type: str,
+    payload: dict[str, Any],
+    library_root: Path,
+    copy_media: bool = False,
+) -> dict[str, Any]:
+    norm_type = normalize_asset_type(asset_type)
+    aid = slugify_id(payload.get("id") or payload.get("name") or "")
+    name = str(payload.get("name") or aid).strip()
+    now = utc_now_iso()
+    copy_dir = (library_root / "media" / ASSET_DIRS[norm_type] / aid) if copy_media else None
+
+    base: dict[str, Any] = {
+        "schemaVersion": FABRIC_SCHEMA_VERSION,
+        "assetType": norm_type,
+        "id": aid,
+        "name": name,
+        "tags": list(payload.get("tags") or []),
+        "notes": str(payload.get("notes") or ""),
+        "updatedAt": now,
+    }
+    if payload.get("createdAt"):
+        base["createdAt"] = str(payload["createdAt"])
+    else:
+        base["createdAt"] = now
+
+    if norm_type == "character":
+        base.update(
+            {
+                "identityRefs": list(payload.get("identityRefs") or []),
+                "wardrobeRefs": list(payload.get("wardrobeRefs") or []),
+                "poseBank": payload.get("poseBank") if payload.get("poseBank") is not None else [],
+                "palette": list(payload.get("palette") or []),
+                "signatureMarks": list(payload.get("signatureMarks") or []),
+                "voice": payload.get("voice"),
+            }
+        )
+    elif norm_type == "prop":
+        base.update(
+            {
+                "refImages": list(payload.get("refImages") or []),
+                "cutoutPath": payload.get("cutoutPath"),
+                "scaleHint": payload.get("scaleHint"),
+                "palette": list(payload.get("palette") or []),
+            }
+        )
+    elif norm_type == "location":
+        gps = payload.get("gps")
+        if isinstance(gps, dict) and "lat" in gps and "lon" in gps:
+            gps = {
+                "lat": round(float(gps["lat"]), 6),
+                "lon": round(float(gps["lon"]), 6),
+                "radiusKm": float(gps.get("radiusKm", 10.0)),
+            }
+        base.update(
+            {
+                "gps": gps,
+                "refImages": list(payload.get("refImages") or []),
+                "lightingProfile": payload.get("lightingProfile") or {},
+                "timeOfDay": payload.get("timeOfDay"),
+            }
+        )
+    elif norm_type == "style_preset":
+        cam_fps = payload.get("cameraFps")
+        if cam_fps is not None:
+            cam_fps = validate_fps(cam_fps)
+        base.update(
+            {
+                "palette": dict(payload.get("palette") or {}),
+                "steppedFps": int(payload.get("steppedFps", 12)) if payload.get("steppedFps") is not None else None,
+                "cameraFps": cam_fps,
+                "filmGrade": payload.get("filmGrade"),
+                "paperTexture": payload.get("paperTexture"),
+                "lutPath": payload.get("lutPath"),
+                "cutStudioPreset": payload.get("cutStudioPreset"),
+            }
+        )
+    elif norm_type == "running_gag":
+        base.update(
+            {
+                "motif": str(payload.get("motif") or ""),
+                "propIds": [slugify_id(x) for x in (payload.get("propIds") or [])],
+                "characterIds": [slugify_id(x) for x in (payload.get("characterIds") or [])],
+                "visualCue": str(payload.get("visualCue") or ""),
+                "audioCue": str(payload.get("audioCue") or ""),
+                "refImages": list(payload.get("refImages") or []),
+            }
+        )
+
+    for fld in _PATH_FIELDS_BY_TYPE.get(norm_type, ()):
+        if fld in base and base[fld] is not None:
+            base[fld] = _walk_and_transform_paths(
+                base[fld], library_root, to_relative=True, copy_dir=copy_dir
+            )
+
+    return base
+
+
+class StudioLibrary:
+    """File-first shared asset & continuity library (`~/StudioLibrary` by default)."""
+
+    def __init__(self, library_root: str | Path | None = None):
+        self.root = get_library_root(library_root)
+        self.manifest_path = self.root / "manifest.json"
+
+    def ensure_layout(self) -> Path:
+        self.root.mkdir(parents=True, exist_ok=True)
+        for d in (*ASSET_DIRS.values(), "bridges", "media", ".runtime"):
+            (self.root / d).mkdir(parents=True, exist_ok=True)
+        if not self.manifest_path.exists():
+            atomic_write_json(
+                self.manifest_path,
+                {
+                    "schemaVersion": FABRIC_SCHEMA_VERSION,
+                    "createdAt": utc_now_iso(),
+                    "updatedAt": utc_now_iso(),
+                },
+            )
+        return self.root
+
+    def _asset_path(self, asset_type: str, asset_id: str) -> Path:
+        norm = normalize_asset_type(asset_type)
+        aid = slugify_id(asset_id)
+        return self.root / ASSET_DIRS[norm] / f"{aid}.json"
+
+    def upsert(
+        self,
+        asset_type: str,
+        payload: dict[str, Any],
+        copy_media: bool = False,
+    ) -> dict[str, Any]:
+        self.ensure_layout()
+        norm_type = normalize_asset_type(asset_type)
+        aid = slugify_id(payload.get("id") or payload.get("name") or "")
+        p = self._asset_path(norm_type, aid)
+        merged = dict(payload)
+        merged["id"] = aid
+        if p.exists() and not merged.get("createdAt"):
+            try:
+                old = json.loads(p.read_text(encoding="utf-8"))
+                if old.get("createdAt"):
+                    merged["createdAt"] = old["createdAt"]
+            except Exception:
+                pass
+        doc = _normalize_asset_payload(norm_type, merged, self.root, copy_media=copy_media)
+        atomic_write_json(p, doc)
+        self._touch_manifest()
+        return doc
+
+    def _touch_manifest(self) -> None:
+        manifest = {"schemaVersion": FABRIC_SCHEMA_VERSION, "updatedAt": utc_now_iso()}
+        if self.manifest_path.exists():
+            try:
+                old = json.loads(self.manifest_path.read_text(encoding="utf-8"))
+                if old.get("createdAt"):
+                    manifest["createdAt"] = old["createdAt"]
+            except Exception:
+                pass
+        manifest.setdefault("createdAt", manifest["updatedAt"])
+        atomic_write_json(self.manifest_path, manifest)
+
+    def get(self, asset_type: str, asset_id: str, resolve_paths: bool = False) -> dict[str, Any]:
+        p = self._asset_path(asset_type, asset_id)
+        if not p.exists():
+            raise FileNotFoundError(f"Library asset not found: {asset_type}/{asset_id}")
+        doc = json.loads(p.read_text(encoding="utf-8"))
+        if resolve_paths:
+            norm = normalize_asset_type(asset_type)
+            for fld in _PATH_FIELDS_BY_TYPE.get(norm, ()):
+                if fld in doc and doc[fld] is not None:
+                    doc[fld] = _walk_and_transform_paths(
+                        doc[fld], self.root, to_relative=False
+                    )
+        return doc
+
+    def list_assets(
+        self,
+        asset_type: str | None = None,
+        query: str | None = None,
+        resolve_paths: bool = False,
+    ) -> list[dict[str, Any]]:
+        types = [normalize_asset_type(asset_type)] if asset_type else list(ASSET_TYPES)
+        q = (query or "").strip().lower()
+        out: list[dict[str, Any]] = []
+        for t in types:
+            d = self.root / ASSET_DIRS[t]
+            if not d.is_dir():
+                continue
+            for f in sorted(d.glob("*.json")):
+                try:
+                    doc = json.loads(f.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                if q:
+                    blob = json.dumps(doc, ensure_ascii=False).lower()
+                    if q not in blob:
+                        continue
+                if resolve_paths:
+                    for fld in _PATH_FIELDS_BY_TYPE.get(t, ()):
+                        if fld in doc and doc[fld] is not None:
+                            doc[fld] = _walk_and_transform_paths(
+                                doc[fld], self.root, to_relative=False
+                            )
+                out.append(doc)
+        return out
+
+    def delete(self, asset_type: str, asset_id: str) -> bool:
+        p = self._asset_path(asset_type, asset_id)
+        if not p.exists():
+            return False
+        p.unlink()
+        self._touch_manifest()
+        return True
+
+    def resolve_ref(self, uri: str) -> dict[str, Any]:
+        resolved = resolve_library_uri(uri, library_root=self.root)
+        return {
+            "uri": uri,
+            "libraryRoot": str(self.root),
+            "resolvedPath": str(resolved) if resolved else None,
+            "exists": bool(resolved and resolved.exists()),
+        }
+
+    def status(
+        self,
+        celstudio_root: str | Path | None = None,
+        cutstudio_workspace: str | Path | None = None,
+    ) -> dict[str, Any]:
+        counts: dict[str, int] = {}
+        for t in ASSET_TYPES:
+            d = self.root / ASSET_DIRS[t]
+            counts[t] = len(list(d.glob("*.json"))) if d.is_dir() else 0
+        bridges_dir = self.root / "bridges"
+        bridge_count = len(list(bridges_dir.glob("*.json"))) if bridges_dir.is_dir() else 0
+
+        caches: dict[str, Any] = {}
+        if celstudio_root:
+            cr = Path(celstudio_root)
+            vc = cr / ".video_cache"
+            ac = cr / ".audio_cache"
+            caches["celstudio_video_cache_mb"] = round(dir_size_bytes(vc) / (1024 * 1024), 2)
+            caches["celstudio_audio_cache_mb"] = round(dir_size_bytes(ac) / (1024 * 1024), 2)
+        if cutstudio_workspace:
+            cw = Path(cutstudio_workspace)
+            tc = cw / ".thumb_cache"
+            caches["cutstudio_thumb_cache_mb"] = round(dir_size_bytes(tc) / (1024 * 1024), 2)
+
+        return {
+            "ok": True,
+            "schemaVersion": FABRIC_SCHEMA_VERSION,
+            "libraryRoot": str(self.root),
+            "exists": self.root.exists(),
+            "assetCounts": counts,
+            "bridgeSpansCount": bridge_count,
+            "systemMemoryGb": get_system_memory_gb(),
+            "recommendedWorkers": recommended_render_workers(),
+            "heavyComputeLock": read_lock_status(self.root),
+            "caches": caches,
+        }
+
+
+class BridgeSpanStore:
+    """Filesystem manifest store for bidirectional CutStudio <-> CelStudio BridgeSpans."""
+
+    def __init__(self, library_root: str | Path | None = None):
+        self.library = StudioLibrary(library_root)
+        self.root = self.library.root
+        self.bridges_dir = self.root / "bridges"
+
+    def span_path(self, span_id: str) -> Path:
+        return self.bridges_dir / f"{slugify_id(span_id)}.json"
+
+    def create_span(
+        self,
+        source: dict[str, Any],
+        spec: dict[str, Any],
+        span_id: str | None = None,
+        target: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        self.library.ensure_layout()
+        fps = validate_fps(spec.get("fps"), default=25)
+        sid = slugify_id(
+            span_id
+            or f"{source.get('projectId', 'proj')}_{source.get('segmentId', 'seg')}_{int(time.time())}"
+        )
+        now = utc_now_iso()
+        manifest: dict[str, Any] = {
+            "schemaVersion": BRIDGE_SCHEMA_VERSION,
+            "spanId": sid,
+            "status": "exported",
+            "createdAt": now,
+            "updatedAt": now,
+            "source": dict(source),
+            "spec": {**dict(spec), "fps": fps},
+            "target": dict(target or {}),
+            "delivery": {},
+            "history": [
+                {
+                    "timestamp": now,
+                    "event": "exported",
+                    "studio": source.get("studio", "cutstudio"),
+                    "fps": fps,
+                }
+            ],
+        }
+        atomic_write_json(self.span_path(sid), manifest)
+        return manifest
+
+    def load_span(self, span_id: str) -> dict[str, Any]:
+        p = self.span_path(span_id)
+        if not p.exists():
+            raise FileNotFoundError(f"BridgeSpan '{span_id}' not found at {p}")
+        return json.loads(p.read_text(encoding="utf-8"))
+
+    def save_span(self, manifest: dict[str, Any]) -> Path:
+        self.library.ensure_layout()
+        sid = slugify_id(manifest["spanId"])
+        manifest["updatedAt"] = utc_now_iso()
+        p = self.span_path(sid)
+        atomic_write_json(p, manifest)
+        return p
+
+    def append_history(
+        self,
+        manifest: dict[str, Any],
+        event: str,
+        details: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        hist = manifest.setdefault("history", [])
+        entry = {"timestamp": utc_now_iso(), "event": event}
+        if details:
+            entry.update(details)
+        hist.append(entry)
+        return manifest
+
+    def list_spans(
+        self,
+        status: str | None = None,
+        project_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        if not self.bridges_dir.is_dir():
+            return []
+        out: list[dict[str, Any]] = []
+        for f in sorted(self.bridges_dir.glob("*.json")):
+            try:
+                doc = json.loads(f.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if status and doc.get("status") != status:
+                continue
+            if project_id and (doc.get("source") or {}).get("projectId") != project_id:
+                continue
+            out.append(doc)
+        return out
+
+
+# ---------- 8 GB Apple Silicon Resource Hygiene ----------
+
+def get_system_memory_gb() -> float:
+    """Return physical host memory in GB (macOS sysctl, POSIX sysconf fallback)."""
+    if sys.platform == "darwin":
+        try:
+            proc = subprocess.run(
+                ["sysctl", "-n", "hw.memsize"],
+                capture_output=True,
+                text=True,
+                timeout=2,
+                check=True,
+            )
+            mem_bytes = int(proc.stdout.strip())
+            return round(mem_bytes / (1024 ** 3), 2)
+        except Exception:
+            pass
+    try:
+        pages = os.sysconf("SC_PHYS_PAGES")
+        page_sz = os.sysconf("SC_PAGE_SIZE")
+        return round((pages * page_sz) / (1024 ** 3), 2)
+    except Exception:
+        return 8.0
+
+
+def recommended_render_workers(
+    requested: int | None = None,
+    studio: str = "celstudio",
+) -> int:
+    """Clamp default parallel workers cleanly for 8 GB Apple Silicon Macs."""
+    mem_gb = get_system_memory_gb()
+    if requested is not None:
+        w = max(1, min(4, int(requested)))
+        return min(w, 2) if (mem_gb <= 8.5 and w > 2 and studio == "auto") else w
+    if mem_gb <= 8.5:
+        return 2
+    cores = os.cpu_count() or 4
+    return min(4 if studio == "celstudio" else 2, max(1, cores // 2))
+
+
+def _lock_path(library_root: str | Path | None = None) -> Path:
+    root = get_library_root(library_root)
+    rt = root / ".runtime"
+    rt.mkdir(parents=True, exist_ok=True)
+    return rt / "heavy_compute.lock"
+
+
+def read_lock_status(library_root: str | Path | None = None) -> dict[str, Any]:
+    lp = _lock_path(library_root)
+    if not lp.exists():
+        return {"locked": False, "lockFile": str(lp)}
+    try:
+        fh = open(lp, "r+", encoding="utf-8")
+    except OSError:
+        return {"locked": False, "lockFile": str(lp)}
+    try:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            return {"locked": False, "lockFile": str(lp)}
+        except BlockingIOError:
+            fh.seek(0)
+            raw = fh.read().strip()
+            meta = json.loads(raw) if raw else {}
+            return {"locked": True, "lockFile": str(lp), "holder": meta}
+    except Exception:
+        return {"locked": False, "lockFile": str(lp)}
+    finally:
+        fh.close()
+
+
+@contextmanager
+def heavy_compute_guard(
+    operation: str,
+    studio: str = "celstudio",
+    library_root: str | Path | None = None,
+    timeout_sec: float = 120.0,
+) -> Iterator[dict[str, Any]]:
+    """Cross-process advisory flock guard preventing simultaneous heavy local AI models."""
+    lp = _lock_path(library_root)
+    depths = getattr(_GUARD_LOCAL, "depths", None)
+    if depths is None:
+        depths = {}
+        _GUARD_LOCAL.depths = depths
+    lock_key = (os.getpid(), str(lp))
+    depth = depths.get(lock_key, 0)
+    if depth > 0:
+        depths[lock_key] = depth + 1
+        try:
+            yield {"reentrant": True, "depth": depth + 1, "operation": operation, "studio": studio}
+        finally:
+            cur = depths.get(lock_key, 1) - 1
+            if cur <= 0:
+                depths.pop(lock_key, None)
+            else:
+                depths[lock_key] = cur
+        return
+
+    fh = open(lp, "a+", encoding="utf-8")
+    deadline = time.monotonic() + max(0.2, float(timeout_sec))
+    waited = 0.0
+    t0 = time.monotonic()
+    acquired = False
+    try:
+        while True:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        f"Timed out waiting {timeout_sec:.1f}s for shared heavy_compute.lock ({operation})."
+                    )
+                time.sleep(0.05)
+
+        waited = round(time.monotonic() - t0, 3)
+        lease = {
+            "pid": os.getpid(),
+            "studio": studio,
+            "operation": operation,
+            "startedAt": utc_now_iso(),
+        }
+        fh.seek(0)
+        fh.truncate()
+        fh.write(json.dumps(lease))
+        fh.flush()
+        depths[lock_key] = 1
+        yield {**lease, "waitedSec": waited, "reentrant": False, "depth": 1}
+    finally:
+        if acquired:
+            depths.pop(lock_key, None)
+            try:
+                fh.seek(0)
+                fh.truncate()
+                fh.flush()
+            except OSError:
+                pass
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        fh.close()
+
+
+def dir_size_bytes(path: Path | str) -> int:
+    p = Path(path)
+    if not p.exists():
+        return 0
+    if p.is_file():
+        try:
+            return p.stat().st_size
+        except OSError:
+            return 0
+    total = 0
+    for root_d, _, files in os.walk(p):
+        for fn in files:
+            try:
+                total += os.path.getsize(os.path.join(root_d, fn))
+            except OSError:
+                pass
+    return total
+
+
+def _entry_lru_mtime_ns(entry: Path) -> int:
+    if entry.is_file():
+        return entry.stat().st_mtime_ns
+    done = entry / ".done"
+    if done.exists():
+        return done.stat().st_mtime_ns
+    return entry.stat().st_mtime_ns
+
+
+def evict_lru_dir_cache(cache_dir: Path | str, max_bytes: int) -> dict[str, Any]:
+    """Evict oldest top-level files or cache subdirectories until cache_dir <= max_bytes."""
+    cdir = Path(cache_dir)
+    if not cdir.is_dir():
+        return {"removed": 0, "remainingBytes": 0}
+    items: list[tuple[int, int, Path]] = []
+    total = 0
+    for entry in cdir.iterdir():
+        if entry.name.startswith("."):
+            continue
+        try:
+            sz = dir_size_bytes(entry)
+            mt = _entry_lru_mtime_ns(entry)
+        except OSError:
+            continue
+        items.append((mt, sz, entry))
+        total += sz
+
+    if total <= max_bytes:
+        return {"removed": 0, "remainingBytes": total}
+
+    items.sort(key=lambda x: x[0])
+    removed = 0
+    for _, sz, entry in items:
+        if total <= max_bytes:
+            break
+        try:
+            if entry.is_dir():
+                shutil.rmtree(entry, ignore_errors=True)
+            else:
+                entry.unlink(missing_ok=True)
+            total -= sz
+            removed += 1
+        except OSError:
+            pass
+    return {"removed": removed, "remainingBytes": max(0, total)}

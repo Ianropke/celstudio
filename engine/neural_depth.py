@@ -6,6 +6,8 @@ import sys
 import numpy as np
 from PIL import Image, ImageFilter
 
+from engine.studio_fabric import heavy_compute_guard
+
 ENGINE_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
@@ -45,6 +47,12 @@ def ensure_depth_binary(root: str | None = None) -> str | None:
 
 def find_depth_model(root: str | None = None) -> str | None:
     """Locate compiled CoreML DepthAnythingV2SmallF16 (.mlmodelc or .mlpackage)."""
+    env_dir = os.environ.get("CELSTUDIO_MODELS_DIR")
+    if env_dir and os.path.isdir(env_dir):
+        for name in ("DepthAnythingV2SmallF16.mlmodelc", "DepthAnythingV2SmallF16.mlpackage"):
+            cand = os.path.join(env_dir, name)
+            if os.path.exists(cand):
+                return cand
     bases = [root, ENGINE_ROOT] if root else [ENGINE_ROOT]
     for b in bases:
         if not b:
@@ -78,12 +86,13 @@ def estimate_depth_map(image_path: str, out_path: str, root: str | None = None) 
     backend = "monocular_gradient_fallback"
 
     if bin_p and model_p:
-        proc = subprocess.run(
-            [bin_p, image_path, out_path, model_p],
-            capture_output=True, text=True, timeout=60,
-        )
-        if proc.returncode == 0 and os.path.exists(out_path):
-            backend = "coreml_depth_anything_v2"
+        with heavy_compute_guard("depth_anything_v2", studio="celstudio"):
+            proc = subprocess.run(
+                [bin_p, image_path, out_path, model_p],
+                capture_output=True, text=True, timeout=60,
+            )
+            if proc.returncode == 0 and os.path.exists(out_path):
+                backend = "coreml_depth_anything_v2"
 
     if backend != "coreml_depth_anything_v2":
         with Image.open(image_path) as src:

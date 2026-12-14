@@ -44,7 +44,10 @@ def test_coreml_depth_and_parallax():
         if not os.path.exists(real_photo):
             synth = tpath / "synth_landscape.jpg"
             im = Image.new("RGB", (360, 640), (140, 190, 240))
-            ImageDraw.Draw(im).rectangle((0, 420, 360, 640), fill=(40, 90, 45))
+            dr = ImageDraw.Draw(im)
+            dr.rectangle((0, 420, 360, 640), fill=(40, 90, 45))
+            for x in range(16, 350, 32):
+                dr.rectangle((x, 440, x + 12, 620), fill=(210, 185, 95))
             im.save(synth)
             real_photo = str(synth)
 

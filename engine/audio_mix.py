@@ -128,22 +128,38 @@ def build_film_audio_mix(
     aud = film.get("audio") or {}
     stems: list[dict] = []
 
-    # 1. Primary reference music (skipped on single-scene render or muteOnExport)
+    silent_tail_ms = max(0.0, float(aud.get("silentTailMs") or film.get("silentTailMs") or 0.0))
+    audio_cutoff_ms: float | None = max(0.0, float(total_ms) - silent_tail_ms) if silent_tail_ms > 0.0 else None
+
+    mute_music = aud.get("muteMusicOnExport")
+    if mute_music is None:
+        mute_music = aud.get("muteOnExport", True)
+    music_offset_ms = float(
+        aud.get("audioStartOffsetMs") if aud.get("audioStartOffsetMs") is not None else (aud.get("offsetMs") or 0.0)
+    )
+
+    # 1. Primary reference music (skipped on single-scene render or muteOnExport / muteMusicOnExport)
     has_music = False
-    if (not scene_only) and (not aud.get("muteOnExport", True)) and aud.get("file"):
+    if (not scene_only) and (not bool(mute_music)) and aud.get("file"):
         mp = _resolve_audio_ref(root, film_id, None, aud["file"])
         if mp:
-            has_music = True
-            stems.append({
-                "path": mp,
-                "isMusic": True,
-                "atMs": 0,
-                "trimStartMs": float(aud.get("offsetMs") or 0.0),
-                "cutEndMs": float(aud["audioCutMs"]) if aud.get("audioCutMs") else None,
-                "volume": float(aud.get("volume", 1.0)),
-                "fadeInMs": float(aud.get("fadeInMs") or 0.0),
-                "fadeOutMs": float(aud.get("fadeOutMs") or 0.0),
-            })
+            explicit_cut = float(aud["audioCutMs"]) if aud.get("audioCutMs") else None
+            if audio_cutoff_ms is not None:
+                eff_cut = min(explicit_cut, audio_cutoff_ms) if explicit_cut is not None else audio_cutoff_ms
+            else:
+                eff_cut = explicit_cut
+            if eff_cut is None or eff_cut > 20.0:
+                has_music = True
+                stems.append({
+                    "path": mp,
+                    "isMusic": True,
+                    "atMs": 0,
+                    "trimStartMs": music_offset_ms,
+                    "cutEndMs": eff_cut,
+                    "volume": float(aud.get("volume", 1.0)),
+                    "fadeInMs": float(aud.get("fadeInMs") or 0.0),
+                    "fadeOutMs": float(aud.get("fadeOutMs") or (120.0 if audio_cutoff_ms is not None else 0.0)),
+                })
 
     duck_windows: list[tuple[float, float, float]] = []
     auto_duck = aud.get("autoDuck", True) is not False
@@ -223,6 +239,20 @@ def build_film_audio_mix(
                     d_db = float(cl.get("duckDb", default_duck_db))
                     fl = max(0.05, min(0.95, 10.0 ** (d_db / 20.0)))
                     duck_windows.append((start_at / 1000.0, (start_at + dur_stem) / 1000.0, fl))
+
+    if audio_cutoff_ms is not None:
+        clamped_stems: list[dict] = []
+        for st in stems:
+            at_ms = float(st.get("atMs") or 0.0)
+            if at_ms >= audio_cutoff_ms - 10.0:
+                continue
+            rem_ms = audio_cutoff_ms - at_ms
+            if st.get("cutEndMs") is not None:
+                st["cutEndMs"] = min(float(st["cutEndMs"]), rem_ms)
+            else:
+                st["cutEndMs"] = rem_ms
+            clamped_stems.append(st)
+        stems = clamped_stems
 
     if not stems or film.get("muteAllOnExport"):
         return None

@@ -27,7 +27,12 @@ if [ "$(uname -s)" = "Darwin" ] && command -v swiftc >/dev/null 2>&1; then
     swiftc -O "$ROOT/scripts/metal_compositor.swift" -o "$ROOT/bin/metal_compositor" \
       -framework Metal -framework CoreImage -framework AppKit
   fi
-  echo "    bin/ helpers verified: vision_segment, depth_anything, metal_compositor"
+  if [ ! -x "$ROOT/bin/image_meta" ] || [ "$ROOT/scripts/image_meta.swift" -nt "$ROOT/bin/image_meta" ]; then
+    echo "    Compiling scripts/image_meta.swift -> bin/image_meta"
+    swiftc -O "$ROOT/scripts/image_meta.swift" -o "$ROOT/bin/image_meta" \
+      -framework ImageIO -framework Foundation
+  fi
+  echo "    bin/ helpers verified: vision_segment, depth_anything, metal_compositor, image_meta"
 fi
 
 if [ "${SKIP_TESTS:-0}" != "1" ]; then
@@ -41,7 +46,8 @@ if [ "${SKIP_TESTS:-0}" != "1" ]; then
     tests/test_v82_photo_sketch_fusion.py \
     tests/test_v84_studio_platform.py \
     tests/test_v90_neural_metal_engine.py \
-    tests/test_v91_blueprints_and_packaging.py
+    tests/test_v91_blueprints_and_packaging.py \
+    tests/test_v92_studio_fabric.py
   do
     if [ -f "$suite" ]; then
       echo "    Running $suite"
@@ -62,7 +68,7 @@ if [ -d "$APP_BUNDLE" ]; then
   rsync -a --delete --exclude '__pycache__' --exclude '*.pyc' --exclude '*.png' --exclude '*.mp4' \
     "$ROOT/tests/" "$APP_BUNDLE/tests/"
   mkdir -p "$APP_BUNDLE/bin"
-  for hb in vision_segment depth_anything metal_compositor; do
+  for hb in vision_segment depth_anything metal_compositor image_meta; do
     if [ -x "$ROOT/bin/$hb" ]; then
       cp -f "$ROOT/bin/$hb" "$APP_BUNDLE/bin/$hb"
       chmod +x "$APP_BUNDLE/bin/$hb"
@@ -77,7 +83,7 @@ else
 fi
 
 echo "==> [4/4] Syncing clean source-only tree to Git mirror ($GIT_MIRROR)"
-if [ -d "$GIT_MIRROR" ]; then
+if [ -d "$GIT_MIRROR" ] && [ "$(cd "$GIT_MIRROR" && pwd)" != "$ROOT" ]; then
   rsync -a --delete --exclude '__pycache__' --exclude '*.pyc' \
     "$ROOT/engine/" "$GIT_MIRROR/engine/"
   rsync -a --delete "$ROOT/static/" "$GIT_MIRROR/static/"

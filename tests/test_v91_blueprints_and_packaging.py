@@ -134,7 +134,7 @@ def test_mcp_v91_blueprints():
             assert init_res["result"]["serverInfo"]["version"] == "9.1.0"
             tools_res = mcp_server.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
             tools = {t["name"]: t for t in tools_res["result"]["tools"]}
-            assert len(tools) == 48, f"Expected 48 MCP tools, got {len(tools)}"
+            assert len(tools) == 51, f"Expected 51 MCP tools, got {len(tools)}"
             assert "list_film_blueprints" in tools and "build_film_from_blueprint" in tools
 
             b_res = mcp_server.handle_request({
@@ -147,7 +147,7 @@ def test_mcp_v91_blueprints():
             assert payload["ok"] and payload["clipCount"] == 2
     finally:
         mcp_server.ROOT = orig_root
-    print("[PASS] v9.1 MCP 9.1.0 (48 tools) & build_film_from_blueprint")
+    print("[PASS] v9.1 MCP 9.1.0 (51 tools) & build_film_from_blueprint")
 
 
 def test_packaging_scripts_exist_and_syntax():

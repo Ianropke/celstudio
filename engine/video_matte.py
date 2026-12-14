@@ -9,6 +9,7 @@ import numpy as np
 from PIL import Image, ImageFilter
 
 from engine.depth_matte import _fallback_saliency_mask, ensure_vision_binary
+from engine.studio_fabric import heavy_compute_guard
 
 
 def generate_video_occlusion_matte(
@@ -46,10 +47,11 @@ def generate_video_occlusion_matte(
         vision_hits = 0
         vision_ok = False
         if vision_bin:
-            proc = subprocess.run(
-                [vision_bin, "--batch", tmp_in, tmp_raw, mode],
-                capture_output=True, text=True, timeout=180,
-            )
+            with heavy_compute_guard("vision_segment_video_batch", studio="celstudio"):
+                proc = subprocess.run(
+                    [vision_bin, "--batch", tmp_in, tmp_raw, mode],
+                    capture_output=True, text=True, timeout=180,
+                )
             vision_ok = (proc.returncode == 0)
 
         frame_names: list[str] = []

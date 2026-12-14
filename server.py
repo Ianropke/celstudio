@@ -83,6 +83,7 @@ from engine.preview import (
     to_png_bytes,
 )
 from engine.acting import apply_acting_preset
+from engine.studio_fabric import validate_fps
 from engine.agent_tools import (
     build_puppet_rig,
     extract_scene_anchor,
@@ -786,6 +787,7 @@ class CelStudioHandler(BaseHTTPRequestHandler):
                     initial_prompt=body.get("initialPrompt") or body.get("prompt"),
                     enable_neural_depth=bool(body.get("enableNeuralDepth", True)),
                     max_clips=int(body.get("maxClips", 12)),
+                    fps=validate_fps(body.get("fps"), default=30),
                 )
                 return self._send_json(res, 201)
 
@@ -1099,6 +1101,7 @@ class CelStudioHandler(BaseHTTPRequestHandler):
                 os.makedirs(os.path.join(sdir, "assets"), exist_ok=True)
                 w, h, asp = resolve_aspect_size(body.get("aspect"), body.get("width"), body.get("height"))
                 dur = int(body.get("durationMs", 8000))
+                fps_val = validate_fps(body.get("fps"), default=(30 if asp == "9:16" else 24))
                 style_mode = body.get("styleMode") or ("spiderverse" if asp == "9:16" else "classic")
                 sdata = {
                     "id": sid,
@@ -1107,7 +1110,7 @@ class CelStudioHandler(BaseHTTPRequestHandler):
                     "height": h,
                     "aspect": asp,
                     "durationMs": dur,
-                    "fps": 30 if asp == "9:16" else 24,
+                    "fps": fps_val,
                     "locked": False,
                     "styleMode": style_mode,
                     "activeTake": "A",
@@ -1191,7 +1194,7 @@ class CelStudioHandler(BaseHTTPRequestHandler):
                 show_ee = bool(body.get("showEasterEggs", True))
                 w = int(body.get("width") or sc.get("width") or 1080)
                 h = int(body.get("height") or sc.get("height") or 1920)
-                fps = int(body.get("fps") or 30)
+                fps = validate_fps(body["fps"]) if body.get("fps") is not None else int(sc.get("fps") or 30)
                 out_name = f"quick_{sid}.mp4"
                 out_path = safe_join(EXPORTS_DIR, out_name)
                 film_stub = {"id": f"quick_{sid}", "width": w, "height": h, "fps": fps, "audio": {"muteOnExport": True}, "clips": [{"sceneId": sid}]}
@@ -1296,7 +1299,7 @@ class CelStudioHandler(BaseHTTPRequestHandler):
                     "width": w,
                     "height": h,
                     "aspect": asp,
-                    "fps": int(body.get("fps", 30)),
+                    "fps": validate_fps(body.get("fps"), default=30),
                     "audio": {"file": None, "name": None, "offsetMs": 0, "volume": 0.85, "muteOnExport": True},
                     "beats": [],
                     "clips": body.get("clips", []),
@@ -1682,6 +1685,7 @@ class CelStudioHandler(BaseHTTPRequestHandler):
                     initial_prompt=body.get("initialPrompt") or body.get("prompt"),
                     enable_neural_depth=bool(body.get("enableNeuralDepth", True)),
                     max_clips=int(body.get("maxClips", 12)),
+                    fps=validate_fps(body.get("fps"), default=30),
                 )
                 return self._send_json(res, 201)
 
@@ -1747,7 +1751,7 @@ class CelStudioHandler(BaseHTTPRequestHandler):
 
                 for key in (*edit_keys, "locked"):
                     if key in body:
-                        cur[key] = body[key]
+                        cur[key] = validate_fps(body[key]) if key == "fps" else body[key]
                 # Keep activeTake synced inside takes map when takes exist
                 if isinstance(cur.get("takes"), dict) and cur.get("activeTake") in cur["takes"]:
                     ak = cur["activeTake"]
@@ -1771,7 +1775,7 @@ class CelStudioHandler(BaseHTTPRequestHandler):
                 cur = read_json(fjson)
                 for key in ("name", "width", "height", "aspect", "fps", "bpm", "audio", "beats", "bars", "accents", "clips", "globalEasterEggsVisible"):
                     if key in body:
-                        cur[key] = body[key]
+                        cur[key] = validate_fps(body[key]) if key == "fps" else body[key]
                 write_json(fjson, cur)
                 return self._send_json({"ok": True, "film": cur})
 
@@ -1797,6 +1801,7 @@ class CelStudioHandler(BaseHTTPRequestHandler):
                     initial_prompt=body.get("initialPrompt") or body.get("prompt"),
                     enable_neural_depth=bool(body.get("enableNeuralDepth", True)),
                     max_clips=int(body.get("maxClips", 12)),
+                    fps=validate_fps(body.get("fps"), default=30),
                 )
                 return self._send_json(res, 201)
 

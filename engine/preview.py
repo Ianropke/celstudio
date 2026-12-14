@@ -42,6 +42,12 @@ from engine.motion import (
 )
 from engine.neural_depth import apply_depth_aware_bokeh, render_depth_parallax_frame
 from engine.rig_landmarks import resolve_layer_anchor_world
+from engine.studio_fabric import (
+    evict_lru_dir_cache,
+    recommended_render_workers,
+    resolve_library_uri,
+    validate_fps,
+)
 from engine.sketch_fusion import (
     apply_paper_texture_overlay,
     apply_scrapbook_frame,
@@ -248,9 +254,13 @@ def _paste(canvas, sprite, m, alpha=1.0, pivot=(0.5, 0.5), occlusion_mask=None, 
 
 
 def _resolve_asset_path(root: str, scene_id: str, file_ref: str) -> str:
-    """Resolve scene-local assets/ path, workspace-relative (library/raw-media/scenes), or abs path."""
+    """Resolve `studio://...`, scene-local assets/ path, workspace-relative (library/raw-media/scenes), or abs path."""
     if not file_ref:
         return ""
+    if str(file_ref).startswith("studio://"):
+        resolved = resolve_library_uri(str(file_ref))
+        if resolved is not None:
+            return str(resolved)
     if os.path.isabs(file_ref):
         return file_ref
     if file_ref.startswith(("library/", "raw-media/", "scenes/")):
@@ -270,7 +280,8 @@ def _extract_video_frames(root: str, path: str, fps: int = 24, out_w: int = 1080
     out_h = max(2, int(out_h))
     st = os.stat(path)
     sig = hashlib.sha1(f"{path}:{st.st_size}:{int(st.st_mtime)}:{fps}:{out_w}x{out_h}".encode()).hexdigest()[:12]
-    cache_dir = os.path.join(root, ".video_cache", f"{sig}_{out_w}x{out_h}_{fps}")
+    vcache_root = os.path.join(root, ".video_cache")
+    cache_dir = os.path.join(vcache_root, f"{sig}_{out_w}x{out_h}_{fps}")
     done_flag = os.path.join(cache_dir, ".done")
     if not os.path.exists(done_flag):
         os.makedirs(cache_dir, exist_ok=True)
@@ -287,6 +298,13 @@ def _extract_video_frames(root: str, path: str, fps: int = 24, out_w: int = 1080
         ]
         subprocess.run(cmd, check=True)
         open(done_flag, "w").write("ok")
+    else:
+        try:
+            os.utime(done_flag, None)
+        except OSError:
+            pass
+    max_mb = max(64, int(os.environ.get("CELSTUDIO_VIDEO_CACHE_MAX_MB", "2048")))
+    evict_lru_dir_cache(vcache_root, max_mb * 1024 * 1024)
     return [
         os.path.join(cache_dir, fn)
         for fn in sorted(os.listdir(cache_dir))
@@ -726,7 +744,7 @@ class SceneRenderer:
                         _paste(canvas, _apply_photo_fusion_fx(im, src_path=fp, allow_live_match=bool(layer.get("liveActionMatch"))), m, opacity, pivot=pivot, occlusion_mask=occ_mask, blend_mode=blend_mode)
             elif typ == "video":
                 fp = _resolve_asset_path(self.root, sc["id"], layer.get("file", ""))
-                vfps = int(layer.get("videoFps") or sc.get("fps") or 24)
+                vfps = int(layer.get("videoFps") or sc.get("fps") or 30)
                 tw = int(layer.get("targetW") or W)
                 th = int(layer.get("targetH") or H)
                 vframes = self._video_frames(fp, fps=vfps, out_w=tw, out_h=th)
@@ -1286,11 +1304,33 @@ def render_film_mp4(
     hw_accel: bool = True,
     gpu_accel: bool = True,
     show_subtitles: bool = True,
+    mute_music_on_export: bool | None = None,
+    audio_start_offset_ms: int | None = None,
+    silent_tail_ms: int | None = None,
+    strip_audio: bool = False,
+    fps: int | None = None,
 ) -> dict:
-    """Deterministic 30 fps frame-by-frame render directly into FFmpeg H.264 MP4."""
+    """Deterministic 24/25/30 fps frame-by-frame render directly into FFmpeg H.264 MP4."""
+    film = dict(film)
+    aud_eff = dict(film.get("audio") or {})
+    if mute_music_on_export is not None:
+        aud_eff["muteOnExport"] = bool(mute_music_on_export)
+        aud_eff["muteMusicOnExport"] = bool(mute_music_on_export)
+    if audio_start_offset_ms is not None:
+        off_i = max(0, int(audio_start_offset_ms))
+        aud_eff["offsetMs"] = off_i
+        aud_eff["audioStartOffsetMs"] = off_i
+    if silent_tail_ms is not None:
+        aud_eff["silentTailMs"] = max(0, int(silent_tail_ms))
+    film["audio"] = aud_eff
+
     W = int(film.get("width") or 1080)
     H = int(film.get("height") or 1920)
-    fps = int(film.get("fps") or 30)
+    if fps is not None:
+        fps_val = validate_fps(fps)
+    else:
+        fps_val = int(film.get("fps") or 30)
+    fps = fps_val
 
     clips = list(film.get("clips") or [])
     if scene_id:
@@ -1343,11 +1383,16 @@ def render_film_mp4(
         "ffmpeg", "-y", "-v", "error",
         "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", str(fps), "-i", "pipe:0",
     ]
+    total_s = total_ms / 1000.0
     if mix_wav_path and os.path.exists(mix_wav_path):
-        total_s = total_ms / 1000.0
         cmd += ["-i", mix_wav_path, "-t", f"{total_s:.3f}", "-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-b:a", "192k", "-shortest"]
-    else:
+    elif strip_audio:
         cmd += ["-an"]
+    else:
+        cmd += [
+            "-f", "lavfi", "-t", f"{total_s:.3f}", "-i", "anullsrc=r=44100:cl=stereo",
+            "-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-b:a", "128k", "-shortest",
+        ]
 
     use_vt = bool(hw_accel and _has_videotoolbox())
     if use_vt:
@@ -1378,11 +1423,11 @@ def render_film_mp4(
             for l in cur_r.sc.get("layers") or []:
                 if l.get("type") == "video" and l.get("file"):
                     fp = _resolve_asset_path(root, cl["sceneId"], l["file"])
-                    cur_r._video_frames(fp, fps=int(l.get("videoFps") or cur_r.sc.get("fps") or 24), out_w=int(l.get("targetW") or W), out_h=int(l.get("targetH") or H))
+                    cur_r._video_frames(fp, fps=int(l.get("videoFps") or cur_r.sc.get("fps") or 30), out_w=int(l.get("targetW") or W), out_h=int(l.get("targetH") or H))
             clip_spans.append((idx, acc, acc + cl["durationMs"], cl))
             acc += cl["durationMs"]
 
-        n_workers = workers if workers is not None else min(4, max(1, (os.cpu_count() or 2) // 2))
+        n_workers = recommended_render_workers(workers, studio="celstudio")
         use_parallel = (int(n_workers) > 1) and (total_frames >= 60)
 
         if use_parallel:
@@ -1424,6 +1469,10 @@ def render_film_mp4(
             raise RuntimeError(f"ffmpeg render failed (exit {rc}): {stderr[-300:]}")
     finally:
         tmp_audio_dir.cleanup()
+        try:
+            get_metal_client(root).close()
+        except Exception:
+            pass
 
     m_info = get_metal_info(root)
     return {
