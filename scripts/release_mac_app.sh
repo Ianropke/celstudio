@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-APP_BUNDLE="${APP_BUNDLE:-/Users/ianropke/Downloads/CelStudio 3/CelStudio.app/Contents/Resources/celstudio}"
+APP_BUNDLE="${APP_BUNDLE:-/Applications/CelStudio.app/Contents/Resources/celstudio}"
 GIT_MIRROR="${GIT_MIRROR:-/Users/ianropke/dev/celstudio}"
 PY_BIN="${PY_BIN:-$ROOT/.venv/bin/python}"
 if [ ! -x "$PY_BIN" ]; then
@@ -36,7 +36,7 @@ if [ "$(uname -s)" = "Darwin" ] && command -v swiftc >/dev/null 2>&1; then
 fi
 
 if [ "${SKIP_TESTS:-0}" != "1" ]; then
-  echo "==> [2/4] Running CelStudio regression test suites (v3–v9.0)"
+  echo "==> [2/4] Running CelStudio regression test suites (v3–v10.0)"
   cd "$ROOT"
   for suite in \
     tests/test_v3_pipeline.py \
@@ -47,7 +47,8 @@ if [ "${SKIP_TESTS:-0}" != "1" ]; then
     tests/test_v84_studio_platform.py \
     tests/test_v90_neural_metal_engine.py \
     tests/test_v91_blueprints_and_packaging.py \
-    tests/test_v92_studio_fabric.py
+    tests/test_v92_studio_fabric.py \
+    tests/test_v100_agentic_comics.py
   do
     if [ -f "$suite" ]; then
       echo "    Running $suite"
@@ -78,6 +79,18 @@ if [ -d "$APP_BUNDLE" ]; then
     [ -f "$ROOT/$f" ] && cp -f "$ROOT/$f" "$APP_BUNDLE/$f"
   done
   echo "    Synced -> $APP_BUNDLE"
+  if [ "$(uname -s)" = "Darwin" ] && command -v codesign >/dev/null 2>&1; then
+    case "$APP_BUNDLE" in
+      */Contents/Resources/celstudio)
+        APP_ROOT="${APP_BUNDLE%/Contents/Resources/celstudio}"
+        if [ -d "$APP_ROOT" ]; then
+          codesign --force --deep --sign - "$APP_ROOT"
+          codesign --verify --deep --strict "$APP_ROOT"
+          echo "    Ad-hoc signed -> $APP_ROOT"
+        fi
+        ;;
+    esac
+  fi
 else
   echo "    App bundle target not found at $APP_BUNDLE (skipped)"
 fi

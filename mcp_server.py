@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CelStudio MCP Server v9.1.0 — Blueprints, Neural Depth, Metal GPU & Voice/Subtitles (JSON-RPC 2.0).
+"""CelStudio MCP Server v10.0.0 — Agentic Comics, Blueprints, Neural Depth, Metal GPU & Voice/Subtitles (JSON-RPC 2.0).
 
 Ingen eksterne MCP-pakker kræves: ren Python 3 stdlib + CelStudios egen Pillow/NumPy/FFmpeg-motor.
 Giver AI-assistenter fulde agent-first værktøjer til at:
@@ -35,6 +35,24 @@ from engine.audio_mix import configure_film_audio_ducking
 from engine.beats import analyze_music_sections
 from engine.blueprints import build_film_from_blueprint, list_blueprints
 from engine.bridge import complete_bridge_span, ingest_bridge_span
+from engine.comic_book import (
+    cast_from_inbox,
+    create_comic_book,
+    list_comic_books,
+    load_comic_book,
+    render_comic_preview,
+    set_comic_lock,
+    upsert_comic_lettering,
+    upsert_comic_page,
+    upsert_comic_panel,
+)
+from engine.comic_export import (
+    export_comic_bridge_span,
+    export_comic_cbz,
+    export_comic_pdf,
+    export_comic_pngs,
+)
+from engine.comic_qa import auto_fix_comic_book, validate_comic_book
 from engine.depth_matte import extract_ink_contours, slice_photo_depth_layers
 from engine.gpu_compositor import benchmark_metal_vs_cpu, get_metal_info
 from engine.interpolator import ensure_action_smooth_rife
@@ -1198,7 +1216,185 @@ def tool_scout_photo_inbox(args: dict) -> dict:
     return _text_res(res)
 
 
-# ---------- MCP værktøjs-katalog (48 tools) ----------
+def tool_comic_book(args: dict) -> dict:
+    action = str(args.get("action") or "list").strip().lower()
+    lib_root = args.get("libraryRoot")
+    force = bool(args.get("force", False))
+
+    if action == "list":
+        books = list_comic_books(ROOT)
+        return _text_res({"ok": True, "count": len(books), "books": books})
+    if action == "get":
+        return _text_res({"ok": True, "book": load_comic_book(ROOT, args["bookId"])})
+    if action == "create":
+        return _text_res(create_comic_book(
+            ROOT,
+            book_id=args.get("bookId"),
+            title=str(args.get("title") or "Untitled Comic"),
+            page_preset=str(args.get("pagePreset") or "web_portrait"),
+            layout_template=str(args.get("layoutTemplate") or "style_atome_4"),
+            style_preset=str(args.get("stylePreset") or "style_atome"),
+            style_preset_ref=args.get("stylePresetRef"),
+            cast=args.get("cast"),
+            overwrite=bool(args.get("overwrite", False)),
+        ))
+    if action == "cast_from_inbox":
+        mdir = args["mediaDir"]
+        abs_mdir = mdir if os.path.isabs(mdir) else os.path.join(ROOT, mdir)
+        return _text_res(cast_from_inbox(
+            ROOT,
+            args["bookId"],
+            abs_mdir,
+            library_root=lib_root,
+            layout_template=args.get("layoutTemplate"),
+            panels_per_page=args.get("panelsPerPage"),
+            max_panels=args.get("maxPanels"),
+            style_preset=args.get("stylePreset"),
+            style_preset_ref=args.get("stylePresetRef"),
+            cast=args.get("cast"),
+            force=force,
+        ))
+    if action == "set_lock":
+        return _text_res(set_comic_lock(
+            ROOT,
+            args["bookId"],
+            bool(args.get("locked", True)),
+            page_id=args.get("pageId"),
+        ))
+    if action == "upsert_page":
+        page_data = dict(args.get("page") or {})
+        if args.get("pageId") and not page_data.get("id"):
+            page_data["id"] = args["pageId"]
+        return _text_res(upsert_comic_page(ROOT, args["bookId"], page_data, force=force))
+    if action == "upsert_panel":
+        return _text_res(upsert_comic_panel(
+            ROOT,
+            args["bookId"],
+            args["pageId"],
+            args["panelId"],
+            artwork=args.get("artwork"),
+            lettering=args.get("lettering"),
+            rect=args.get("rect"),
+            order=args.get("order"),
+            border_px=args.get("borderPx"),
+            force=force,
+        ))
+    if action == "upsert_lettering":
+        return _text_res(upsert_comic_lettering(
+            ROOT,
+            args["bookId"],
+            args["pageId"],
+            args["panelId"],
+            list(args.get("bubbles") or []),
+            force=force,
+        ))
+    if action == "render_preview":
+        out_p = args.get("outPath")
+        abs_out = (out_p if os.path.isabs(out_p) else os.path.join(ROOT, out_p)) if out_p else None
+        return _text_res(render_comic_preview(
+            ROOT,
+            args["bookId"],
+            page_id=args.get("pageId"),
+            out_path=abs_out,
+            library_root=lib_root,
+            include_lettering=bool(args.get("includeLettering", True)),
+            max_cache_mb=int(args.get("maxCacheMb", 512)),
+        ))
+    raise ValueError(f"Ukendt comic_book action: '{action}'")
+
+
+def tool_comic_qa(args: dict) -> dict:
+    action = str(args.get("action") or "validate").strip().lower()
+    lib_root = args.get("libraryRoot")
+    detect_subj = bool(args.get("detectSubjects", True))
+    if action == "validate":
+        return _text_res(validate_comic_book(
+            ROOT,
+            args["bookId"],
+            page_id=args.get("pageId"),
+            library_root=lib_root,
+            detect_subjects=detect_subj,
+            min_font_px=int(args.get("minFontPx", 10)),
+            max_words_per_bubble=int(args.get("maxWordsPerBubble", 32)),
+            subject_overlap_threshold=float(args.get("subjectOverlapThreshold", 0.15)),
+        ))
+    if action == "auto_fix":
+        return _text_res(auto_fix_comic_book(
+            ROOT,
+            args["bookId"],
+            page_id=args.get("pageId"),
+            max_retries=int(args.get("maxRetries", 2)),
+            library_root=lib_root,
+            detect_subjects=detect_subj,
+            force=bool(args.get("force", False)),
+        ))
+    raise ValueError(f"Ukendt comic_qa action: '{action}'")
+
+
+def tool_comic_export(args: dict) -> dict:
+    action = str(args.get("action") or "pdf").strip().lower()
+    lib_root = args.get("libraryRoot")
+    enforce_qa = bool(args.get("enforceQa", True))
+    page_ids = args.get("pageIds")
+    max_cache_mb = int(args.get("maxCacheMb", 512))
+    out_raw = args.get("outPath") or args.get("outDir")
+    abs_out = (out_raw if os.path.isabs(out_raw) else os.path.join(ROOT, out_raw)) if out_raw else None
+
+    if action == "png":
+        return _text_res(export_comic_pngs(
+            ROOT,
+            args["bookId"],
+            out_dir=abs_out,
+            page_ids=page_ids,
+            enforce_qa=enforce_qa,
+            library_root=lib_root,
+            max_cache_mb=max_cache_mb,
+        ))
+    if action == "pdf":
+        return _text_res(export_comic_pdf(
+            ROOT,
+            args["bookId"],
+            out_path=abs_out,
+            page_ids=page_ids,
+            enforce_qa=enforce_qa,
+            jpeg_quality=int(args.get("jpegQuality", 92)),
+            library_root=lib_root,
+            max_cache_mb=max_cache_mb,
+        ))
+    if action == "cbz":
+        return _text_res(export_comic_cbz(
+            ROOT,
+            args["bookId"],
+            out_path=abs_out,
+            page_ids=page_ids,
+            enforce_qa=enforce_qa,
+            library_root=lib_root,
+            max_cache_mb=max_cache_mb,
+        ))
+    if action == "bridge_span":
+        return _text_res(export_comic_bridge_span(
+            ROOT,
+            args["bookId"],
+            span_id=args.get("spanId"),
+            page_ids=page_ids,
+            panel_ids=args.get("panelIds"),
+            fps=args.get("fps"),
+            aspect=args.get("aspect"),
+            sec_per_panel=float(args.get("secPerPanel", 2.0)),
+            take=str(args.get("take") or "A"),
+            enforce_qa=enforce_qa,
+            strip_audio=bool(args.get("stripAudio", False)),
+            audio_start_offset_ms=int(args.get("audioStartOffsetMs", 0)),
+            silent_tail_ms=int(args.get("silentTailMs", 0)),
+            hw_accel=bool(args.get("hwAccel", True)),
+            library_root=lib_root,
+            max_cache_mb=max_cache_mb,
+            allow_fps_override=bool(args.get("allowFpsOverride", False)),
+        ))
+    raise ValueError(f"Ukendt comic_export action: '{action}'")
+
+
+# ---------- MCP værktøjs-katalog (54 tools) ----------
 TOOLS = [
     ("list_project", "Vis oversigt over alle karakterer, handlinger, scener og film i CelStudio.",
      {"type": "object", "properties": {}}, tool_list_project),
@@ -1464,6 +1660,37 @@ TOOLS = [
          "blurThreshold": {"type": "number"}, "dupHammingMax": {"type": "integer"},
          "makeContactSheets": {"type": "boolean"}, "contactSheetDir": {"type": "string"},
          "includeVideos": {"type": "boolean"}}}, tool_scout_photo_inbox),
+    ("comic_book", "Agentic Comics v10.0: create, cast_from_inbox, get, list, upsert_page, upsert_panel, upsert_lettering, set_lock (HTTP 423) & render_preview.",
+     {"type": "object", "required": ["action"], "properties": {
+         "action": {"type": "string", "enum": ["create", "cast_from_inbox", "get", "list", "upsert_page", "upsert_panel", "upsert_lettering", "set_lock", "render_preview"]},
+         "bookId": {"type": "string"}, "title": {"type": "string"}, "pageId": {"type": "string"},
+         "panelId": {"type": "string"}, "mediaDir": {"type": "string"}, "pagePreset": {"type": "string"},
+         "layoutTemplate": {"type": "string"}, "stylePreset": {"type": "string"}, "stylePresetRef": {"type": "string"},
+         "panelsPerPage": {"type": "integer"}, "maxPanels": {"type": "integer"}, "cast": {"type": "object"},
+         "page": {"type": "object"}, "artwork": {"type": "object"}, "lettering": {"type": "object"},
+         "bubbles": {"type": "array"}, "rect": {"type": "array"}, "order": {"type": "integer"},
+         "borderPx": {"type": "integer"}, "locked": {"type": "boolean"}, "force": {"type": "boolean"},
+         "overwrite": {"type": "boolean"}, "includeLettering": {"type": "boolean"},
+         "outPath": {"type": "string"}, "maxCacheMb": {"type": "integer"}, "libraryRoot": {"type": "string"}}}, tool_comic_book),
+    ("comic_qa", "Deterministisk tegneserie-QA (afklippet tekst, overlap, ansigt/motiv, læserækkefølge, studio://-refs) & begrænset auto_fix m. HTTP 423-lås.",
+     {"type": "object", "required": ["action", "bookId"], "properties": {
+         "action": {"type": "string", "enum": ["validate", "auto_fix"]},
+         "bookId": {"type": "string"}, "pageId": {"type": "string"}, "maxRetries": {"type": "integer"},
+         "detectSubjects": {"type": "boolean"}, "minFontPx": {"type": "integer"},
+         "maxWordsPerBubble": {"type": "integer"}, "subjectOverlapThreshold": {"type": "number"},
+         "force": {"type": "boolean"}, "libraryRoot": {"type": "string"}}}, tool_comic_qa),
+    ("comic_export", "Eksportér tegneserie som side-PNG, O(1)-RAM streaming PDF, CBZ eller motion-comic bridge_span/1.0 (24/25/30 fps) til CutStudio.",
+     {"type": "object", "required": ["action", "bookId"], "properties": {
+         "action": {"type": "string", "enum": ["png", "pdf", "cbz", "bridge_span"]},
+         "bookId": {"type": "string"}, "outPath": {"type": "string"}, "outDir": {"type": "string"},
+         "pageIds": {"type": "array"}, "panelIds": {"type": "array"}, "enforceQa": {"type": "boolean"},
+         "jpegQuality": {"type": "integer"}, "spanId": {"type": "string"},
+         "fps": {"type": "integer", "enum": list(ALLOWED_FPS)}, "aspect": {"type": "string"},
+         "secPerPanel": {"type": "number"}, "take": {"type": "string"},
+         "stripAudio": {"type": "boolean"}, "audioStartOffsetMs": {"type": "integer"},
+         "silentTailMs": {"type": "integer"}, "hwAccel": {"type": "boolean"},
+         "allowFpsOverride": {"type": "boolean"}, "maxCacheMb": {"type": "integer"},
+         "libraryRoot": {"type": "string"}}}, tool_comic_export),
 ]
 
 TOOL_MAP = {name: fn for name, _, _, fn in TOOLS}
@@ -1491,7 +1718,7 @@ def handle_request(req: dict) -> dict | None:
             "result": {
                 "protocolVersion": proto,
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "celstudio", "version": "9.1.0"},
+                "serverInfo": {"name": "celstudio", "version": "10.0.0"},
             },
         }
     if method == "tools/list":

@@ -9,4 +9,5 @@ exports/
 dist/
 .video_cache/
 .audio_cache/
-
+.comic_cache/
+.scouting/
