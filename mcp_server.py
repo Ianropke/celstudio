@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CelStudio MCP Server v10.1.0 — Deterministic Vector/SVG Overlays, LinkedIn 4:5 QA, Agentic Comics, Blueprints, Neural Depth, Metal GPU & Voice/Subtitles (JSON-RPC 2.0).
+"""CelStudio MCP Server v10.3.0 — Scene History/Visual Diff, Deterministic Web Overlays, Vector/SVG Overlays, LinkedIn 4:5 QA, Agentic Comics, Blueprints, Neural Depth, Metal GPU & Voice/Subtitles (JSON-RPC 2.0).
 
 Ingen eksterne MCP-pakker kræves: ren Python 3 stdlib + CelStudios egen Pillow/NumPy/FFmpeg-motor.
 Giver AI-assistenter fulde agent-first værktøjer til at:
@@ -69,10 +69,16 @@ from engine.preview import (
     to_png_bytes,
 )
 from engine.rig_landmarks import detect_character_anchors, resolve_layer_anchor_world
+from engine.scene_history import (
+    SceneHistoryStore,
+    diff_scenes_structural,
+    render_scene_visual_diff,
+)
 from engine.studio_fabric import (
     ALLOWED_FPS,
     ASSET_TYPES,
     BridgeSpanStore,
+    OverlayTemplateStore,
     StudioLibrary,
     evict_lru_dir_cache,
     validate_fps,
@@ -122,6 +128,21 @@ def _load_scene(scene_id: str) -> tuple[str, dict]:
     if not os.path.exists(p):
         raise ValueError(f"Scenen '{sid}' findes ikke")
     return p, _read_json(p)
+
+
+def _save_scene(p: str, sc: dict, reason: str = "edit") -> dict | None:
+    """Atomically record the previous scene state in SceneHistoryStore before writing `sc`."""
+    hist = SceneHistoryStore(ROOT)
+    sid = sc.get("id") or os.path.basename(os.path.dirname(p))
+    snap = None
+    if os.path.exists(p):
+        try:
+            prev = _read_json(p)
+            snap = hist.record_snapshot(sid, prev, reason=reason)
+        except Exception:
+            snap = None
+    _write_json(p, sc)
+    return snap
 
 
 def _load_scene_for_edit(scene_id: str, force: bool = False) -> tuple[str, dict]:
@@ -245,6 +266,7 @@ def tool_create_scene(args: dict) -> dict:
         "comments": [],
     }
     _write_json(p, sc)
+    SceneHistoryStore(ROOT).record_snapshot(sid, sc, reason="create")
     return _text_res({"created": sid, "aspect": aspect, "width": w, "height": h, "durationMs": dur, "fps": fps_val})
 
 
@@ -276,7 +298,7 @@ def tool_set_camera_keyframe(args: dict) -> dict:
         "zoom": zoom,
         "ease": args.get("ease"),
     })
-    _write_json(p, sc)
+    _save_scene(p, sc, reason="set_camera_keyframe")
     return _text_res({"sceneId": sc["id"], "cameraKeyframe": kf, "totalKeyframes": len(kfs)})
 
 
@@ -298,7 +320,7 @@ def tool_upsert_layer_keyframe(args: dict) -> dict:
         "opacity": args.get("opacity"),
         "ease": args.get("ease"),
     })
-    _write_json(p, sc)
+    _save_scene(p, sc, reason="upsert_layer_keyframe")
     return _text_res({"sceneId": sc["id"], "layerId": layer["id"], "keyframe": kf, "totalKeyframes": len(kfs)})
 
 
@@ -340,7 +362,7 @@ def tool_add_bubble(args: dict) -> dict:
     if args.get("parentLayerId"):
         layer["parent"] = {"layerId": args["parentLayerId"], "startMs": int(args.get("inMs") or 0)}
     sc.setdefault("layers", []).append(layer)
-    _write_json(p, sc)
+    _save_scene(p, sc, reason="add_bubble")
     return _text_res({"added": lid, "layer": layer})
 
 
@@ -380,11 +402,12 @@ def tool_add_layer(args: dict) -> dict:
         "points", "curved", "drawStartMs", "drawEndMs", "color", "width", "arrowEnd", "dashed",
         "markers", "label", "labelAt", "labelOffset", "title", "subtitle", "sealLabel", "caption", "textPosition",
         "svg", "animate", "postGrade", "safeBox", "text", "fadeInMs", "fadeOutMs", "elements",
+        "template", "templateRef", "props", "requireNonEmpty", "safeZoneCheck",
     ):
         if args.get(opt) is not None:
             layer[opt] = args[opt]
     sc.setdefault("layers", []).append(layer)
-    _write_json(p, sc)
+    _save_scene(p, sc, reason="add_layer")
     return _text_res({"added": lid, "layer": layer})
 
 
@@ -392,7 +415,7 @@ def tool_delete_layer(args: dict) -> dict:
     p, sc = _load_scene_for_edit(args["sceneId"], force=bool(args.get("force", False)))
     before = len(sc.get("layers", []))
     sc["layers"] = [l for l in sc.get("layers", []) if l.get("id") != args["layerId"]]
-    _write_json(p, sc)
+    _save_scene(p, sc, reason="delete_layer")
     return _text_res({"sceneId": sc["id"], "deleted": args["layerId"], "removedCount": before - len(sc["layers"])})
 
 
@@ -409,11 +432,12 @@ def tool_update_layer(args: dict) -> dict:
         "liveActionMatch", "occlusionMask", "occlusionMatteDir", "blendMode", "photoStyle", "watercolorMask",
         "scrapbookFrame", "freezeFrame", "fit", "depthMap", "depthParallax", "style", "maxWordsPerLine", "fontSize", "y",
         "preset", "config", "svg", "animate", "postGrade", "safeBox", "file", "fadeInMs", "fadeOutMs", "elements",
+        "template", "templateRef", "props", "requireNonEmpty", "safeZoneCheck",
     )
     for k in allowed:
         if k in args:
             layer[k] = args[k]
-    _write_json(p, sc)
+    _save_scene(p, sc, reason="update_layer")
     return _text_res({"updated": layer["id"], "layer": layer})
 
 
@@ -427,12 +451,13 @@ def tool_update_scene_fx(args: dict) -> dict:
     for k in ("dof", "handheld", "ambient", "filmGrade", "paperTexture", "liveActionMatch", "shakeHits", "cmykHitMs", "beatHitMs", "speedLines", "bassPulse"):
         if k in args:
             fx[k] = args[k]
-    _write_json(p, sc)
+    _save_scene(p, sc, reason="update_scene_fx")
     return _text_res({"sceneId": sc["id"], "styleMode": sc.get("styleMode"), "fx": fx, "sfxCount": len(sc.get("sfx") or [])})
 
 
 def tool_build_puppet_rig(args: dict) -> dict:
-    _load_scene_for_edit(args["sceneId"], force=bool(args.get("force", False)))
+    _, prev_sc = _load_scene_for_edit(args["sceneId"], force=bool(args.get("force", False)))
+    SceneHistoryStore(ROOT).record_snapshot(prev_sc["id"], prev_sc, reason="build_puppet_rig")
     res = build_puppet_rig(
         ROOT,
         _slug(args["sceneId"]),
@@ -460,7 +485,8 @@ def tool_detect_character_anchors(args: dict) -> dict:
 
 
 def tool_apply_acting_preset(args: dict) -> dict:
-    _load_scene_for_edit(args["sceneId"], force=bool(args.get("force", False)))
+    _, prev_sc = _load_scene_for_edit(args["sceneId"], force=bool(args.get("force", False)))
+    SceneHistoryStore(ROOT).record_snapshot(prev_sc["id"], prev_sc, reason="apply_acting_preset")
     res = apply_acting_preset(
         ROOT,
         _slug(args["sceneId"]),
@@ -498,7 +524,7 @@ def tool_add_eye_blink(args: dict) -> dict:
     }
     sc["layers"] = [l for l in sc.get("layers", []) if l.get("id") != lid]
     sc["layers"].append(layer)
-    _write_json(p, sc)
+    _save_scene(p, sc, reason="add_eye_blink")
     return _text_res({"sceneId": sc["id"], "layerId": lid, "snappedTo": pt})
 
 
@@ -526,7 +552,7 @@ def tool_track_video_point(args: dict) -> dict:
             {"t": kf["t"] + t_off, "x": round(kf["x"] + ox, 1), "y": round(kf["y"] + oy, 1), "scale": float(args.get("scale", 1.0)), "ease": "linear"}
             for kf in res["keyframes"]
         ]
-        _write_json(p, sc)
+        _save_scene(p, sc, reason="track_video_point")
         res["appliedToLayer"] = args["layerId"]
     return _text_res(res)
 
@@ -596,7 +622,7 @@ def tool_track_video_planar(args: dict) -> dict:
             }
             for kf in res["keyframes"]
         ]
-        _write_json(p, sc)
+        _save_scene(p, sc, reason="track_video_planar")
         res["appliedToLayer"] = args["layerId"]
     return _text_res(res)
 
@@ -629,7 +655,7 @@ def tool_add_ink_path_layer(args: dict) -> dict:
     }
     sc["layers"] = [l for l in sc.get("layers", []) if l.get("id") != lid]
     sc["layers"].append(layer)
-    _write_json(p, sc)
+    _save_scene(p, sc, reason="add_ink_path_layer")
     return _text_res({"sceneId": sc["id"], "added": lid, "layer": layer})
 
 
@@ -670,7 +696,7 @@ def tool_build_freeze_sketch_beat(args: dict) -> dict:
             "opacity": 1.0,
             "keyframes": [{"t": int(at_ms + 80), "x": float(args.get("doodleX", W * 0.56)), "y": float(args.get("doodleY", H * 0.34)), "scale": 1.0, "ease": "backOut"}],
         })
-    _write_json(p, sc)
+    _save_scene(p, sc, reason="build_freeze_sketch_beat")
     return _text_res({"sceneId": sc["id"], "layerId": layer["id"], "freezeFrame": layer["freezeFrame"], "photoStyle": layer["photoStyle"]})
 
 
@@ -736,7 +762,7 @@ def tool_generate_lipsync_layer(args: dict) -> dict:
         layer["parent"] = {"layerId": args["parentLayerId"], "startMs": t_in}
     sc["layers"] = [l for l in sc.get("layers", []) if l.get("id") != lid]
     sc["layers"].append(layer)
-    _write_json(p, sc)
+    _save_scene(p, sc, reason="generate_lipsync_layer")
     return _text_res({"sceneId": sc["id"], "layerId": lid, "snappedPos": [x_val, y_val], "engine": res["engine"], "cues": len(res["cues"]), "durationMs": res["durationMs"]})
 
 
@@ -948,7 +974,7 @@ def tool_apply_depth_parallax_fx(args: dict) -> dict:
             "blurRadius": float(args.get("dofBlurRadius", 7.0)),
             "focusBand": float(args.get("focusBand", 0.16)),
         }
-    _write_json(p, sc)
+    _save_scene(p, sc, reason="apply_depth_parallax_fx")
     return _text_res({"sceneId": sc["id"], "layerId": layer["id"], "depthMap": depth_rel, "depthBackend": dres.get("backend")})
 
 
@@ -986,7 +1012,7 @@ def tool_add_subtitle_track(args: dict) -> dict:
     if args.get("y") is not None:
         layer["y"] = int(args["y"])
     sc.setdefault("layers", []).append(layer)
-    _write_json(p, sc)
+    _save_scene(p, sc, reason="add_subtitle_track")
     return _text_res({"sceneId": sc["id"], "layerId": lid, "cueCount": len(layer["cues"])})
 
 
@@ -1024,7 +1050,7 @@ def tool_generate_voiceover_and_captions(args: dict) -> dict:
         ],
     }
     sc.setdefault("layers", []).append(sub_layer)
-    _write_json(p, sc)
+    _save_scene(p, sc, reason="generate_voiceover_and_captions")
     return _text_res({"sceneId": sid, "voiceover": vo, "whisperBackend": tr.get("backend"), "cueCount": len(sub_layer["cues"])})
 
 
@@ -1204,9 +1230,69 @@ def tool_render_action_contact_sheet(args: dict) -> dict:
     return _img_res(img, f"Frame-kontaktark for {cid}/{aid} ({img.size[0]}×{img.size[1]} px)")
 
 
+def tool_scene_history(args: dict) -> dict:
+    action = str(args.get("action") or "list").strip().lower()
+    hist = SceneHistoryStore(ROOT)
+    if action == "prune":
+        max_mb = max(1, int(args.get("maxHistoryMb") or os.environ.get("CELSTUDIO_HISTORY_MAX_MB", "256")))
+        res = hist.prune_all(max_bytes=max_mb * 1024 * 1024)
+        return _text_res({"ok": True, "maxHistoryMb": max_mb, **res})
+
+    sid = _slug(args["sceneId"])
+    if action == "list":
+        items = hist.list_history(sid, limit=int(args.get("limit") or 20))
+        return _text_res({"ok": True, "sceneId": sid, "count": len(items), "history": items})
+    if action == "rollback":
+        res = hist.rollback_scene(
+            sid,
+            snapshot_id=args.get("snapshotId"),
+            force=bool(args.get("force", False)),
+        )
+        return _text_res(res)
+    if action == "diff":
+        _, cur_sc = _load_scene(sid)
+        from_snap = args.get("fromSnapshotId")
+        to_snap = args.get("toSnapshotId")
+        if from_snap:
+            sc_a = hist.load_snapshot(sid, from_snap)
+            lbl_a = str(from_snap)
+        else:
+            lbl_a = hist.resolve_snapshot_id(sid, current_scene=cur_sc)
+            sc_a = hist.load_snapshot(sid, lbl_a)
+        if to_snap:
+            sc_b = hist.load_snapshot(sid, to_snap)
+            lbl_b = str(to_snap)
+        else:
+            sc_b = cur_sc
+            lbl_b = "current"
+
+        struct_diff = diff_scenes_structural(sc_a, sc_b, from_label=lbl_a, to_label=lbl_b)
+        times_ms = args.get("timesMs")
+        sheet, vis_metrics = render_scene_visual_diff(
+            ROOT,
+            sc_a,
+            sc_b,
+            from_label=lbl_a,
+            to_label=lbl_b,
+            times_ms=times_ms,
+            width=int(args.get("width") or 420),
+            show_subtitles=bool(args.get("showSubtitles", True)),
+        )
+        out_path = args.get("outPath")
+        if out_path:
+            dest = out_path if os.path.isabs(out_path) else _safe(".", out_path)
+            os.makedirs(os.path.dirname(os.path.abspath(dest)), exist_ok=True)
+            sheet.save(dest, format="PNG")
+            vis_metrics["outPath"] = dest
+        payload = {"ok": True, "sceneId": sid, "structuralDiff": struct_diff, "visualDiff": vis_metrics}
+        return _img_res(sheet, json.dumps(payload, ensure_ascii=False, indent=2))
+    raise ValueError(f"Ukendt scene_history action: '{action}'")
+
+
 def tool_studio_library(args: dict) -> dict:
     action = str(args.get("action") or "status").strip().lower()
     lib = StudioLibrary(args.get("libraryRoot"))
+    ov_store = OverlayTemplateStore(args.get("libraryRoot"))
     if action == "status":
         return _text_res(lib.status(celstudio_root=ROOT))
     if action == "list":
@@ -1232,12 +1318,41 @@ def tool_studio_library(args: dict) -> dict:
     if action == "delete":
         removed = lib.delete(args["assetType"], args["assetId"])
         return _text_res({"ok": True, "deleted": removed})
+    if action == "list_overlays":
+        items = ov_store.list_templates(query=args.get("query"), resolve_paths=bool(args.get("resolvePaths", False)))
+        return _text_res({"ok": True, "count": len(items), "items": items})
+    if action == "get_overlay":
+        return _text_res(ov_store.get(args["templateId"], resolve_paths=bool(args.get("resolvePaths", True))))
+    if action == "upsert_overlay":
+        pl = args.get("payload") or {}
+        doc = ov_store.upsert(
+            template_id=args.get("templateId") or pl.get("id") or pl.get("name"),
+            name=pl.get("name") or args.get("templateId"),
+            entry_html=args.get("entryHtml") or pl.get("entryHtml"),
+            description=pl.get("description") or "",
+            default_props=pl.get("defaultProps"),
+            assets=pl.get("assets"),
+            copy_files=bool(args.get("copyMedia", True)),
+        )
+        return _text_res({"ok": True, "template": doc})
+    if action == "delete_overlay":
+        return _text_res({"ok": True, "deleted": ov_store.delete(args["templateId"])})
     if action == "resolve":
         return _text_res(lib.resolve_ref(args["uri"]))
     if action == "prune_cache":
         max_mb = max(64, int(args.get("maxVideoCacheMb") or os.environ.get("CELSTUDIO_VIDEO_CACHE_MAX_MB", "2048")))
+        max_hist_mb = max(1, int(args.get("maxHistoryCacheMb") or os.environ.get("CELSTUDIO_HISTORY_MAX_MB", "256")))
+        max_ov_mb = max(1, int(args.get("maxOverlayCacheMb") or os.environ.get("CELSTUDIO_OVERLAY_CACHE_MAX_MB", "512")))
         ev = evict_lru_dir_cache(os.path.join(ROOT, ".video_cache"), max_mb * 1024 * 1024)
-        return _text_res({"ok": True, "maxVideoCacheMb": max_mb, **ev})
+        ev_hist = SceneHistoryStore(ROOT).prune_all(max_bytes=max_hist_mb * 1024 * 1024)
+        ev_ov = evict_lru_dir_cache(os.path.join(ROOT, ".overlay_cache"), max_ov_mb * 1024 * 1024)
+        return _text_res({
+            "ok": True,
+            "maxVideoCacheMb": max_mb,
+            **ev,
+            "sceneHistory": {"maxHistoryCacheMb": max_hist_mb, **ev_hist},
+            "overlayCache": {"maxOverlayCacheMb": max_ov_mb, **ev_ov},
+        })
     raise ValueError(f"Ukendt studio_library action: '{action}'")
 
 
@@ -1513,12 +1628,14 @@ TOOLS = [
          "x": {"type": "number"}, "y": {"type": "number"}, "fontSize": {"type": "integer"},
          "inMs": {"type": "number"}, "outMs": {"type": "number"}, "eyebrow": {"type": "string"},
          "parentLayerId": {"type": "string"}, "popAnim": {"type": "boolean"}, "lineBoil": {"type": ["boolean", "object"]}}}, tool_add_bubble),
-    ("add_layer", "Tilføj lag (image, video, character, particles, mouth, eyeBlink, expression, vectorOverlay, inkPath, titleCard, subtitle).",
+    ("add_layer", "Tilføj lag (image, video, character, particles, mouth, eyeBlink, expression, vectorOverlay, webOverlay, inkPath, titleCard, subtitle).",
      {"type": "object", "required": ["sceneId", "type"], "properties": {
-         "sceneId": {"type": "string"}, "type": {"type": "string", "enum": ["image", "video", "character", "particles", "mouth", "eyeBlink", "expression", "vectorOverlay", "inkPath", "titleCard", "subtitle"]},
+         "sceneId": {"type": "string"}, "type": {"type": "string", "enum": ["image", "video", "character", "particles", "mouth", "eyeBlink", "expression", "vectorOverlay", "webOverlay", "inkPath", "titleCard", "subtitle"]},
          "layerId": {"type": "string"}, "name": {"type": "string"}, "file": {"type": "string"},
          "charId": {"type": "string"}, "actionClips": {"type": "array"}, "config": {"type": "object"},
          "preset": {"type": "string"}, "svg": {"type": "string"}, "animate": {"type": "object"},
+         "template": {"type": "string"}, "templateRef": {"type": "string"}, "props": {"type": "object"},
+         "requireNonEmpty": {"type": "boolean"}, "safeZoneCheck": {"type": "boolean"},
          "postGrade": {"type": "boolean"}, "role": {"type": "string"}, "safeBox": {"type": "array"},
          "text": {"type": "string"}, "fadeInMs": {"type": "number"}, "fadeOutMs": {"type": "number"},
          "elements": {"type": "array"},
@@ -1547,6 +1664,8 @@ TOOLS = [
          "occlusionMask": {"type": ["string", "null"]}, "occlusionMatteDir": {"type": ["string", "null"]}, "parent": {"type": ["object", "null"]}, "bob": {"type": "object"},
          "preset": {"type": "string"}, "config": {"type": "object"}, "svg": {"type": "string"},
          "animate": {"type": "object"}, "postGrade": {"type": ["boolean", "null"]}, "safeBox": {"type": "array"},
+         "template": {"type": "string"}, "templateRef": {"type": "string"}, "props": {"type": "object"},
+         "requireNonEmpty": {"type": "boolean"}, "safeZoneCheck": {"type": "boolean"},
          "file": {"type": "string"}, "elements": {"type": "array"}}}, tool_update_layer),
     ("update_scene_fx", "Konfigurér Multiplane DOF, liveActionMatch, handheld kameradrift, ambient partikler, filmGrade og scene-SFX.",
      {"type": "object", "required": ["sceneId"], "properties": {
@@ -1743,14 +1862,24 @@ TOOLS = [
          "voice": {"type": "string"}, "language": {"type": "string"},
          "initialPrompt": {"type": "string"}, "enableNeuralDepth": {"type": "boolean"},
          "maxClips": {"type": "integer"}, "fps": {"type": "integer", "enum": list(ALLOWED_FPS)}}}, tool_build_film_from_blueprint),
-    ("studio_library", "Administrér Shared Studio Library (~/StudioLibrary) på tværs af CelStudio og CutStudio samt disk-cache/resource-status.",
+    ("scene_history", "Ikke-destruktiv scene-historik: list, rollback (reversibel m. pre_rollback-snapshot & HTTP 423-lås), multimodal visual diff (PNG + JSON) og LRU-prune.",
      {"type": "object", "required": ["action"], "properties": {
-         "action": {"type": "string", "enum": ["status", "list", "get", "upsert", "delete", "resolve", "prune_cache"]},
+         "action": {"type": "string", "enum": ["list", "rollback", "diff", "prune"]},
+         "sceneId": {"type": "string"}, "limit": {"type": "integer"},
+         "snapshotId": {"type": "string"}, "fromSnapshotId": {"type": "string"}, "toSnapshotId": {"type": "string"},
+         "timesMs": {"type": "array", "items": {"type": "number"}}, "width": {"type": "integer"},
+         "showSubtitles": {"type": "boolean"}, "outPath": {"type": "string"},
+         "force": {"type": "boolean"}, "maxHistoryMb": {"type": "integer"}}}, tool_scene_history),
+    ("studio_library", "Administrér Shared Studio Library (~/StudioLibrary) på tværs af CelStudio og CutStudio inkl. overlay-skabeloner og disk-cache/resource-status.",
+     {"type": "object", "required": ["action"], "properties": {
+         "action": {"type": "string", "enum": ["status", "list", "get", "upsert", "delete", "resolve", "prune_cache", "list_overlays", "get_overlay", "upsert_overlay", "delete_overlay"]},
          "assetType": {"type": "string", "enum": list(ASSET_TYPES)},
-         "assetId": {"type": "string"}, "payload": {"type": "object"},
+         "assetId": {"type": "string"}, "templateId": {"type": "string"}, "entryHtml": {"type": "string"},
+         "payload": {"type": "object"},
          "query": {"type": "string"}, "uri": {"type": "string"},
          "copyMedia": {"type": "boolean"}, "resolvePaths": {"type": "boolean"},
-         "libraryRoot": {"type": "string"}, "maxVideoCacheMb": {"type": "integer"}}}, tool_studio_library),
+         "libraryRoot": {"type": "string"}, "maxVideoCacheMb": {"type": "integer"},
+         "maxHistoryCacheMb": {"type": "integer"}, "maxOverlayCacheMb": {"type": "integer"}}}, tool_studio_library),
     ("bridge_span", "Tovejs BridgeSpan-kontrakt mellem CutStudio og CelStudio (ingest, complete, status, list) med Scene Lock & FPS-paritet.",
      {"type": "object", "required": ["action"], "properties": {
          "action": {"type": "string", "enum": ["ingest", "complete", "status", "list"]},
@@ -1825,7 +1954,7 @@ def handle_request(req: dict) -> dict | None:
             "result": {
                 "protocolVersion": proto,
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "celstudio", "version": "10.1.0"},
+                "serverInfo": {"name": "celstudio", "version": "10.3.0"},
             },
         }
     if method == "tools/list":

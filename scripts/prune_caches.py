@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Begrænset LRU-oprydning af CelStudio-caches (8 GB-venlig). Rører aldrig exports/, scenes/, films/, models/.
 
-Brug:  python scripts/prune_caches.py [--root ~/CelStudio] [--video-mb 2048] [--audio-mb 512] [--comic-mb 512] [--dry-run]
+Brug:  python scripts/prune_caches.py [--root ~/CelStudio] [--video-mb 2048] [--audio-mb 512] [--comic-mb 512] [--history-mb 256] [--overlay-mb 512] [--dry-run]
 Planlæg fx dagligt med /schedule.
 """
 from __future__ import annotations
@@ -23,10 +23,18 @@ def main() -> int:
     ap.add_argument("--video-mb", type=int, default=2048, help="Maks størrelse i MiB (default 2048)")
     ap.add_argument("--audio-mb", type=int, default=512, help="Maks størrelse i MiB (default 512)")
     ap.add_argument("--comic-mb", type=int, default=512, help="Maks størrelse i MiB (default 512)")
+    ap.add_argument("--history-mb", type=int, default=256, help="Maks størrelse i MiB (default 256)")
+    ap.add_argument("--overlay-mb", type=int, default=512, help="Maks størrelse i MiB (default 512)")
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
     root = Path(a.root).expanduser().resolve()
-    targets = {".video_cache": a.video_mb, ".audio_cache": a.audio_mb, ".comic_cache": a.comic_mb}
+    targets = {
+        ".video_cache": a.video_mb,
+        ".audio_cache": a.audio_mb,
+        ".comic_cache": a.comic_mb,
+        ".scene_history": a.history_mb,
+        ".overlay_cache": a.overlay_mb,
+    }
     freed_total = 0
     for name, cap_mib in targets.items():
         d = root / name

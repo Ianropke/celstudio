@@ -21,6 +21,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageOps
 
 from engine.audio_mix import build_film_audio_mix
+from engine.web_overlay import render_web_overlay_frame, render_web_overlay_sequence
 from engine.compositor import (
     apply_depth_of_field,
     apply_global_film_grade,
@@ -409,8 +410,10 @@ class SceneRenderer:
         if "postGrade" in layer and layer["postGrade"] is not None:
             return bool(layer["postGrade"])
         typ = layer.get("type")
+        if typ == "webOverlay":
+            return True
         if typ == "vectorOverlay":
-            return str(layer.get("preset") or "time_cover").lower() in ("svg", "diagram", "editorial_caption")
+            return str(layer.get("preset") or "time_cover").lower() in ("svg", "diagram", "editorial_caption", "web_overlay")
         if typ == "subtitle":
             return str(layer.get("style") or "").lower() == "nordic_editorial"
         return False
@@ -481,7 +484,7 @@ class SceneRenderer:
         depth_im = None
         if isinstance(ddof, dict) and ddof.get("depthMap") and float(ddof.get("blurRadius", 0)) > 0.25:
             depth_im = self._img(_resolve_asset_path(self.root, sc["id"], ddof["depthMap"]))
-        HUD_TYPES = ("subtitle", "titleCard", "bubble", "vectorOverlay")
+        HUD_TYPES = ("subtitle", "titleCard", "bubble", "vectorOverlay", "webOverlay")
 
         hide_ids_set = {str(x) for x in (hide_layer_ids or ())}
         hide_roles_set = {str(x) for x in (hide_roles or ())}
@@ -724,6 +727,39 @@ class SceneRenderer:
                         ov.putalpha(ov.getchannel("A").point(lambda v: int(v * opacity)))
                     if occ_mask is not None:
                         ov = apply_occlusion_mask(ov, occ_mask)
+                    canvas.alpha_composite(ov)
+            elif typ == "webOverlay" or (typ == "vectorOverlay" and str(layer.get("preset") or "").lower() == "web_overlay"):
+                dur_ms_sc = float(resolve_scene_take(sc).get("durationMs") or 5000.0)
+                in_ms_l = float(layer.get("inMs") or 0.0)
+                out_ms_l = float(layer["outMs"]) if layer.get("outMs") is not None else dur_ms_sc
+                ov_dur_ms = max(1.0, out_ms_l - in_ms_l)
+                t_local_ms = max(0.0, t_layer - in_ms_l)
+                cfg_l = layer.get("config") if isinstance(layer.get("config"), dict) else {}
+                tpl_ref = str(layer.get("template") or layer.get("templateRef") or layer.get("file") or cfg_l.get("template") or "builtin://editorial_callout")
+                props_l = layer.get("props") if isinstance(layer.get("props"), dict) else (cfg_l.get("props") if isinstance(cfg_l.get("props"), dict) else {})
+                fps_l = int(round(float(sc.get("fps") or 30)))
+                ov, _ = render_web_overlay_frame(
+                    template_ref=tpl_ref,
+                    width=W,
+                    height=H,
+                    fps=fps_l,
+                    t_ms=t_local_ms,
+                    duration_ms=ov_dur_ms,
+                    props=props_l,
+                    cache_dir=os.path.join(self.root, ".overlay_cache"),
+                    base_dirs=[os.path.join(self.root, "scenes", sc["id"]), self.root],
+                    aspect=str(sc.get("aspect") or ""),
+                    require_non_empty=False,
+                )
+                if abs(k - 1.0) > 0.01:
+                    ov = ov.resize(canvas.size, Image.Resampling.LANCZOS)
+                if opacity < 1.0:
+                    ov.putalpha(ov.getchannel("A").point(lambda v: int(v * opacity)))
+                if occ_mask is not None:
+                    ov = apply_occlusion_mask(ov, occ_mask)
+                if blend_mode != "normal":
+                    canvas = blend_rgba(canvas, ov, mode=blend_mode)
+                else:
                     canvas.alpha_composite(ov)
             elif typ == "vectorOverlay":
                 dur_ms_sc = float(resolve_scene_take(sc).get("durationMs") or 5000.0)
@@ -1302,14 +1338,21 @@ def render_transition_frame(
     if trans_type == "editorial-zoom-dissolve":
         ax, ay = _parse_anchor_xy(zoom_anchor_xy, (0.50, 0.50))
         bx, by = _parse_anchor_xy(zoom_anchor_in_xy, (0.50, 0.50))
-        za = exp_scale(1.0, 1.14, ease_u)
-        zb = exp_scale(1.12, 1.0, ease_u)
-        return Image.blend(_zoom_crop(img_a, za, ax, ay), _zoom_crop(img_b, zb, bx, by), ease_u)
+        s_u = _smoothstep(u)
+        za = exp_scale(1.0, 1.14, s_u)
+        zb = exp_scale(1.12, 1.0, s_u)
+        return Image.blend(_zoom_crop(img_a, za, ax, ay), _zoom_crop(img_b, zb, bx, by), s_u)
 
     if trans_type == "dawn-dissolve":
-        blended = Image.blend(img_a, img_b, ease_u)
-        w = math.sin(u * math.pi) * 0.12
-        warm_tint = Image.new("RGB", (W, H), (232, 184, 130))
+        # Translucent golden-hour cross-dissolve (peak warm bloom capped at 0.32 so outgoing & incoming frames stay continuously visible)
+        ax, ay = _parse_anchor_xy(zoom_anchor_xy, (0.58, 0.56))
+        bx, by = _parse_anchor_xy(zoom_anchor_in_xy, (0.54, 0.54))
+        s_u = _smoothstep(u)
+        za = exp_scale(1.0, 1.12, s_u)
+        zb = exp_scale(1.10, 1.0, s_u)
+        blended = Image.blend(_zoom_crop(img_a, za, ax, ay), _zoom_crop(img_b, zb, bx, by), s_u)
+        w = math.sin(u * math.pi) * 0.32
+        warm_tint = Image.new("RGB", (W, H), (238, 198, 148))
         return Image.blend(blended, warm_tint, w)
 
     return img_b
@@ -1514,6 +1557,44 @@ def render_film_mp4(
 
     total_ms = sum(c["durationMs"] for c in resolved_clips)
     total_frames = max(1, int(round((total_ms / 1000.0) * fps)))
+
+    # Pre-warm deterministic web overlays once before spawning parallel chunk workers
+    # so Chrome runs in a single warm session per overlay with zero worker contention.
+    seen_sc_ids: set[str] = set()
+    for cl in resolved_clips:
+        sc_w = cl["scene"]
+        sid_w = str(sc_w.get("id") or cl.get("sceneId") or "")
+        if sid_w in seen_sc_ids:
+            continue
+        seen_sc_ids.add(sid_w)
+        sc_dur_ms = float(resolve_scene_take(sc_w).get("durationMs") or cl["durationMs"] or 5000.0)
+        sc_w_px = int(sc_w.get("width") or W)
+        sc_h_px = int(sc_w.get("height") or H)
+        sc_fps = int(round(float(sc_w.get("fps") or fps)))
+        for lyr in sc_w.get("layers") or []:
+            if lyr.get("visible") is False:
+                continue
+            ltyp = lyr.get("type")
+            if not (ltyp == "webOverlay" or (ltyp == "vectorOverlay" and str(lyr.get("preset") or "").lower() == "web_overlay")):
+                continue
+            cfg_l = lyr.get("config") if isinstance(lyr.get("config"), dict) else {}
+            tpl_ref = str(lyr.get("template") or lyr.get("templateRef") or lyr.get("file") or cfg_l.get("template") or "builtin://editorial_callout")
+            props_l = lyr.get("props") if isinstance(lyr.get("props"), dict) else (cfg_l.get("props") if isinstance(cfg_l.get("props"), dict) else {})
+            in_ms_l = float(lyr.get("inMs") or 0.0)
+            out_ms_l = float(lyr["outMs"]) if lyr.get("outMs") is not None else sc_dur_ms
+            ov_dur_ms = max(1.0, out_ms_l - in_ms_l)
+            render_web_overlay_sequence(
+                template_ref=tpl_ref,
+                width=sc_w_px,
+                height=sc_h_px,
+                fps=sc_fps,
+                duration_ms=ov_dur_ms,
+                props=props_l,
+                cache_dir=os.path.join(root, ".overlay_cache"),
+                base_dirs=[os.path.join(root, "scenes", sid_w), root],
+                aspect=str(sc_w.get("aspect") or ""),
+                require_non_empty=bool(lyr.get("requireNonEmpty", True)),
+            )
 
     # Multi-track audio mixdown (music + film/scene SFX + J/L-cut scene stems)
     tmp_audio_dir = tempfile.TemporaryDirectory()

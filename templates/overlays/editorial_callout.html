@@ -1,0 +1,247 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Editorial Callout — Deterministic Studio Overlay</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: transparent !important;
+      font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+    #stage {
+      position: relative;
+      width: 100%;
+      height: 100%;
+      background: transparent;
+    }
+    #card {
+      position: absolute;
+      display: flex;
+      flex-direction: row;
+      align-items: stretch;
+      border-radius: 14px;
+      overflow: hidden;
+      will-change: transform, opacity;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
+    }
+    #accent-bar {
+      width: 14px;
+      flex: 0 0 14px;
+    }
+    #body {
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      padding: 16px 22px;
+      min-width: 280px;
+      max-width: 100%;
+    }
+    #kicker {
+      font-size: 13px;
+      font-weight: 700;
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+      margin-bottom: 4px;
+    }
+    #title {
+      font-size: 30px;
+      font-weight: 800;
+      line-height: 1.12;
+      margin: 0;
+      letter-spacing: -0.02em;
+    }
+    #subtitle {
+      font-size: 16px;
+      font-weight: 500;
+      line-height: 1.3;
+      margin-top: 6px;
+      opacity: 0.88;
+    }
+    #metric-wrap {
+      margin-top: 10px;
+      display: none;
+      flex-direction: column;
+      gap: 5px;
+    }
+    #metric-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      font-size: 13px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+    }
+    #metric-track {
+      width: 100%;
+      height: 8px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.18);
+      overflow: hidden;
+    }
+    #metric-fill {
+      height: 100%;
+      width: 0%;
+      border-radius: 999px;
+    }
+    #solid-swatch {
+      display: none;
+      position: absolute;
+      right: 16px;
+      top: 50%;
+      transform: translateY(-50%);
+      width: 48px;
+      height: 48px;
+      border-radius: 6px;
+    }
+  </style>
+</head>
+<body>
+  <div id="stage">
+    <div id="card">
+      <div id="accent-bar"></div>
+      <div id="body">
+        <div id="kicker"></div>
+        <h1 id="title"></h1>
+        <div id="subtitle"></div>
+        <div id="metric-wrap">
+          <div id="metric-head">
+            <span id="metric-label"></span>
+            <span id="metric-pct"></span>
+          </div>
+          <div id="metric-track"><div id="metric-fill"></div></div>
+        </div>
+      </div>
+      <div id="solid-swatch"></div>
+    </div>
+  </div>
+  <script>
+    (function () {
+      function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+      function easeOutCubic(t) { return 1 - Math.pow(1 - clamp(t, 0, 1), 3); }
+      function easeInOutCubic(t) {
+        t = clamp(t, 0, 1);
+        return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+      }
+
+      window.__STUDIO_RENDER_FRAME__ = function (ctx) {
+        const w = Number(ctx.width || 1080);
+        const h = Number(ctx.height || 1350);
+        const aspect = String(ctx.aspect || (h > w && Math.abs(w / h - 0.8) < 0.05 ? "4:5" : (h > w ? "9:16" : (w === h ? "1:1" : "16:9"))));
+        const progress = clamp(Number(ctx.progress != null ? ctx.progress : 0.5), 0, 1);
+        const props = ctx.props || {};
+
+        const accent = String(props.accentColor || "#D94F3D");
+        const surface = String(props.surfaceColor || "#141820");
+        const text = String(props.textColor || "#F4F7FA");
+        const kicker = props.kicker != null ? String(props.kicker) : "STUDIO OVERLAY";
+        const title = props.title != null ? String(props.title) : "Deterministic Motion Graphic";
+        const subtitle = props.subtitle != null ? String(props.subtitle) : "";
+        const metricLabel = props.metricLabel != null ? String(props.metricLabel) : "";
+        const metricVal = props.metricValue != null ? clamp(Number(props.metricValue), 0, 100) : null;
+        const staticAtStart = Boolean(props.staticAtStart);
+        const solidSwatch = Boolean(props.solidAccentSwatch);
+        const baseOpacity = props.opacity != null ? clamp(Number(props.opacity), 0, 1) : 1;
+
+        const is4x5 = aspect === "4:5";
+        const is9x16 = aspect === "9:16";
+        const scale = Math.min(w, h) / 1080;
+
+        const pos = String(props.position || (is4x5 ? "top" : "bottom")).toLowerCase();
+        const card = document.getElementById("card");
+        const accentBar = document.getElementById("accent-bar");
+        const body = document.getElementById("body");
+        const kickerEl = document.getElementById("kicker");
+        const titleEl = document.getElementById("title");
+        const subEl = document.getElementById("subtitle");
+        const metricWrap = document.getElementById("metric-wrap");
+        const metricLabelEl = document.getElementById("metric-label");
+        const metricPctEl = document.getElementById("metric-pct");
+        const metricFill = document.getElementById("metric-fill");
+        const swatchEl = document.getElementById("solid-swatch");
+
+        accentBar.style.backgroundColor = accent;
+        accentBar.style.width = Math.max(8, Math.round(14 * scale)) + "px";
+        accentBar.style.flexBasis = accentBar.style.width;
+        card.style.backgroundColor = surface;
+        card.style.color = text;
+        body.style.padding = Math.round((is4x5 ? 14 : 18) * scale) + "px " + Math.round((solidSwatch ? 84 : 24) * scale) + "px " + Math.round((is4x5 ? 14 : 18) * scale) + "px " + Math.round(22 * scale) + "px";
+        card.style.borderRadius = Math.round(14 * scale) + "px";
+
+        kickerEl.textContent = kicker;
+        kickerEl.style.color = accent;
+        kickerEl.style.fontSize = Math.max(10, Math.round(14 * scale)) + "px";
+        kickerEl.style.display = kicker ? "block" : "none";
+
+        titleEl.textContent = title;
+        titleEl.style.fontSize = Math.max(16, Math.round((is4x5 ? 30 : 34) * scale)) + "px";
+
+        subEl.textContent = subtitle;
+        subEl.style.fontSize = Math.max(11, Math.round(17 * scale)) + "px";
+        subEl.style.display = subtitle ? "block" : "none";
+
+        if (metricVal !== null) {
+          metricWrap.style.display = "flex";
+          metricLabelEl.textContent = metricLabel || "PROGRESS";
+          const fillAnim = staticAtStart ? 1 : easeInOutCubic(clamp((progress - 0.05) / 0.55, 0, 1));
+          const curVal = metricVal * fillAnim;
+          metricPctEl.textContent = Math.round(curVal) + "%";
+          metricFill.style.width = curVal.toFixed(2) + "%";
+          metricFill.style.backgroundColor = accent;
+        } else {
+          metricWrap.style.display = "none";
+        }
+
+        if (solidSwatch) {
+          swatchEl.style.display = "block";
+          swatchEl.style.backgroundColor = accent;
+          swatchEl.style.width = Math.max(32, Math.round(52 * scale)) + "px";
+          swatchEl.style.height = Math.max(32, Math.round(52 * scale)) + "px";
+          card.style.boxShadow = "none";
+        } else {
+          swatchEl.style.display = "none";
+          card.style.boxShadow = "0 12px 32px rgba(0, 0, 0, 0.28)";
+        }
+
+        const safeX = props.leftPx != null ? Number(props.leftPx) : Math.round(w * (is4x5 ? 90 / 1080 : 0.065));
+        const maxCardW = Math.round(w - safeX * 2);
+        card.style.maxWidth = Math.max(240, maxCardW) + "px";
+        card.style.width = props.cardWidthPx != null ? Number(props.cardWidthPx) + "px" : Math.min(maxCardW, Math.round(w * (is4x5 ? 0.80 : 0.62))) + "px";
+        card.style.left = safeX + "px";
+
+        card.style.top = "";
+        card.style.bottom = "";
+        if (props.topPx != null) {
+          card.style.top = Number(props.topPx) + "px";
+        } else if (pos === "top") {
+          card.style.top = Math.round(h * (is4x5 ? 168 / 1350 : (is9x16 ? 190 / 1920 : 0.08))) + "px";
+        } else if (pos === "center") {
+          card.style.top = Math.round(h * 0.44) + "px";
+        } else {
+          card.style.bottom = Math.round(h * (is9x16 ? 380 / 1920 : 0.09)) + "px";
+        }
+
+        let vis = 1;
+        let slideY = 0;
+        if (!staticAtStart) {
+          const enter = easeOutCubic(clamp(progress / 0.18, 0, 1));
+          const exit = progress > 0.88 ? 1 - easeOutCubic(clamp((progress - 0.88) / 0.12, 0, 1)) : 1;
+          vis = clamp(enter * exit, 0, 1);
+          slideY = Math.round((1 - enter) * 18 * scale);
+        }
+        card.style.opacity = (vis * baseOpacity).toFixed(4);
+        card.style.transform = "translate3d(0," + slideY + "px,0)";
+        return { ok: true, frame: ctx.frame, progress: progress };
+      };
+      window.__CEL_RENDER_FRAME__ = window.__STUDIO_RENDER_FRAME__;
+    })();
+  </script>
+</body>
+</html>

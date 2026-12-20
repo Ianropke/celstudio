@@ -131,10 +131,10 @@ def test_mcp_v91_blueprints():
             _make_sample_photos(mdir, count=2)
             mcp_server.ROOT = tmp
             init_res = mcp_server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-            assert init_res["result"]["serverInfo"]["version"] == "10.1.0"
+            assert init_res["result"]["serverInfo"]["version"] == "10.3.0"
             tools_res = mcp_server.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
             tools = {t["name"]: t for t in tools_res["result"]["tools"]}
-            assert len(tools) == 55, f"Expected 55 MCP tools, got {len(tools)}"
+            assert len(tools) == 56, f"Expected 56 MCP tools, got {len(tools)}"
             assert "list_film_blueprints" in tools and "build_film_from_blueprint" in tools
 
             b_res = mcp_server.handle_request({

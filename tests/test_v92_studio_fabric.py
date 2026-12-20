@@ -451,18 +451,24 @@ def test_cap5_audio_silent_tail_and_resource_hygiene():
 
 
 def test_ci_safe_cross_repo_fabric_parity():
-    sibling = Path(ROOT).parent / "cutstudio" / "cutstudio" / "studio_fabric.py"
-    own = Path(ROOT) / "engine" / "studio_fabric.py"
-    assert own.exists()
+    sibling_root = Path(ROOT).parent / "cutstudio"
+    pairs = [
+        ("studio_fabric.py", Path(ROOT) / "engine" / "studio_fabric.py", sibling_root / "cutstudio" / "studio_fabric.py"),
+        ("web_overlay.py", Path(ROOT) / "engine" / "web_overlay.py", sibling_root / "cutstudio" / "web_overlay.py"),
+        ("editorial_callout.html", Path(ROOT) / "templates" / "overlays" / "editorial_callout.html", sibling_root / "cutstudio" / "templates" / "overlays" / "editorial_callout.html"),
+    ]
     assert FABRIC_SCHEMA_VERSION == "studio_fabric/1.0"
     assert BRIDGE_SCHEMA_VERSION == "bridge_span/1.0"
-    if not sibling.exists():
+    if not sibling_root.exists():
         print("[SKIP] Sibling cutstudio repo not present in CI; local schema contract verified")
         return
-    assert own.read_text(encoding="utf-8") == sibling.read_text(encoding="utf-8"), (
-        "studio_fabric.py drifted between celstudio and cutstudio!"
-    )
-    print("[PASS] Cross-repo studio_fabric.py byte-for-byte parity verified")
+    for label, own, sibling in pairs:
+        assert own.exists(), f"Missing {own}"
+        assert sibling.exists(), f"Missing {sibling}"
+        assert own.read_text(encoding="utf-8") == sibling.read_text(encoding="utf-8"), (
+            f"{label} drifted between celstudio and cutstudio!"
+        )
+    print("[PASS] Cross-repo parity verified (studio_fabric.py, web_overlay.py, editorial_callout.html)")
 
 
 if __name__ == "__main__":

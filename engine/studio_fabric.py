@@ -25,6 +25,7 @@ from typing import Any, Iterator
 
 FABRIC_SCHEMA_VERSION = "studio_fabric/1.0"
 BRIDGE_SCHEMA_VERSION = "bridge_span/1.0"
+OVERLAY_TEMPLATE_SCHEMA_VERSION = "overlay_template/1.0"
 ALLOWED_FPS: tuple[int, ...] = (24, 25, 30)
 
 ASSET_TYPES: tuple[str, ...] = (
@@ -121,7 +122,7 @@ def sha256_file(path: Path | str) -> str:
 def get_library_root(override: str | Path | None = None) -> Path:
     if override is not None and str(override).strip():
         return Path(override).expanduser().resolve()
-    env_dir = os.environ.get("STUDIO_LIBRARY_DIR")
+    env_dir = os.environ.get("STUDIO_LIBRARY_DIR") or os.environ.get("STUDIO_LIBRARY_ROOT")
     if env_dir and env_dir.strip():
         return Path(env_dir).expanduser().resolve()
     return (Path.home() / "StudioLibrary").resolve()
@@ -247,6 +248,30 @@ def resolve_library_uri(uri: str, library_root: str | Path | None = None) -> Pat
         rel = Path(*parts[1:])
         target = (lib_root / "media" / rel).resolve()
         if str(target).startswith(str(lib_root.resolve()) + os.sep):
+            return target
+        return None
+
+    if parts[0] in ("overlay_template", "overlay_templates", "overlay") and len(parts) >= 2:
+        tpl_id = slugify_id(parts[1])
+        tpl_dir = (lib_root / "overlay_templates" / tpl_id).resolve()
+        manifest_p = tpl_dir / "template.json"
+        if not str(tpl_dir).startswith(str(lib_root.resolve()) + os.sep) or not manifest_p.exists():
+            return None
+        try:
+            doc = json.loads(manifest_p.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+        if len(parts) == 2:
+            entry_rel = str(doc.get("entryHtml") or "").strip()
+            if not entry_rel:
+                return manifest_p
+            target = (tpl_dir / entry_rel).resolve()
+            if str(target).startswith(str(tpl_dir) + os.sep):
+                return target
+            return None
+        sub_rel = Path(*parts[2:])
+        target = (tpl_dir / sub_rel).resolve()
+        if str(target).startswith(str(tpl_dir) + os.sep):
             return target
         return None
 
@@ -384,7 +409,7 @@ class StudioLibrary:
 
     def ensure_layout(self) -> Path:
         self.root.mkdir(parents=True, exist_ok=True)
-        for d in (*ASSET_DIRS.values(), "bridges", "media", ".runtime"):
+        for d in (*ASSET_DIRS.values(), "bridges", "media", "overlay_templates", ".runtime"):
             (self.root / d).mkdir(parents=True, exist_ok=True)
         if not self.manifest_path.exists():
             atomic_write_json(
@@ -511,6 +536,12 @@ class StudioLibrary:
             counts[t] = len(list(d.glob("*.json"))) if d.is_dir() else 0
         bridges_dir = self.root / "bridges"
         bridge_count = len(list(bridges_dir.glob("*.json"))) if bridges_dir.is_dir() else 0
+        ov_dir = self.root / "overlay_templates"
+        ov_count = (
+            sum(1 for d in ov_dir.iterdir() if d.is_dir() and (d / "template.json").exists())
+            if ov_dir.is_dir()
+            else 0
+        )
 
         caches: dict[str, Any] = {}
         if celstudio_root:
@@ -519,6 +550,8 @@ class StudioLibrary:
             ac = cr / ".audio_cache"
             caches["celstudio_video_cache_mb"] = round(dir_size_bytes(vc) / (1024 * 1024), 2)
             caches["celstudio_audio_cache_mb"] = round(dir_size_bytes(ac) / (1024 * 1024), 2)
+            caches["celstudio_overlay_cache_mb"] = round(dir_size_bytes(cr / ".overlay_cache") / (1024 * 1024), 2)
+            caches["celstudio_scene_history_mb"] = round(dir_size_bytes(cr / ".scene_history") / (1024 * 1024), 2)
         if cutstudio_workspace:
             cw = Path(cutstudio_workspace)
             tc = cw / ".thumb_cache"
@@ -530,6 +563,7 @@ class StudioLibrary:
             "libraryRoot": str(self.root),
             "exists": self.root.exists(),
             "assetCounts": counts,
+            "overlayTemplates": ov_count,
             "bridgeSpansCount": bridge_count,
             "systemMemoryGb": get_system_memory_gb(),
             "recommendedWorkers": recommended_render_workers(),
@@ -631,6 +665,141 @@ class BridgeSpanStore:
                 continue
             out.append(doc)
         return out
+
+
+class OverlayTemplateStore:
+    """Relocation-safe store for deterministic web/SVG overlay templates in ~/StudioLibrary."""
+
+    def __init__(self, library_root: str | Path | None = None):
+        self.library = StudioLibrary(library_root)
+        self.root = self.library.root
+        self.templates_dir = self.root / "overlay_templates"
+
+    def template_dir(self, template_id: str) -> Path:
+        return self.templates_dir / slugify_id(template_id)
+
+    def manifest_path(self, template_id: str) -> Path:
+        return self.template_dir(template_id) / "template.json"
+
+    def upsert(
+        self,
+        template_id: str,
+        name: str,
+        entry_html: str | Path,
+        description: str = "",
+        default_props: dict[str, Any] | None = None,
+        assets: list[str | Path] | None = None,
+        copy_files: bool = True,
+    ) -> dict[str, Any]:
+        self.library.ensure_layout()
+        tid = slugify_id(template_id)
+        tdir = self.template_dir(tid)
+        tdir.mkdir(parents=True, exist_ok=True)
+        src_html = Path(entry_html).expanduser().resolve()
+        if not src_html.exists():
+            raise FileNotFoundError(f"Overlay template HTML not found: {src_html}")
+
+        if copy_files:
+            dst_html = tdir / src_html.name
+            if dst_html.resolve() != src_html:
+                shutil.copy2(src_html, dst_html)
+            entry_rel = src_html.name
+        else:
+            try:
+                entry_rel = src_html.relative_to(tdir.resolve()).as_posix()
+            except ValueError:
+                entry_rel = str(src_html)
+
+        asset_rels: list[str] = []
+        for raw_a in assets or []:
+            src_a = Path(raw_a).expanduser().resolve()
+            if not src_a.exists():
+                raise FileNotFoundError(f"Overlay template asset not found: {src_a}")
+            if copy_files:
+                dst_a = tdir / src_a.name
+                if dst_a.resolve() != src_a:
+                    shutil.copy2(src_a, dst_a)
+                asset_rels.append(src_a.name)
+            else:
+                try:
+                    asset_rels.append(src_a.relative_to(tdir.resolve()).as_posix())
+                except ValueError:
+                    asset_rels.append(str(src_a))
+
+        now = utc_now_iso()
+        mp = self.manifest_path(tid)
+        created_at = now
+        if mp.exists():
+            try:
+                old = json.loads(mp.read_text(encoding="utf-8"))
+                created_at = str(old.get("createdAt") or now)
+            except Exception:
+                pass
+
+        doc: dict[str, Any] = {
+            "schemaVersion": OVERLAY_TEMPLATE_SCHEMA_VERSION,
+            "id": tid,
+            "name": str(name or tid),
+            "description": str(description or ""),
+            "entryHtml": entry_rel,
+            "assets": asset_rels,
+            "defaultProps": dict(default_props or {}),
+            "uri": f"studio://overlay_template/{tid}",
+            "createdAt": created_at,
+            "updatedAt": now,
+        }
+        atomic_write_json(mp, doc)
+        self.library._touch_manifest()
+        return doc
+
+    def get(self, template_id: str, resolve_paths: bool = True) -> dict[str, Any]:
+        tid = slugify_id(template_id)
+        mp = self.manifest_path(tid)
+        if not mp.exists():
+            raise FileNotFoundError(f"Overlay template not found: {tid}")
+        doc = json.loads(mp.read_text(encoding="utf-8"))
+        if resolve_paths:
+            tdir = self.template_dir(tid).resolve()
+            entry_val = str(doc.get("entryHtml") or "")
+            if entry_val and not Path(entry_val).is_absolute():
+                doc["resolvedEntryHtml"] = str((tdir / entry_val).resolve())
+            else:
+                doc["resolvedEntryHtml"] = entry_val
+            doc["resolvedAssets"] = [
+                str((tdir / a).resolve()) if (a and not Path(a).is_absolute()) else str(a)
+                for a in (doc.get("assets") or [])
+            ]
+        return doc
+
+    def list_templates(self, query: str | None = None, resolve_paths: bool = False) -> list[dict[str, Any]]:
+        if not self.templates_dir.is_dir():
+            return []
+        q = (query or "").strip().lower()
+        out: list[dict[str, Any]] = []
+        for sub in sorted(self.templates_dir.iterdir()):
+            if not sub.is_dir():
+                continue
+            mp = sub / "template.json"
+            if not mp.exists():
+                continue
+            try:
+                doc = json.loads(mp.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if q and q not in json.dumps(doc, ensure_ascii=False).lower():
+                continue
+            if resolve_paths:
+                doc = self.get(doc.get("id", sub.name), resolve_paths=True)
+            out.append(doc)
+        return out
+
+    def delete(self, template_id: str) -> bool:
+        tdir = self.template_dir(template_id)
+        if not tdir.exists():
+            return False
+        shutil.rmtree(tdir)
+        self.library._touch_manifest()
+        return True
 
 
 # ---------- 8 GB Apple Silicon Resource Hygiene ----------

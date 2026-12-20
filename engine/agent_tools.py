@@ -14,6 +14,7 @@ from PIL import Image
 from engine.motion import eval_keyframes_v8
 from engine.preview import SceneRenderer, _resolve_asset_path
 from engine.rig_landmarks import resolve_layer_anchor_world
+from engine.web_overlay import probe_web_overlay_qa
 from engine.studio_fabric import ALLOWED_FPS, resolve_library_uri
 
 
@@ -395,6 +396,30 @@ def validate_scene_qa(
                 fp = _resolve_asset_path(root, scene_id, fref)
             if not fp or not os.path.exists(fp):
                 issues.append({"severity": "error", "layerId": lid, "code": "missing_asset", "message": f"Missing file: {l['file']}"})
+        if typ == "webOverlay" or (typ == "vectorOverlay" and str(l.get("preset") or "").lower() == "web_overlay"):
+            cfg_l = l.get("config") if isinstance(l.get("config"), dict) else {}
+            tpl_ref = str(l.get("template") or l.get("templateRef") or l.get("file") or cfg_l.get("template") or "")
+            props_l = l.get("props") if isinstance(l.get("props"), dict) else (cfg_l.get("props") if isinstance(cfg_l.get("props"), dict) else {})
+            in_t_ms = float(l.get("inMs") or 0.0)
+            out_t_ms = float(l["outMs"]) if l.get("outMs") is not None else dur
+            ov_dur_ms = max(1.0, out_t_ms - in_t_ms)
+            ov_role = str(l.get("role") or "overlay")
+            ov_issues = probe_web_overlay_qa(
+                template_ref=tpl_ref,
+                width=W,
+                height=H,
+                fps=int(round(float(sc.get("fps") or 30))),
+                duration_ms=ov_dur_ms,
+                props=props_l,
+                cache_dir=os.path.join(root, ".overlay_cache"),
+                aspect=str(aspect),
+                role=ov_role,
+                safe_box=l.get("safeBox") or cfg_l.get("safeBox"),
+                require_non_empty=bool(l.get("requireNonEmpty", True)),
+                base_dirs=[os.path.join(root, "scenes", scene_id), root],
+                layer_id=lid,
+            )
+            issues.extend(ov_issues)
         if typ == "vectorOverlay" and str(l.get("preset") or "").lower() == "svg":
             svg_ref = l.get("file") or (l.get("config") or {}).get("file")
             if svg_ref:

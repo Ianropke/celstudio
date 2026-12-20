@@ -36,7 +36,7 @@ if [ "$(uname -s)" = "Darwin" ] && command -v swiftc >/dev/null 2>&1; then
 fi
 
 if [ "${SKIP_TESTS:-0}" != "1" ]; then
-  echo "==> [2/4] Running CelStudio regression test suites (v3–v10.1)"
+  echo "==> [2/4] Running CelStudio regression test suites (v3–v10.3)"
   cd "$ROOT"
   for suite in \
     tests/test_v3_pipeline.py \
@@ -50,7 +50,8 @@ if [ "${SKIP_TESTS:-0}" != "1" ]; then
     tests/test_v92_studio_fabric.py \
     tests/test_v100_agentic_comics.py \
     tests/test_v101_vector_linkedin_4x5.py \
-    tests/test_v102_exponential_transitions.py
+    tests/test_v102_exponential_transitions.py \
+    tests/test_v103_history_and_web_overlays.py
   do
     if [ -f "$suite" ]; then
       echo "    Running $suite"
@@ -70,6 +71,9 @@ if [ -d "$APP_BUNDLE" ]; then
     "$ROOT/scripts/" "$APP_BUNDLE/scripts/"
   rsync -a --delete --exclude '__pycache__' --exclude '*.pyc' --exclude '*.png' --exclude '*.mp4' \
     "$ROOT/tests/" "$APP_BUNDLE/tests/"
+  if [ -d "$ROOT/templates" ]; then
+    rsync -a --delete "$ROOT/templates/" "$APP_BUNDLE/templates/"
+  fi
   mkdir -p "$APP_BUNDLE/bin"
   for hb in vision_segment depth_anything metal_compositor image_meta; do
     if [ -x "$ROOT/bin/$hb" ]; then
@@ -106,6 +110,9 @@ if [ -d "$GIT_MIRROR" ] && [ "$(cd "$GIT_MIRROR" && pwd)" != "$ROOT" ]; then
     "$ROOT/scripts/" "$GIT_MIRROR/scripts/"
   rsync -a --delete --exclude '__pycache__' --exclude '*.pyc' --exclude '*.png' --exclude '*.mp4' \
     "$ROOT/tests/" "$GIT_MIRROR/tests/"
+  if [ -d "$ROOT/templates" ]; then
+    rsync -a --delete "$ROOT/templates/" "$GIT_MIRROR/templates/"
+  fi
   if [ -d "$ROOT/.github" ]; then
     mkdir -p "$GIT_MIRROR/.github"
     rsync -a --delete "$ROOT/.github/" "$GIT_MIRROR/.github/"
