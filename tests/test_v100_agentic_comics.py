@@ -825,6 +825,46 @@ def test_auto_subject_mask_and_mcp_stdio_dispatch():
     print("[PASS] v10.0 Auto segment_subject_mask QA (no explicit subjectBoxes) & real MCP stdio dispatch (54 tools + HTTP 423)")
 
 
+def test_prune_caches_mib_and_safety():
+    import time
+
+    script = Path(ROOT, "scripts", "prune_caches.py")
+    with tempfile.TemporaryDirectory() as tmp:
+        tpath = Path(tmp)
+        vc = tpath / ".video_cache"
+        exp = tpath / "exports"
+        sc = tpath / "scenes"
+        vc.mkdir()
+        exp.mkdir()
+        sc.mkdir()
+        # Write 3 files of 1 MiB each with distinct mtimes so LRU drops oldest first
+        for idx, name in enumerate(("old.bin", "mid.bin", "new.bin")):
+            p = vc / name
+            p.write_bytes(b"x" * (1024 * 1024))
+            os.utime(p, (time.time() - (300 - idx * 100), time.time() - (300 - idx * 100)))
+        keep_exp = exp / "keep.mp4"
+        keep_exp.write_bytes(b"keep")
+        keep_sc = sc / "keep.json"
+        keep_sc.write_text("{}", encoding="utf-8")
+
+        dry = subprocess.run(
+            [sys.executable, str(script), "--root", str(tpath), "--video-mb", "2", "--dry-run"],
+            capture_output=True, text=True, check=True,
+        )
+        assert "MiB" in dry.stdout and "[dry-run ville rydde]" in dry.stdout
+        assert (vc / "old.bin").exists()
+
+        real = subprocess.run(
+            [sys.executable, str(script), "--root", str(tpath), "--video-mb", "2"],
+            capture_output=True, text=True, check=True,
+        )
+        assert "PRUNE_OK" in real.stdout and "MiB" in real.stdout
+        assert not (vc / "old.bin").exists(), "Oldest cache item should be evicted"
+        assert (vc / "mid.bin").exists() and (vc / "new.bin").exists()
+        assert keep_exp.exists() and keep_sc.exists()
+    print("[PASS] v10.0 scripts/prune_caches.py MiB units, dry-run & LRU eviction safety")
+
+
 def test_release_script_and_gitignore_hygiene():
     gi = Path(ROOT, ".gitignore").read_text(encoding="utf-8")
     assert ".comic_cache/" in gi and ".scouting/" in gi
@@ -843,5 +883,6 @@ if __name__ == "__main__":
     test_bridge_span_export_and_cutstudio_validation()
     test_native_pdfkit_a4_300dpi_integrity()
     test_auto_subject_mask_and_mcp_stdio_dispatch()
+    test_prune_caches_mib_and_safety()
     test_release_script_and_gitignore_hygiene()
     print("\nALL CELSTUDIO v10.0 AGENTIC COMICS TESTS PASSED!")

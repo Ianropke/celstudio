@@ -221,7 +221,7 @@ def extract_scene_anchor(
     warmth = round((mean_rgb[0] - mean_rgb[2]) / 255.0, 3)
 
     q_im = thumb.quantize(colors=5, method=Image.Quantize.MEDIANCUT).convert("RGB")
-    counts = Counter(q_im.getdata())
+    counts = Counter(getattr(q_im, "get_flattened_data", q_im.getdata)())
     palette_hex = [f"#{r:02X}{g:02X}{b:02X}" for (r, g, b), _ in counts.most_common(5)]
 
     return {

@@ -20,7 +20,7 @@ def _alpha_grid(rgba: Image.Image, w: int = 110, h: int = 155):
     small = rgba.getchannel("A").resize((w, h), Image.Resampling.BILINEAR)
     if HAS_NUMPY:
         return (np.asarray(small, dtype=np.uint8) > 96).astype(np.float32)
-    data = list(small.getdata())
+    data = list(getattr(small, "get_flattened_data", small.getdata)())
     return [1.0 if v > 96 else 0.0 for v in data]
 
 
