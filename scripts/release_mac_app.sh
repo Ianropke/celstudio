@@ -36,7 +36,7 @@ if [ "$(uname -s)" = "Darwin" ] && command -v swiftc >/dev/null 2>&1; then
 fi
 
 if [ "${SKIP_TESTS:-0}" != "1" ]; then
-  echo "==> [2/4] Running CelStudio regression test suites (v3–v10.0)"
+  echo "==> [2/4] Running CelStudio regression test suites (v3–v10.1)"
   cd "$ROOT"
   for suite in \
     tests/test_v3_pipeline.py \
@@ -48,7 +48,8 @@ if [ "${SKIP_TESTS:-0}" != "1" ]; then
     tests/test_v90_neural_metal_engine.py \
     tests/test_v91_blueprints_and_packaging.py \
     tests/test_v92_studio_fabric.py \
-    tests/test_v100_agentic_comics.py
+    tests/test_v100_agentic_comics.py \
+    tests/test_v101_vector_linkedin_4x5.py
   do
     if [ -f "$suite" ]; then
       echo "    Running $suite"

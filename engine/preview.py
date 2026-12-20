@@ -60,6 +60,7 @@ from engine.sketch_fusion import (
     stylize_photo_watercolor,
 )
 from engine.subtitles import draw_subtitle_overlay
+from engine.vector_graphics import render_vector_overlay
 from engine.video_matte import load_matte_manifest, pick_matte_frame_path
 from engine.spiderverse import (
     PALETTE,
@@ -403,7 +404,18 @@ class SceneRenderer:
                 return f
         return frames[-1]
 
-    def render(self, t, out_w=None, use_camera=True, show_easter_eggs=True, gpu_accel=True, show_subtitles=True):
+    def _is_post_grade_layer(self, layer: dict) -> bool:
+        """Return True if a layer should composite after global filmGrade (preserving exact accent hexes)."""
+        if "postGrade" in layer and layer["postGrade"] is not None:
+            return bool(layer["postGrade"])
+        typ = layer.get("type")
+        if typ == "vectorOverlay":
+            return str(layer.get("preset") or "time_cover").lower() in ("svg", "diagram", "editorial_caption")
+        if typ == "subtitle":
+            return str(layer.get("style") or "").lower() == "nordic_editorial"
+        return False
+
+    def render(self, t, out_w=None, use_camera=True, show_easter_eggs=True, gpu_accel=True, show_subtitles=True, hide_layer_ids=None, hide_roles=None):
         sc = self.sc
         W, H = int(sc.get("width", 1280)), int(sc.get("height", 720))
         out_w = out_w or W
@@ -471,11 +483,26 @@ class SceneRenderer:
             depth_im = self._img(_resolve_asset_path(self.root, sc["id"], ddof["depthMap"]))
         HUD_TYPES = ("subtitle", "titleCard", "bubble", "vectorOverlay")
 
+        hide_ids_set = {str(x) for x in (hide_layer_ids or ())}
+        hide_roles_set = {str(x) for x in (hide_roles or ())}
+
         def _render_layer(layer: dict) -> None:
             nonlocal canvas, speed_lines_drawn
             if layer.get("visible") is False:
                 return
+            if hide_ids_set and str(layer.get("id") or "") in hide_ids_set:
+                return
+            if hide_roles_set and str(layer.get("role") or "") in hide_roles_set:
+                return
             if not show_easter_eggs and layer.get("role") == "easterEgg":
+                return
+            if not show_subtitles and (
+                layer.get("type") == "subtitle"
+                or (
+                    layer.get("type") == "vectorOverlay"
+                    and (str(layer.get("preset") or "").lower() == "editorial_caption" or layer.get("role") == "caption")
+                )
+            ):
                 return
             if layer.get("inMs") is not None and t < float(layer["inMs"]):
                 return
@@ -699,11 +726,20 @@ class SceneRenderer:
                         ov = apply_occlusion_mask(ov, occ_mask)
                     canvas.alpha_composite(ov)
             elif typ == "vectorOverlay":
-                preset = layer.get("preset", "time_cover")
-                if preset == "time_cover":
-                    ov = render_time_cover_overlay(W, H, t, layer.get("config"))
-                    if abs(k - 1.0) > 0.01:
-                        ov = ov.resize(canvas.size, Image.Resampling.BILINEAR)
+                dur_ms_sc = float(resolve_scene_take(sc).get("durationMs") or 5000.0)
+                ov = render_vector_overlay(
+                    self.root, sc["id"], W, H, layer, t_layer, dur_ms_sc,
+                    time_cover_fn=render_time_cover_overlay,
+                )
+                if abs(k - 1.0) > 0.01:
+                    ov = ov.resize(canvas.size, Image.Resampling.BILINEAR)
+                if opacity < 1.0:
+                    ov.putalpha(ov.getchannel("A").point(lambda v: int(v * opacity)))
+                if occ_mask is not None:
+                    ov = apply_occlusion_mask(ov, occ_mask)
+                if blend_mode != "normal":
+                    canvas = blend_rgba(canvas, ov, mode=blend_mode)
+                else:
                     canvas.alpha_composite(ov)
             elif typ == "image":
                 use_sv_filter = (not is_realism) and (layer.get("photoFilter") == "spiderverse")
@@ -808,8 +844,10 @@ class SceneRenderer:
                 _paste(canvas, _post_fx_sprite(im, smear_force=smear_vec, allow_live_match=True), _mul(m, fm), opacity, pivot=pivot, occlusion_mask=occ_mask, blend_mode=blend_mode)
 
         layers_all = sc.get("layers", [])
+        pre_grade_layers = [l for l in layers_all if not self._is_post_grade_layer(l)]
+        post_grade_layers = [l for l in layers_all if self._is_post_grade_layer(l)]
         if depth_im is not None:
-            for layer in layers_all:
+            for layer in pre_grade_layers:
                 if layer.get("type") not in HUD_TYPES:
                     _render_layer(layer)
             dof_params = {
@@ -830,11 +868,11 @@ class SceneRenderer:
                     blur_radius=dof_params["dofRadius"],
                     focus_band=dof_params["focusBand"],
                 )
-            for layer in layers_all:
+            for layer in pre_grade_layers:
                 if layer.get("type") in HUD_TYPES:
                     _render_layer(layer)
         else:
-            for layer in layers_all:
+            for layer in pre_grade_layers:
                 _render_layer(layer)
 
         # Ambient scene-level particles + post-composite Spider-Verse FX + Physical Paper Texture
@@ -881,6 +919,7 @@ class SceneRenderer:
                     "sunlit_comic": (0.14, 1.06, 1.08),
                     "warm_cinema": (0.16, 1.09, 1.04),
                     "nordic_noir": (-0.16, 1.12, 0.84),
+                    "nordic_editorial": (-0.06, 1.03, 0.98),
                     "cool_night": (-0.18, 1.08, 0.96),
                     "vintage_16mm": (0.14, 1.04, 0.92),
                     "clean": (0.0, 1.0, 1.0),
@@ -912,8 +951,18 @@ class SceneRenderer:
             out_rgb = canvas.convert("RGB")
             if fg_cfg:
                 out_rgb = apply_global_film_grade(out_rgb, t, fg_cfg)
+            if post_grade_layers:
+                canvas = out_rgb.convert("RGBA")
+                for layer in post_grade_layers:
+                    _render_layer(layer)
+                return canvas.convert("RGB")
             return out_rgb
 
+        if post_grade_layers:
+            if canvas.mode != "RGBA":
+                canvas = canvas.convert("RGBA")
+            for layer in post_grade_layers:
+                _render_layer(layer)
         return canvas.convert("RGB")
 
 
@@ -1397,12 +1446,16 @@ def render_film_mp4(
     use_vt = bool(hw_accel and _has_videotoolbox())
     if use_vt:
         cmd += [
+            "-vf", "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
             "-c:v", "h264_videotoolbox", "-b:v", "10M", "-maxrate", "16M", "-allow_sw", "1",
+            "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
             "-pix_fmt", "yuv420p", "-movflags", "+faststart", out_mp4_path,
         ]
     else:
         cmd += [
+            "-vf", "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
             "-c:v", "libx264", "-preset", "fast", "-crf", "20",
+            "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
             "-pix_fmt", "yuv420p", "-movflags", "+faststart", out_mp4_path,
         ]
 
@@ -1490,10 +1543,11 @@ def render_film_mp4(
     }
 
 
-def render_scene_frame(root, scene, t_ms, width=640, show_easter_eggs=True, gpu_accel=True, show_subtitles=True):
+def render_scene_frame(root, scene, t_ms, width=640, show_easter_eggs=True, gpu_accel=True, show_subtitles=True, hide_layer_ids=None, hide_roles=None):
     return SceneRenderer(root, scene).render(
         float(t_ms), out_w=int(width), show_easter_eggs=show_easter_eggs,
         gpu_accel=gpu_accel, show_subtitles=show_subtitles,
+        hide_layer_ids=hide_layer_ids, hide_roles=hide_roles,
     )
 
 
@@ -1505,7 +1559,7 @@ def _label(img, text):
     d.text((6, 3), text, font=f, fill=(255, 220, 140))
 
 
-def scene_contact_sheet(root, scene, n=8, width=1600, cols=4):
+def scene_contact_sheet(root, scene, n=8, width=1600, cols=4, show_subtitles=True, hide_layer_ids=None, hide_roles=None):
     dur = float(resolve_scene_take(scene).get("durationMs") or 5000)
     n = max(1, min(int(n), 24))
     cols = max(1, min(cols, n))
@@ -1515,7 +1569,7 @@ def scene_contact_sheet(root, scene, n=8, width=1600, cols=4):
     frames = []
     for i in range(n):
         t = dur * i / max(1, n - 1)
-        im = r.render(t, out_w=cell_w)
+        im = r.render(t, out_w=cell_w, show_subtitles=show_subtitles, hide_layer_ids=hide_layer_ids, hide_roles=hide_roles)
         _label(im, f"{t/1000:.2f}s")
         frames.append(im)
     cw, ch = frames[0].size
@@ -1525,7 +1579,7 @@ def scene_contact_sheet(root, scene, n=8, width=1600, cols=4):
     return sheet
 
 
-def film_contact_sheet(root, film, per_clip=3, width=1600, cols=6):
+def film_contact_sheet(root, film, per_clip=3, width=1600, cols=6, show_subtitles=True, hide_layer_ids=None, hide_roles=None):
     cells = []
     for ci, clip in enumerate(film.get("clips", []), 1):
         sp = os.path.join(root, "scenes", clip.get("sceneId", ""), "scene.json")
@@ -1543,7 +1597,7 @@ def film_contact_sheet(root, film, per_clip=3, width=1600, cols=6):
     cell_w = width // cols
     imgs = []
     for r, t, lab in cells:
-        im = r.render(t, out_w=cell_w)
+        im = r.render(t, out_w=cell_w, show_subtitles=show_subtitles, hide_layer_ids=hide_layer_ids, hide_roles=hide_roles)
         _label(im, lab)
         imgs.append(im)
     cw, ch = imgs[0].size

@@ -248,7 +248,10 @@ def generate_voiceover_wav(
     }
 
 
-def _load_subtitle_font(px: int, bold: bool = True) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+def _load_subtitle_font(px: int, bold: bool = True, sans_editorial: bool = False) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    if sans_editorial:
+        from engine.vector_graphics import load_editorial_sans_font
+        return load_editorial_sans_font(px, bold=bold)
     cands = (
         [
             "/System/Library/Fonts/Supplemental/Impact.ttf",
@@ -285,15 +288,22 @@ def draw_subtitle_overlay(W: int, H: int, layer: dict, t_ms: float) -> Image.Ima
         return ov
 
     style = str(layer.get("style") or "karaoke").lower()
-    font_size = int(layer.get("fontSize") or max(28, round(W * 0.048)))
-    font = _load_subtitle_font(font_size, bold=(style != "editorial"))
+    is_nordic = style == "nordic_editorial"
+    is_4x5 = H > W and abs((W / max(1.0, float(H))) - 0.8) < 0.05
+    font_size = int(layer.get("fontSize") or max(28, round(W * (0.050 if is_nordic else 0.048))))
+    font = _load_subtitle_font(font_size, bold=(style != "editorial"), sans_editorial=is_nordic)
     is_tall = H > W
-    safe_margin_x = max(84 if is_tall else 64, int(W * 0.08))
+    safe_margin_x = int(round(W * 72 / 1080)) if is_4x5 else max(84 if is_tall else 64, int(W * 0.08))
     max_line_w = W - safe_margin_x * 2
-    default_y = int(H * (0.75 if is_tall else 0.84))
-    y_center = int(layer.get("y") or default_y)
-    if is_tall:
-        y_center = max(int(H * 0.12), min(int(H - 350), y_center))
+    if is_nordic and is_4x5:
+        default_y = int(round(H * 240 / 1350))
+        y_center = int(layer.get("y") or default_y)
+        y_center = max(int(round(H * 140 / 1350)), min(int(round(H * 340 / 1350)), y_center))
+    else:
+        default_y = int(H * (0.75 if is_tall else 0.84))
+        y_center = int(layer.get("y") or default_y)
+        if is_tall:
+            y_center = max(int(H * 0.12), min(int(H - 350), y_center))
 
     words = active.get("words") or [
         {"word": w, "startMs": active["startMs"], "endMs": active["endMs"]}
@@ -326,7 +336,7 @@ def draw_subtitle_overlay(W: int, H: int, layer: dict, t_ms: float) -> Image.Ima
     total_w = max(1, total_w - space_w)
     if total_w > max_line_w:
         scale_down = max_line_w / total_w
-        font = _load_subtitle_font(max(18, int(font_size * scale_down)), bold=(style != "editorial"))
+        font = _load_subtitle_font(max(18, int(font_size * scale_down)), bold=(style != "editorial"), sans_editorial=is_nordic)
         word_boxes = []
         total_w = 0
         max_h = 0
@@ -356,6 +366,11 @@ def draw_subtitle_overlay(W: int, H: int, layer: dict, t_ms: float) -> Image.Ima
             (start_x - pad_x, text_y - pad_y, start_x + total_w + pad_x, text_y + max_h + pad_y + 6),
             radius=12, fill=(247, 240, 226, 232), outline=(140, 62, 42, 230), width=2,
         )
+    elif style == "nordic_editorial":
+        draw.rounded_rectangle(
+            (start_x - pad_x, text_y - pad_y, start_x + total_w + pad_x, text_y + max_h + pad_y + 6),
+            radius=14, fill=(11, 26, 43, 205),
+        )
 
     cx = start_x
     for wd, txt, ww, wh in word_boxes:
@@ -374,6 +389,9 @@ def draw_subtitle_overlay(W: int, H: int, layer: dict, t_ms: float) -> Image.Ima
         elif style == "editorial":
             fill_c = (155, 42, 28, 255) if is_now else (28, 26, 24, 255)
             stroke_c, sw = (247, 240, 226, 255), 0
+        elif style == "nordic_editorial":
+            fill_c = (244, 247, 250, 255)
+            stroke_c, sw = (11, 26, 43, 255), 0
         else:  # kinetic
             fill_c = (255, 216, 77, 255) if is_now else (255, 255, 255, 245)
             stroke_c, sw = (20, 20, 24, 255), 4

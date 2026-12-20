@@ -202,8 +202,10 @@ def apply_global_film_grade(img: Image.Image, t_ms: float, cfg: dict | bool | No
         if cfg.get("enabled", True) is False:
             return img
         preset = str(cfg.get("preset", "sunlit_comic")).lower()
-        grain_amt = float(cfg.get("grain", 0.028))
-        vig_amt = float(cfg.get("vignette", 0.14))
+        def_grain = 0.016 if preset == "nordic_editorial" else 0.028
+        def_vig = 0.08 if preset == "nordic_editorial" else 0.14
+        grain_amt = float(cfg.get("grain", def_grain))
+        vig_amt = float(cfg.get("vignette", def_vig))
 
     if preset == "clean" and grain_amt <= 0.001 and vig_amt <= 0.001:
         return img
@@ -221,6 +223,10 @@ def apply_global_film_grade(img: Image.Image, t_ms: float, cfg: dict | bool | No
         rgb = ImageEnhance.Contrast(rgb).enhance(1.12)
         rgb = ImageEnhance.Color(rgb).enhance(0.84)
         tint = np.array([0.94, 0.98, 1.06], dtype=np.float32)
+    elif preset == "nordic_editorial":
+        rgb = ImageEnhance.Contrast(rgb).enhance(1.03)
+        rgb = ImageEnhance.Color(rgb).enhance(0.98)
+        tint = np.array([0.97, 0.99, 1.02], dtype=np.float32)
     elif preset == "vintage_16mm":
         rgb = ImageEnhance.Contrast(rgb).enhance(1.04)
         rgb = ImageEnhance.Color(rgb).enhance(0.92)

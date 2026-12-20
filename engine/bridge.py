@@ -67,10 +67,18 @@ def ingest_bridge_span(
     spec = manifest.get("spec") or {}
     src = manifest.get("source") or {}
 
+    _aspect_dims = {
+        "16:9": (1920, 1080),
+        "9:16": (1080, 1920),
+        "4:5": (1080, 1350),
+        "1:1": (1080, 1080),
+    }
+    raw_aspect = spec.get("aspectRatio")
+    def_w, def_h = _aspect_dims.get(raw_aspect, (1920, 1080))
     fps = validate_fps(spec.get("fps"), default=25)
-    w = int(spec.get("width") or (1080 if spec.get("aspectRatio") == "9:16" else 1920))
-    h = int(spec.get("height") or (1920 if spec.get("aspectRatio") == "9:16" else 1080))
-    aspect = spec.get("aspectRatio") or ("9:16" if h > w else ("1:1" if w == h else "16:9"))
+    w = int(spec.get("width") or def_w)
+    h = int(spec.get("height") or def_h)
+    aspect = raw_aspect or ("4:5" if (h > w and abs(w / max(1, h) - 0.8) < 0.05) else ("9:16" if h > w else ("1:1" if w == h else "16:9")))
 
     dur_sec = float(src.get("durationSec") or 0.0)
     if dur_sec <= 0.0:

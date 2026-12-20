@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CelStudio MCP Server v10.0.0 — Agentic Comics, Blueprints, Neural Depth, Metal GPU & Voice/Subtitles (JSON-RPC 2.0).
+"""CelStudio MCP Server v10.1.0 — Deterministic Vector/SVG Overlays, LinkedIn 4:5 QA, Agentic Comics, Blueprints, Neural Depth, Metal GPU & Voice/Subtitles (JSON-RPC 2.0).
 
 Ingen eksterne MCP-pakker kræves: ren Python 3 stdlib + CelStudios egen Pillow/NumPy/FFmpeg-motor.
 Giver AI-assistenter fulde agent-first værktøjer til at:
@@ -379,6 +379,7 @@ def tool_add_layer(args: dict) -> dict:
         "depthMap", "depthParallax", "style", "maxWordsPerLine", "fontSize", "y",
         "points", "curved", "drawStartMs", "drawEndMs", "color", "width", "arrowEnd", "dashed",
         "markers", "label", "labelAt", "labelOffset", "title", "subtitle", "sealLabel", "caption", "textPosition",
+        "svg", "animate", "postGrade", "safeBox", "text", "fadeInMs", "fadeOutMs", "elements",
     ):
         if args.get(opt) is not None:
             layer[opt] = args[opt]
@@ -407,6 +408,7 @@ def tool_update_layer(args: dict) -> dict:
         "footLock", "motionBlur", "steppedFps", "role", "loopPhaseOffset", "photoFilter",
         "liveActionMatch", "occlusionMask", "occlusionMatteDir", "blendMode", "photoStyle", "watercolorMask",
         "scrapbookFrame", "freezeFrame", "fit", "depthMap", "depthParallax", "style", "maxWordsPerLine", "fontSize", "y",
+        "preset", "config", "svg", "animate", "postGrade", "safeBox", "file", "fadeInMs", "fadeOutMs", "elements",
     )
     for k in allowed:
         if k in args:
@@ -771,6 +773,50 @@ def tool_run_rife_action(args: dict) -> dict:
     return _text_res(res)
 
 
+def tool_create_film(args: dict) -> dict:
+    fid = _slug(args["filmId"])
+    aspect = args.get("aspect", "4:5")
+    if aspect not in ASPECT_PRESETS:
+        raise ValueError(f"Ukendt billedformat '{aspect}' (brug 9:16, 4:5, 1:1 eller 16:9)")
+    fps_val = validate_fps(args.get("fps"), default=30)
+    w, h = ASPECT_PRESETS[aspect]
+    fdir = _safe("films", fid)
+    fjson = _safe("films", fid, "film.json")
+    overwrite = bool(args.get("overwrite", False))
+    if os.path.exists(fjson) and not overwrite:
+        raise ValueError(f"Filmen '{fid}' findes allerede (brug overwrite=True for at overskrive)")
+    clips = []
+    for i, c in enumerate(args.get("clips") or [], 1):
+        sid = _slug(c["sceneId"])
+        if not os.path.exists(_safe("scenes", sid, "scene.json")):
+            raise ValueError(f"Scenen '{sid}' findes ikke")
+        item = {
+            "id": c.get("id") or f"clip_{i}",
+            "sceneId": sid,
+            "durationMs": int(c.get("durationMs", 4000)),
+            "transition": c.get("transition", "cut"),
+            "transitionMs": int(c.get("transitionMs", 450)),
+        }
+        for extra in ("transitionVideo", "sceneAudioFile", "audioLeadInMs", "audioTailMs", "sceneAudioVolume"):
+            if c.get(extra) is not None:
+                item[extra] = c[extra]
+        clips.append(item)
+    os.makedirs(fdir, exist_ok=True)
+    film_doc = {
+        "id": fid,
+        "name": args.get("name") or fid,
+        "aspect": aspect,
+        "width": w,
+        "height": h,
+        "fps": fps_val,
+        "clips": clips,
+        "audio": dict(args.get("audio") or {}),
+        "sfxTracks": list(args.get("sfxTracks") or []),
+    }
+    _write_json(fjson, film_doc)
+    return _text_res({"created": fid, "filmId": fid, "aspect": aspect, "width": w, "height": h, "fps": fps_val, "path": fjson})
+
+
 def tool_update_film_clips(args: dict) -> dict:
     fid = _slug(args["filmId"])
     fjson = _safe("films", fid, "film.json")
@@ -1080,21 +1126,50 @@ def tool_configure_audio_ducking(args: dict) -> dict:
     ))
 
 
+def _save_preview_if_requested(img, args: dict) -> str | None:
+    out_p = args.get("outPath")
+    if not out_p:
+        return None
+    abs_p = out_p if os.path.isabs(str(out_p)) else os.path.join(ROOT, str(out_p))
+    os.makedirs(os.path.dirname(os.path.abspath(abs_p)), exist_ok=True)
+    img.save(abs_p, "PNG")
+    return abs_p
+
+
+def _img_res_with_path(img, caption: str, out_p: str | None) -> dict:
+    res = _img_res(img, caption + (f" -> {out_p}" if out_p else ""))
+    if out_p:
+        res["outPath"] = out_p
+    return res
+
+
 def tool_render_scene_preview(args: dict) -> dict:
     _, sc = _load_scene(args["sceneId"])
     t = float(args.get("tMs", 0))
     w = min(1600, max(240, int(args.get("width", 720))))
-    img = render_scene_frame(ROOT, sc, t, width=w)
-    return _img_res(img, f"Scene '{sc['id']}' ved {t/1000:.2f}s ({img.size[0]}×{img.size[1]} px)")
+    img = render_scene_frame(
+        ROOT, sc, t, width=w,
+        show_subtitles=bool(args.get("showSubtitles", True)),
+        hide_layer_ids=args.get("hideLayerIds"),
+        hide_roles=args.get("hideRoles"),
+    )
+    saved = _save_preview_if_requested(img, args)
+    return _img_res_with_path(img, f"Scene '{sc['id']}' ved {t/1000:.2f}s ({img.size[0]}×{img.size[1]} px)", saved)
 
 
 def tool_render_scene_contact_sheet(args: dict) -> dict:
     _, sc = _load_scene(args["sceneId"])
     n = min(16, max(2, int(args.get("frames", 8))))
     cols = min(n, max(1, int(args.get("cols", 4))))
-    w = min(1800, max(480, int(args.get("width", 1400))))
-    img = scene_contact_sheet(ROOT, sc, n=n, width=w, cols=cols)
-    return _img_res(img, f"Kontaktark for '{sc['id']}' ({n} billeder over {sc.get('durationMs', 0)/1000:.2f}s)")
+    w = min(1800, max(240, int(args.get("width", 1400))))
+    img = scene_contact_sheet(
+        ROOT, sc, n=n, width=w, cols=cols,
+        show_subtitles=bool(args.get("showSubtitles", True)),
+        hide_layer_ids=args.get("hideLayerIds"),
+        hide_roles=args.get("hideRoles"),
+    )
+    saved = _save_preview_if_requested(img, args)
+    return _img_res_with_path(img, f"Kontaktark for '{sc['id']}' ({n} billeder over {sc.get('durationMs', 0)/1000:.2f}s)", saved)
 
 
 def tool_render_film_storyboard(args: dict) -> dict:
@@ -1104,9 +1179,15 @@ def tool_render_film_storyboard(args: dict) -> dict:
         raise ValueError(f"Filmen '{fid}' findes ikke")
     film = _read_json(fjson)
     per = min(6, max(1, int(args.get("perClip", 3))))
-    w = min(1800, max(480, int(args.get("width", 1400))))
-    img = film_contact_sheet(ROOT, film, per_clip=per, width=w, cols=min(6, per * max(1, len(film.get("clips", [])))))
-    return _img_res(img, f"Storyboard for filmen '{fid}' ({len(film.get('clips', []))} klip)")
+    w = min(1800, max(240, int(args.get("width", 1400))))
+    img = film_contact_sheet(
+        ROOT, film, per_clip=per, width=w, cols=min(6, per * max(1, len(film.get("clips", [])))),
+        show_subtitles=bool(args.get("showSubtitles", True)),
+        hide_layer_ids=args.get("hideLayerIds"),
+        hide_roles=args.get("hideRoles"),
+    )
+    saved = _save_preview_if_requested(img, args)
+    return _img_res_with_path(img, f"Storyboard for filmen '{fid}' ({len(film.get('clips', []))} klip)", saved)
 
 
 def tool_render_action_contact_sheet(args: dict) -> dict:
@@ -1394,7 +1475,7 @@ def tool_comic_export(args: dict) -> dict:
     raise ValueError(f"Ukendt comic_export action: '{action}'")
 
 
-# ---------- MCP værktøjs-katalog (54 tools) ----------
+# ---------- MCP værktøjs-katalog (55 tools) ----------
 TOOLS = [
     ("list_project", "Vis oversigt over alle karakterer, handlinger, scener og film i CelStudio.",
      {"type": "object", "properties": {}}, tool_list_project),
@@ -1431,6 +1512,10 @@ TOOLS = [
          "sceneId": {"type": "string"}, "type": {"type": "string", "enum": ["image", "video", "character", "particles", "mouth", "eyeBlink", "expression", "vectorOverlay", "inkPath", "titleCard", "subtitle"]},
          "layerId": {"type": "string"}, "name": {"type": "string"}, "file": {"type": "string"},
          "charId": {"type": "string"}, "actionClips": {"type": "array"}, "config": {"type": "object"},
+         "preset": {"type": "string"}, "svg": {"type": "string"}, "animate": {"type": "object"},
+         "postGrade": {"type": "boolean"}, "role": {"type": "string"}, "safeBox": {"type": "array"},
+         "text": {"type": "string"}, "fadeInMs": {"type": "number"}, "fadeOutMs": {"type": "number"},
+         "elements": {"type": "array"},
          "x": {"type": "number"}, "y": {"type": "number"}, "scale": {"type": "number"},
          "pivotX": {"type": "number"}, "pivotY": {"type": "number"}, "parallax": {"type": "number"},
          "blendMode": {"type": "string"}, "photoStyle": {"type": ["number", "object"]},
@@ -1453,7 +1538,10 @@ TOOLS = [
          "lineBoil": {"type": ["boolean", "object", "null"]}, "breathing": {"type": ["boolean", "object", "null"]},
          "contactShadow": {"type": ["boolean", "object", "null"]}, "footLock": {"type": ["object", "null"]},
          "motionBlur": {"type": ["boolean", "object", "null"]}, "liveActionMatch": {"type": ["boolean", "object", "null"]},
-         "occlusionMask": {"type": ["string", "null"]}, "occlusionMatteDir": {"type": ["string", "null"]}, "parent": {"type": ["object", "null"]}, "bob": {"type": "object"}}}, tool_update_layer),
+         "occlusionMask": {"type": ["string", "null"]}, "occlusionMatteDir": {"type": ["string", "null"]}, "parent": {"type": ["object", "null"]}, "bob": {"type": "object"},
+         "preset": {"type": "string"}, "config": {"type": "object"}, "svg": {"type": "string"},
+         "animate": {"type": "object"}, "postGrade": {"type": ["boolean", "null"]}, "safeBox": {"type": "array"},
+         "file": {"type": "string"}, "elements": {"type": "array"}}}, tool_update_layer),
     ("update_scene_fx", "Konfigurér Multiplane DOF, liveActionMatch, handheld kameradrift, ambient partikler, filmGrade og scene-SFX.",
      {"type": "object", "required": ["sceneId"], "properties": {
          "sceneId": {"type": "string"}, "styleMode": {"type": "string"},
@@ -1538,6 +1626,13 @@ TOOLS = [
      {"type": "object", "required": ["charId", "actionId"], "properties": {
          "charId": {"type": "string"}, "actionId": {"type": "string"},
          "factor": {"type": "integer"}, "modelName": {"type": "string"}}}, tool_run_rife_action),
+    ("create_film", "Opret en tom eller forudfyldt film.json i valgfrit format (9:16, 4:5, 1:1, 16:9) og fps (24/25/30).",
+     {"type": "object", "required": ["filmId"], "properties": {
+         "filmId": {"type": "string"}, "name": {"type": "string"},
+         "aspect": {"type": "string", "enum": ["9:16", "4:5", "1:1", "16:9"]},
+         "fps": {"type": "integer", "enum": list(ALLOWED_FPS)},
+         "clips": {"type": "array"}, "audio": {"type": "object"},
+         "sfxTracks": {"type": "array"}, "overwrite": {"type": "boolean"}}}, tool_create_film),
     ("update_film_clips", "Sæt klip-rækkefølge, varighed, fps (24/25/30), overgange (inkl. video-bridge) og J/L-cut lydoverlap i film.json.",
      {"type": "object", "required": ["filmId", "clips"], "properties": {
          "filmId": {"type": "string"}, "aspect": {"type": "string", "enum": ["9:16", "4:5", "1:1", "16:9"]},
@@ -1556,16 +1651,22 @@ TOOLS = [
          "muteMusicOnExport": {"type": "boolean"}, "audioStartOffsetMs": {"type": "integer"},
          "silentTailMs": {"type": "integer"}, "stripAudio": {"type": "boolean"},
          "fps": {"type": "integer", "enum": list(ALLOWED_FPS)}}}, tool_render_film_mp4),
-    ("render_scene_preview", "Render et stillbillede af en scene ved tidspunkt tMs (returnerer PNG-billede).",
+    ("render_scene_preview", "Render et stillbillede af en scene ved tidspunkt tMs (returnerer PNG-billede og gemmer evt. til outPath).",
      {"type": "object", "required": ["sceneId"], "properties": {
-         "sceneId": {"type": "string"}, "tMs": {"type": "number"}, "width": {"type": "integer"}}}, tool_render_scene_preview),
+         "sceneId": {"type": "string"}, "tMs": {"type": "number"}, "width": {"type": "integer"},
+         "showSubtitles": {"type": "boolean"}, "hideLayerIds": {"type": "array"},
+         "hideRoles": {"type": "array"}, "outPath": {"type": "string"}}}, tool_render_scene_preview),
     ("render_scene_contact_sheet", "Render et kontaktark med N jævnt fordelte billeder af en scene (PNG).",
      {"type": "object", "required": ["sceneId"], "properties": {
          "sceneId": {"type": "string"}, "frames": {"type": "integer"},
-         "cols": {"type": "integer"}, "width": {"type": "integer"}}}, tool_render_scene_contact_sheet),
+         "cols": {"type": "integer"}, "width": {"type": "integer"},
+         "showSubtitles": {"type": "boolean"}, "hideLayerIds": {"type": "array"},
+         "hideRoles": {"type": "array"}, "outPath": {"type": "string"}}}, tool_render_scene_contact_sheet),
     ("render_film_storyboard", "Render et storyboard-kontaktark for hele filmen på tværs af klip (PNG).",
      {"type": "object", "required": ["filmId"], "properties": {
-         "filmId": {"type": "string"}, "perClip": {"type": "integer"}, "width": {"type": "integer"}}}, tool_render_film_storyboard),
+         "filmId": {"type": "string"}, "perClip": {"type": "integer"}, "width": {"type": "integer"},
+         "showSubtitles": {"type": "boolean"}, "hideLayerIds": {"type": "array"},
+         "hideRoles": {"type": "array"}, "outPath": {"type": "string"}}}, tool_render_film_storyboard),
     ("render_action_contact_sheet", "Render et kontaktark over alle tegnede frames i en karakterhandling (PNG).",
      {"type": "object", "required": ["charId", "actionId"], "properties": {
          "charId": {"type": "string"}, "actionId": {"type": "string"},
@@ -1718,7 +1819,7 @@ def handle_request(req: dict) -> dict | None:
             "result": {
                 "protocolVersion": proto,
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "celstudio", "version": "10.0.0"},
+                "serverInfo": {"name": "celstudio", "version": "10.1.0"},
             },
         }
     if method == "tools/list":

@@ -318,7 +318,14 @@ def validate_scene_qa(
     W = int(sc.get("width") or 1080)
     H = int(sc.get("height") or 1920)
     dur = float(sc.get("durationMs") or 5000)
-    aspect = sc.get("aspect") or ("9:16" if W < H else "16:9")
+    aspect = sc.get("aspect") or ("4:5" if (H > W and abs(W / max(1, H) - 0.8) < 0.05) else ("9:16" if W < H else "16:9"))
+    is_4x5 = aspect == "4:5" or (H > W and abs(W / max(1, H) - 0.8) < 0.05)
+    li_x0 = int(round(W * 72 / 1080))
+    li_x1 = int(round(W * 1008 / 1080))
+    li_y0 = int(round(H * 140 / 1350))
+    li_y1 = int(round(H * 340 / 1350))
+    li_focal_y0 = int(round(H * 135 / 1350))
+    li_focal_y1 = int(round(H * 1215 / 1350))
 
     issues: list[dict] = []
     layers = sc.get("layers") or []
@@ -388,6 +395,19 @@ def validate_scene_qa(
                 fp = _resolve_asset_path(root, scene_id, fref)
             if not fp or not os.path.exists(fp):
                 issues.append({"severity": "error", "layerId": lid, "code": "missing_asset", "message": f"Missing file: {l['file']}"})
+        if typ == "vectorOverlay" and str(l.get("preset") or "").lower() == "svg":
+            svg_ref = l.get("file") or (l.get("config") or {}).get("file")
+            if svg_ref:
+                fref = str(svg_ref)
+                if fref.startswith("studio://"):
+                    res_p = resolve_library_uri(fref)
+                    fp = str(res_p) if res_p else ""
+                elif os.path.isabs(fref):
+                    fp = fref
+                else:
+                    fp = _resolve_asset_path(root, scene_id, fref)
+                if not fp or not os.path.exists(fp):
+                    issues.append({"severity": "error", "layerId": lid, "code": "missing_asset", "message": f"Missing SVG file: {svg_ref}"})
         if l.get("occlusionMask"):
             mp = _resolve_asset_path(root, scene_id, l["occlusionMask"])
             if not os.path.exists(mp):
@@ -426,13 +446,49 @@ def validate_scene_qa(
                         "message": f"Bubble '{lid}' overlaps detected head center of '{hid}'.",
                     })
 
-        # 2b. Subtitle layer Safe-Zone check on 9:16
+        # 2b. Subtitle layer Safe-Zone check on 9:16 & 4:5 (LinkedIn)
         if typ == "subtitle" and aspect == "9:16":
             sy = float(l.get("y") or round(H * 0.75))
             if sy < 150 or sy > (H - 320):
                 issues.append({
                     "severity": "warning", "layerId": lid, "code": "ig_safe_zone",
                     "message": f"Subtitle vertical position y={int(sy)} sits near Instagram 9:16 danger zone (safe 150..{H - 320}).",
+                })
+        elif is_4x5 and (
+            typ in ("subtitle", "titleCard")
+            or (typ == "vectorOverlay" and (str(l.get("preset") or "").lower() == "editorial_caption" or l.get("role") == "caption"))
+        ):
+            cfg_l = l.get("config") if isinstance(l.get("config"), dict) else {}
+            sb = cfg_l.get("safeBox") or l.get("safeBox")
+            if isinstance(sb, (list, tuple)) and len(sb) == 4:
+                bx0, by0, bx1, by1 = (float(v) for v in sb)
+                if bx0 < li_x0 or bx1 > li_x1 or by0 < li_y0 or by1 > li_y1:
+                    issues.append({
+                        "severity": "warning", "layerId": lid, "code": "linkedin_4x5_safe_zone",
+                        "message": f"Caption safeBox ({int(bx0)},{int(by0)},{int(bx1)},{int(by1)}) exceeds LinkedIn 4:5 safe zone ({li_x0}..{li_x1}, {li_y0}..{li_y1}).",
+                    })
+            cy_raw = cfg_l.get("y", l.get("y"))
+            if cy_raw is not None:
+                cy_v = float(cy_raw)
+                if cy_v < li_y0 or cy_v > li_y1:
+                    issues.append({
+                        "severity": "warning", "layerId": lid, "code": "linkedin_4x5_safe_zone",
+                        "message": f"Caption y={int(cy_v)} sits outside LinkedIn 4:5 safe zone ({li_y0}..{li_y1}).",
+                    })
+            elif typ == "titleCard" and str(l.get("textPosition") or "bottom").lower() != "top":
+                issues.append({
+                    "severity": "warning", "layerId": lid, "code": "linkedin_4x5_safe_zone",
+                    "message": f"titleCard textPosition='{l.get('textPosition') or 'bottom'}' sits outside LinkedIn 4:5 top safe zone ({li_y0}..{li_y1}).",
+                })
+
+        # 2c. Focal / character central 1080x1080 zone check on LinkedIn 4:5
+        if is_4x5 and (typ == "character" or l.get("role") in ("focal", "hero") or "ian" in str(lid).lower()):
+            tr_f = eval_keyframes_v8(l.get("keyframes"), float(l.get("inMs") or 0.0), {"x": W / 2, "y": H / 2})
+            fy = float(tr_f["y"])
+            if fy < li_focal_y0 or fy > li_focal_y1:
+                issues.append({
+                    "severity": "warning", "layerId": lid, "code": "linkedin_4x5_focal_zone",
+                    "message": f"Focal/character layer '{lid}' center y={int(fy)} sits outside central 1080x1080 band ({li_focal_y0}..{li_focal_y1}).",
                 })
 
         # 3. Fast lateral motion without motionBlur hint
