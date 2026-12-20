@@ -49,7 +49,8 @@ if [ "${SKIP_TESTS:-0}" != "1" ]; then
     tests/test_v91_blueprints_and_packaging.py \
     tests/test_v92_studio_fabric.py \
     tests/test_v100_agentic_comics.py \
-    tests/test_v101_vector_linkedin_4x5.py
+    tests/test_v101_vector_linkedin_4x5.py \
+    tests/test_v102_exponential_transitions.py
   do
     if [ -f "$suite" ]; then
       echo "    Running $suite"

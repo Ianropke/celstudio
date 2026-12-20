@@ -797,7 +797,10 @@ def tool_create_film(args: dict) -> dict:
             "transition": c.get("transition", "cut"),
             "transitionMs": int(c.get("transitionMs", 450)),
         }
-        for extra in ("transitionVideo", "sceneAudioFile", "audioLeadInMs", "audioTailMs", "sceneAudioVolume"):
+        for extra in (
+            "transitionVideo", "sceneAudioFile", "audioLeadInMs", "audioTailMs", "sceneAudioVolume",
+            "zoom_anchor_xy", "zoomAnchorXy", "zoom_anchor_in_xy", "zoomAnchorInXy",
+        ):
             if c.get(extra) is not None:
                 item[extra] = c[extra]
         clips.append(item)
@@ -835,7 +838,10 @@ def tool_update_film_clips(args: dict) -> dict:
             "transition": c.get("transition", "cut"),
             "transitionMs": int(c.get("transitionMs", 450)),
         }
-        for extra in ("transitionVideo", "sceneAudioFile", "audioLeadInMs", "audioTailMs", "sceneAudioVolume"):
+        for extra in (
+            "transitionVideo", "sceneAudioFile", "audioLeadInMs", "audioTailMs", "sceneAudioVolume",
+            "zoom_anchor_xy", "zoomAnchorXy", "zoom_anchor_in_xy", "zoomAnchorInXy",
+        ):
             if c.get(extra) is not None:
                 item[extra] = c[extra]
         clips.append(item)

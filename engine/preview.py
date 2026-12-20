@@ -967,6 +967,51 @@ class SceneRenderer:
 
 
 # ---------- Match-Cut Transitions ----------
+_NARRATIVE_TRANSITION_FRAMES: dict[str, int] = {
+    "window-zoom-cut": 30,
+    "cutaway-zoom-dive": 30,
+    "motivated-zoom": 30,
+    "motivated_zoom": 30,
+    "motivated_window_zoom": 30,
+    "brow-match-zoom": 30,
+    "zoom-through": 30,
+    "editorial-zoom-dissolve": 26,
+    "dawn-dissolve": 32,
+}
+
+
+def exp_scale(s0: float, s1: float, t: float) -> float:
+    """Exponential scale interpolation s(t) = s0 * (s1 / s0) ** clamp01(t)."""
+    u = max(0.0, min(1.0, float(t)))
+    a = max(1e-6, float(s0))
+    b = max(1e-6, float(s1))
+    return a * ((b / a) ** u)
+
+
+def _parse_anchor_xy(val, default: tuple[float, float]) -> tuple[float, float]:
+    """Parse normalized [fx, fy] anchor clamped to [0.0, 1.0], falling back to default."""
+    if isinstance(val, (list, tuple)) and len(val) >= 2:
+        try:
+            fx = max(0.0, min(1.0, float(val[0])))
+            fy = max(0.0, min(1.0, float(val[1])))
+            return (fx, fy)
+        except (TypeError, ValueError):
+            return default
+    return default
+
+
+def _default_transition_ms(trans_type: str, fps: int = 24) -> float:
+    """Return default transition duration in ms (26–32 frames @ fps for narrative transitions)."""
+    if trans_type == "cut":
+        return 0.0
+    if trans_type == "video-bridge":
+        return 1200.0
+    frames = _NARRATIVE_TRANSITION_FRAMES.get(trans_type)
+    if frames is not None:
+        return (frames * 1000.0) / max(1, int(fps))
+    return 420.0
+
+
 def render_transition_frame(
     img_a: Image.Image,
     img_b: Image.Image,
@@ -974,10 +1019,23 @@ def render_transition_frame(
     u: float,
     W: int,
     H: int,
+    zoom_anchor_xy: tuple[float, float] | list[float] | None = None,
+    zoom_anchor_in_xy: tuple[float, float] | list[float] | None = None,
 ) -> Image.Image:
     """Render code-driven match-cut & classic transitions at progress u in [0, 1]."""
     u = max(0.0, min(1.0, float(u)))
     ease_u = 2 * u * u if u < 0.5 else 1 - ((-2 * u + 2) ** 2) / 2
+
+    def _zoom_crop(im: Image.Image, z: float, fx: float, fy: float) -> Image.Image:
+        z = max(1.0, float(z))
+        cw, ch = max(4, int(round(W / z))), max(4, int(round(H / z)))
+        x0 = int(round(max(0, min(W - cw, fx * W - cw * 0.5))))
+        y0 = int(round(max(0, min(H - ch, fy * H - ch * 0.5))))
+        return im.crop((x0, y0, x0 + cw, y0 + ch)).resize((W, H), Image.Resampling.BILINEAR)
+
+    def _smoothstep(x: float) -> float:
+        x = max(0.0, min(1.0, x))
+        return x * x * (3.0 - 2.0 * x)
 
     if trans_type == "cut":
         return img_b
@@ -1043,18 +1101,16 @@ def render_transition_frame(
         return out
 
     if trans_type == "zoom-through":
+        ax, ay = _parse_anchor_xy(zoom_anchor_xy, (0.50, 0.50))
+        bx, by = _parse_anchor_xy(zoom_anchor_in_xy, (0.50, 0.50))
         if u < 0.5:
-            z = 1.0 + (u * 2.0) ** 2 * 1.1
-            cw, ch = max(4, int(W / z)), max(4, int(H / z))
-            x0, y0 = (W - cw) // 2, (H - ch) // 2
-            res = img_a.crop((x0, y0, x0 + cw, y0 + ch)).resize((W, H), Image.Resampling.BILINEAR)
+            z = exp_scale(1.0, 2.1, (u * 2.0) ** 2)
+            res = _zoom_crop(img_a, z, ax, ay)
             if u > 0.3:
-                return Image.blend(res, img_b, (u - 0.3) / 0.2 * 0.35)
+                return Image.blend(res, _zoom_crop(img_b, 1.45, bx, by), (u - 0.3) / 0.2 * 0.35)
             return res
-        z = 1.45 - ((u - 0.5) * 2.0) * 0.45
-        cw, ch = max(4, int(W / z)), max(4, int(H / z))
-        x0, y0 = (W - cw) // 2, (H - ch) // 2
-        return img_b.crop((x0, y0, x0 + cw, y0 + ch)).resize((W, H), Image.Resampling.BILINEAR)
+        z = exp_scale(1.45, 1.0, (u - 0.5) * 2.0)
+        return _zoom_crop(img_b, z, bx, by)
 
     if trans_type == "comic-slash":
         # Crisp diagonal Spider-Verse yellow/ink blade wipe across frame
@@ -1096,15 +1152,13 @@ def render_transition_frame(
         return out
 
     if trans_type == "snap-zoom":
+        ax, ay = _parse_anchor_xy(zoom_anchor_xy, (0.50, 0.50))
+        bx, by = _parse_anchor_xy(zoom_anchor_in_xy, (0.50, 0.50))
         if u < 0.5:
-            z = 1.0 + (u * 2.0) * 0.55
-            cw, ch = int(W / z), int(H / z)
-            x0, y0 = (W - cw) // 2, (H - ch) // 2
-            return img_a.crop((x0, y0, x0 + cw, y0 + ch)).resize((W, H), Image.Resampling.BILINEAR)
-        z = 1.25 - ((u - 0.5) * 2.0) * 0.25
-        cw, ch = int(W / z), int(H / z)
-        x0, y0 = (W - cw) // 2, (H - ch) // 2
-        return img_b.crop((x0, y0, x0 + cw, y0 + ch)).resize((W, H), Image.Resampling.BILINEAR)
+            z = exp_scale(1.0, 1.55, u * 2.0)
+            return _zoom_crop(img_a, z, ax, ay)
+        z = exp_scale(1.25, 1.0, (u - 0.5) * 2.0)
+        return _zoom_crop(img_b, z, bx, by)
 
     if trans_type == "beat-flash":
         flash_col = Image.new("RGB", (W, H), (255, 216, 77))
@@ -1130,14 +1184,14 @@ def render_transition_frame(
         # Track upward with mango in img_a, then slam downward into close-up of descending copper pan in img_b
         if u < 0.36:
             p = u / 0.36
-            z = 1.0 + p * 0.28
+            z = exp_scale(1.0, 1.28, p)
             cw, ch = max(4, int(W / z)), max(4, int(H / z))
             x0 = (W - cw) // 2
             y0 = max(0, int((H - ch) * (0.35 * (1.0 - p))))
             return img_a.crop((x0, y0, x0 + cw, y0 + ch)).resize((W, H), Image.Resampling.BILINEAR)
         p = (u - 0.36) / 0.64
         ease_p = 1.0 - (1.0 - p) ** 2
-        z_b = 1.38 - 0.38 * ease_p
+        z_b = exp_scale(1.38, 1.0, ease_p)
         cw, ch = max(4, int(W / z_b)), max(4, int(H / z_b))
         # Target upper-left copper pan zone in Dinner, relaxing back to full center
         x0 = int(max(0, min(W - cw, (W - cw) * 0.22 * (1.0 - ease_p) + (W - cw) * 0.5 * ease_p)))
@@ -1192,29 +1246,71 @@ def render_transition_frame(
 
     if trans_type == "brow-match-zoom":
         # Tight close-up match cut from furrowed brow (PureGym) -> thoughtful brow (Book Club) -> smooth pull-back
+        ax, ay = _parse_anchor_xy(zoom_anchor_xy, (0.50, 0.28))
+        bx, by = _parse_anchor_xy(zoom_anchor_in_xy, (0.68, 0.34))
         if u < 0.45:
             p = (u / 0.45) ** 1.6
-            z = 1.0 + 0.68 * p
-            cw, ch = max(4, int(W / z)), max(4, int(H / z))
-            x0, y0 = (W - cw) // 2, max(0, int((H - ch) * 0.28))
-            return img_a.crop((x0, y0, x0 + cw, y0 + ch)).resize((W, H), Image.Resampling.BILINEAR)
+            z = exp_scale(1.0, 1.68, p)
+            return _zoom_crop(img_a, z, ax, ay)
         if u < 0.62:
-            b_u = (u - 0.45) / 0.17
-            za, zb = 1.68, 1.55
-            cwa, cha = max(4, int(W / za)), max(4, int(H / za))
-            cwb, chb = max(4, int(W / zb)), max(4, int(H / zb))
-            crop_a = img_a.crop(((W - cwa) // 2, max(0, int((H - cha) * 0.28)), (W + cwa) // 2, max(0, int((H - cha) * 0.28)) + cha)).resize((W, H), Image.Resampling.BILINEAR)
-            xb = max(0, int((W - cwb) * 0.68))
-            yb = max(0, int((H - chb) * 0.34))
-            crop_b = img_b.crop((xb, yb, xb + cwb, yb + chb)).resize((W, H), Image.Resampling.BILINEAR)
-            return Image.blend(crop_a, crop_b, b_u)
+            b_u = _smoothstep((u - 0.45) / 0.17)
+            return Image.blend(_zoom_crop(img_a, 1.68, ax, ay), _zoom_crop(img_b, 1.55, bx, by), b_u)
         p = (u - 0.62) / 0.38
         ease_p = 1.0 - (1.0 - p) ** 2
-        z = 1.55 - 0.55 * ease_p
-        cw, ch = max(4, int(W / z)), max(4, int(H / z))
-        x0 = max(0, int((W - cw) * (0.68 * (1.0 - ease_p) + 0.5 * ease_p)))
-        y0 = max(0, int((H - ch) * (0.34 * (1.0 - ease_p) + 0.5 * ease_p)))
-        return img_b.crop((x0, y0, x0 + cw, y0 + ch)).resize((W, H), Image.Resampling.BILINEAR)
+        z = exp_scale(1.55, 1.0, ease_p)
+        fx = bx * (1.0 - ease_p) + 0.50 * ease_p
+        fy = by * (1.0 - ease_p) + 0.50 * ease_p
+        return _zoom_crop(img_b, z, fx, fy)
+
+    if trans_type in ("window-zoom-cut", "motivated-zoom", "motivated_zoom", "motivated_window_zoom"):
+        # Exponential motivated push into zoom_anchor_xy -> match-blend into incoming anchor -> smooth pull back
+        is_generic = trans_type != "window-zoom-cut"
+        ax, ay = _parse_anchor_xy(zoom_anchor_xy, (0.50, 0.50) if is_generic else (0.50, 0.67))
+        bx, by = _parse_anchor_xy(zoom_anchor_in_xy, (0.50, 0.50) if is_generic else (0.58, 0.56))
+        if u < 0.44:
+            p = _smoothstep(u / 0.44)
+            return _zoom_crop(img_a, exp_scale(1.0, 2.15, p), ax, ay)
+        if u < 0.64:
+            b_u = _smoothstep((u - 0.44) / 0.20)
+            za = exp_scale(2.15, 2.30, b_u)
+            zb = exp_scale(1.55, 1.42, b_u)
+            return Image.blend(_zoom_crop(img_a, za, ax, ay), _zoom_crop(img_b, zb, bx, by), b_u)
+        p = _smoothstep((u - 0.64) / 0.36)
+        z = exp_scale(1.42, 1.0, p)
+        fx = bx * (1.0 - p) + 0.50 * p
+        fy = by * (1.0 - p) + 0.50 * p
+        return _zoom_crop(img_b, z, fx, fy)
+
+    if trans_type == "cutaway-zoom-dive":
+        # Exponential dive straight down into outgoing anchor -> match-blend into incoming layer -> pull back
+        ax, ay = _parse_anchor_xy(zoom_anchor_xy, (0.50, 0.86))
+        bx, by = _parse_anchor_xy(zoom_anchor_in_xy, (0.50, 0.64))
+        if u < 0.44:
+            p = _smoothstep(u / 0.44)
+            return _zoom_crop(img_a, exp_scale(1.0, 2.45, p), ax, ay)
+        if u < 0.64:
+            b_u = _smoothstep((u - 0.44) / 0.20)
+            za = exp_scale(2.45, 2.65, b_u)
+            zb = exp_scale(1.58, 1.42, b_u)
+            return Image.blend(_zoom_crop(img_a, za, ax, ay), _zoom_crop(img_b, zb, bx, by), b_u)
+        p = _smoothstep((u - 0.64) / 0.36)
+        z = exp_scale(1.42, 1.0, p)
+        fx = bx * (1.0 - p) + 0.50 * p
+        fy = by * (1.0 - p) + 0.50 * p
+        return _zoom_crop(img_b, z, fx, fy)
+
+    if trans_type == "editorial-zoom-dissolve":
+        ax, ay = _parse_anchor_xy(zoom_anchor_xy, (0.50, 0.50))
+        bx, by = _parse_anchor_xy(zoom_anchor_in_xy, (0.50, 0.50))
+        za = exp_scale(1.0, 1.14, ease_u)
+        zb = exp_scale(1.12, 1.0, ease_u)
+        return Image.blend(_zoom_crop(img_a, za, ax, ay), _zoom_crop(img_b, zb, bx, by), ease_u)
+
+    if trans_type == "dawn-dissolve":
+        blended = Image.blend(img_a, img_b, ease_u)
+        w = math.sin(u * math.pi) * 0.12
+        warm_tint = Image.new("RGB", (W, H), (232, 184, 130))
+        return Image.blend(blended, warm_tint, w)
 
     return img_b
 
@@ -1243,7 +1339,8 @@ def _render_frame_from_spans(
     local_ms = max(0.0, t_ms - start_ms)
     trans = cl.get("transition", "cut") if idx > 0 else "cut"
     max_trans = cl["durationMs"] * (0.75 if trans == "video-bridge" else 0.6)
-    trans_ms = 0 if trans == "cut" else min(max_trans, float(cl.get("transitionMs") or (1200 if trans == "video-bridge" else 420)))
+    default_trans_ms = _default_transition_ms(trans, fps=fps)
+    trans_ms = 0 if trans == "cut" else min(max_trans, float(cl.get("transitionMs") or default_trans_ms))
 
     cur_r = renderers[cl["sceneId"]]
     if trans == "video-bridge" and trans_ms > 0 and cl.get("transitionVideo"):
@@ -1265,7 +1362,13 @@ def _render_frame_from_spans(
         prev_end_t = min(float(prev_cl["scene"].get("durationMs") or prev_cl["durationMs"]), float(prev_cl["durationMs"]))
         img_a = prev_r.render(prev_end_t, out_w=W, use_camera=True, show_easter_eggs=show_easter_eggs, gpu_accel=gpu_accel, show_subtitles=show_subtitles)
         img_b = cur_r.render(local_ms, out_w=W, use_camera=True, show_easter_eggs=show_easter_eggs, gpu_accel=gpu_accel, show_subtitles=show_subtitles)
-        frame_rgb = render_transition_frame(img_a, img_b, trans, local_ms / trans_ms, W, H)
+        z_anchor = cl.get("zoom_anchor_xy") if cl.get("zoom_anchor_xy") is not None else cl.get("zoomAnchorXy")
+        z_anchor_in = cl.get("zoom_anchor_in_xy") if cl.get("zoom_anchor_in_xy") is not None else cl.get("zoomAnchorInXy")
+        frame_rgb = render_transition_frame(
+            img_a, img_b, trans, local_ms / trans_ms, W, H,
+            zoom_anchor_xy=z_anchor,
+            zoom_anchor_in_xy=z_anchor_in,
+        )
     else:
         sc_dur = float(cur_r.sc.get("durationMs") or cl["durationMs"])
         sample_t = min(sc_dur, local_ms) if sc_dur > 0 else local_ms
