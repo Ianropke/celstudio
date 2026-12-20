@@ -1,0 +1,514 @@
+"""CelStudio reusable 9:16 Beat-Synced Reel Clip Generator (consistent themes + >=0.5s handles)."""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+import re
+from pathlib import Path
+from typing import Any
+
+from PIL import Image, ImageOps
+
+from engine.blueprints import ASPECT_DIMS, IMG_EXTS, scout_media_folder
+from engine.neural_depth import estimate_depth_map
+from engine.preview import render_film_mp4
+from engine.studio_fabric import atomic_write_json, validate_fps
+
+THEME_PRESETS: dict[str, dict[str, Any]] = {
+    "miami_vice": {
+        "name": "miami_vice",
+        "styleMode": "classic",
+        "filmGrade": {
+            "preset": "miami_vice",
+            "shadowTint": [0.70, 1.06, 1.26],
+            "highlightTint": [1.28, 0.84, 1.18],
+            "splitStrength": 0.65,
+            "contrast": 1.16,
+            "saturation": 1.22,
+            "vignette": 0.24,
+            "grain": 0.030,
+            "bloom": 0.18,
+        },
+        "ambient": {"enabled": True, "preset": "rain", "count": 28, "opacity": 0.28, "color": [180, 235, 255]},
+        "handheld": {"enabled": True, "ampPx": 3.0, "freqHz": 0.30, "rotDeg": 0.0},
+        "depthParallax": {"shiftX": 0.90, "shiftY": 0.22, "focusDepth": 0.58, "maxShiftPx": 24.0},
+    },
+    "neon_noir": {
+        "name": "neon_noir",
+        "styleMode": "classic",
+        "filmGrade": {
+            "preset": "neon_noir",
+            "shadowTint": [0.74, 0.98, 1.24],
+            "highlightTint": [1.20, 0.90, 1.18],
+            "splitStrength": 0.60,
+            "contrast": 1.18,
+            "saturation": 1.16,
+            "vignette": 0.28,
+            "grain": 0.028,
+            "bloom": 0.16,
+        },
+        "ambient": {"enabled": True, "preset": "dust", "count": 18, "opacity": 0.22},
+        "handheld": {"enabled": True, "ampPx": 2.6, "freqHz": 0.28, "rotDeg": 0.0},
+        "depthParallax": {"shiftX": 0.85, "shiftY": 0.20, "focusDepth": 0.58, "maxShiftPx": 22.0},
+    },
+    "golden_hour": {
+        "name": "golden_hour",
+        "styleMode": "classic",
+        "filmGrade": {
+            "preset": "golden_hour",
+            "shadowTint": [1.04, 0.94, 0.84],
+            "highlightTint": [1.18, 1.05, 0.82],
+            "splitStrength": 0.55,
+            "contrast": 1.08,
+            "saturation": 1.14,
+            "vignette": 0.16,
+            "grain": 0.022,
+            "bloom": 0.12,
+        },
+        "ambient": {"enabled": True, "preset": "dust", "count": 20, "opacity": 0.34},
+        "handheld": {"enabled": True, "ampPx": 2.4, "freqHz": 0.24, "rotDeg": 0.0},
+        "depthParallax": {"shiftX": 0.80, "shiftY": 0.22, "focusDepth": 0.58, "maxShiftPx": 22.0},
+    },
+    "moody_cinema": {
+        "name": "moody_cinema",
+        "styleMode": "classic",
+        "filmGrade": {
+            "preset": "moody_cinema",
+            "shadowTint": [0.82, 0.98, 1.12],
+            "highlightTint": [1.12, 1.01, 0.88],
+            "splitStrength": 0.50,
+            "contrast": 1.14,
+            "saturation": 0.94,
+            "vignette": 0.22,
+            "grain": 0.026,
+            "bloom": 0.06,
+        },
+        "ambient": None,
+        "handheld": {"enabled": True, "ampPx": 2.2, "freqHz": 0.22, "rotDeg": 0.0},
+        "depthParallax": {"shiftX": 0.80, "shiftY": 0.20, "focusDepth": 0.60, "maxShiftPx": 20.0},
+    },
+    "warm_cinema": {
+        "name": "warm_cinema",
+        "styleMode": "classic",
+        "filmGrade": {"preset": "warm_cinema", "vignette": 0.14, "grain": 0.018},
+        "ambient": {"enabled": True, "preset": "dust", "count": 14, "opacity": 0.28},
+        "handheld": {"enabled": True, "ampPx": 2.4, "freqHz": 0.24, "rotDeg": 0.0},
+        "depthParallax": {"shiftX": 0.80, "shiftY": 0.20, "focusDepth": 0.58, "maxShiftPx": 20.0},
+    },
+    "sunlit_comic": {
+        "name": "sunlit_comic",
+        "styleMode": "spiderverse",
+        "filmGrade": {"preset": "sunlit_comic", "vignette": 0.12, "grain": 0.020},
+        "ambient": None,
+        "handheld": {"enabled": True, "ampPx": 3.0, "freqHz": 0.32, "rotDeg": 0.0},
+        "depthParallax": {"shiftX": 0.85, "shiftY": 0.22, "focusDepth": 0.58, "maxShiftPx": 22.0},
+    },
+    "nordic_noir": {
+        "name": "nordic_noir",
+        "styleMode": "classic",
+        "filmGrade": {"preset": "nordic_noir", "vignette": 0.20, "grain": 0.024},
+        "ambient": {"enabled": True, "preset": "rain", "count": 20, "opacity": 0.22},
+        "handheld": {"enabled": True, "ampPx": 2.2, "freqHz": 0.22, "rotDeg": 0.0},
+        "depthParallax": {"shiftX": 0.78, "shiftY": 0.18, "focusDepth": 0.60, "maxShiftPx": 18.0},
+    },
+    "high_contrast_bw": {
+        "name": "high_contrast_bw",
+        "styleMode": "classic",
+        "filmGrade": {"preset": "high_contrast_bw", "contrast": 1.24, "saturation": 0.0, "vignette": 0.24, "grain": 0.032},
+        "ambient": None,
+        "handheld": {"enabled": True, "ampPx": 2.2, "freqHz": 0.25, "rotDeg": 0.0},
+        "depthParallax": {"shiftX": 0.80, "shiftY": 0.20, "focusDepth": 0.58, "maxShiftPx": 20.0},
+    },
+}
+
+
+def _slug(raw: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9_-]+", "_", str(raw or "").strip()).strip("_").lower() or "reel"
+
+
+def resolve_theme_config(theme: str | dict[str, Any] | None) -> dict[str, Any]:
+    """Resolve a theme preset name, free-text mood description, or explicit override dict."""
+    if isinstance(theme, dict):
+        base_name = str(theme.get("preset") or theme.get("name") or "neon_noir").lower()
+        base = copy.deepcopy(THEME_PRESETS.get(base_name, THEME_PRESETS["neon_noir"]))
+        for k, v in theme.items():
+            if k == "filmGrade" and isinstance(v, dict):
+                base["filmGrade"] = {**base.get("filmGrade", {}), **v}
+            elif k in ("ambient", "handheld", "depthParallax") and isinstance(v, dict):
+                base[k] = {**(base.get(k) or {}), **v}
+            elif k in ("ambient", "handheld", "depthParallax") and v is None:
+                base[k] = None
+            else:
+                base[k] = v
+        return base
+
+    raw = str(theme or "neon_noir").strip().lower()
+    if raw in THEME_PRESETS:
+        return copy.deepcopy(THEME_PRESETS[raw])
+
+    if "miami" in raw or ("cyan" in raw and ("magenta" in raw or "pink" in raw or "neon" in raw)) or "synthwave" in raw or "80" in raw:
+        chosen = "miami_vice"
+    elif "neon" in raw or "noir" in raw or "night" in raw or "aften" in raw or "nat" in raw:
+        chosen = "neon_noir"
+    elif "golden" in raw or "sunset" in raw or "solnedgang" in raw or "amber" in raw:
+        chosen = "golden_hour"
+    elif "comic" in raw or "spider" in raw or "tegneserie" in raw:
+        chosen = "sunlit_comic"
+    elif "nordic" in raw or "regn" in raw or "scandi" in raw:
+        chosen = "nordic_noir"
+    elif "black and white" in raw or "sort/hvid" in raw or "b&w" in raw or "monochrome" in raw:
+        chosen = "high_contrast_bw"
+    elif "warm" in raw or "varm" in raw or "cinema" in raw:
+        chosen = "warm_cinema"
+    elif "moody" in raw or "dark" in raw:
+        chosen = "moody_cinema"
+    else:
+        chosen = "neon_noir"
+    cfg = copy.deepcopy(THEME_PRESETS[chosen])
+    cfg["sourceDescription"] = str(theme)
+    return cfg
+
+
+def _load_image_list(
+    root: str,
+    media_paths: list[str] | None,
+    media_dir: str | None,
+) -> list[str]:
+    if media_paths:
+        out: list[str] = []
+        for raw in media_paths:
+            p = raw if os.path.isabs(raw) else os.path.join(root, raw)
+            if not os.path.isfile(p):
+                raise FileNotFoundError(f"Media file not found: {raw}")
+            out.append(os.path.abspath(p))
+        return out
+    if media_dir:
+        abs_dir = media_dir if os.path.isabs(media_dir) else os.path.join(root, media_dir)
+        scouted = scout_media_folder(abs_dir, max_items=64)
+        imgs = [it["path"] for it in scouted if it["kind"] == "image" and os.path.splitext(it["path"])[1].lower() in IMG_EXTS]
+        if imgs:
+            return imgs
+        return [it["path"] for it in scouted]
+    raise ValueError("Provide either media_paths or media_dir")
+
+
+def _copy_exif_upright(src_path: str, dst_path: Path) -> tuple[int, int]:
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    with Image.open(src_path) as im:
+        up = ImageOps.exif_transpose(im).convert("RGB")
+        up.save(dst_path, format="PNG")
+        return up.size
+
+
+def _motion_keyframes(W: int, H: int, total_dur_ms: int, energy_tier: str, idx: int) -> list[dict[str, Any]]:
+    """Generate continuous linear motion keyframes across full handle-padded duration (zero frozen handles)."""
+    cx, cy = W / 2.0, H / 2.0
+    if energy_tier == "peak":
+        s0, s1 = (1.12, 1.24) if idx % 2 == 0 else (1.22, 1.12)
+        dx = 22.0 if idx % 2 == 0 else -22.0
+        dy = -10.0 if idx % 3 == 0 else 10.0
+    elif energy_tier == "rising":
+        s0, s1 = 1.12, 1.22
+        dx = 16.0 if idx % 2 == 0 else -16.0
+        dy = -6.0
+    else:
+        s0, s1 = 1.12, 1.18
+        dx = 8.0 if idx % 2 == 0 else -8.0
+        dy = -4.0
+
+    # Linear ease across [0, total_dur_ms] guarantees measurable motion throughout pre- and post-handles.
+    return [
+        {"t": 0, "x": round(cx - dx * 0.5, 2), "y": round(cy - dy * 0.5, 2), "scale": s0, "ease": "linear"},
+        {"t": int(total_dur_ms), "x": round(cx + dx * 0.5, 2), "y": round(cy + dy * 0.5, 2), "scale": s1, "ease": "linear"},
+    ]
+
+
+def build_reel_clips(
+    root: str,
+    film_id: str,
+    *,
+    media_paths: list[str] | None = None,
+    media_dir: str | None = None,
+    beat_map_path: str | Path | None = None,
+    beat_map: dict[str, Any] | None = None,
+    segment_specs: list[dict[str, Any]] | None = None,
+    theme: str | dict[str, Any] | None = "neon_noir",
+    aspect: str = "9:16",
+    fps: int = 30,
+    handle_pre_ms: int = 250,
+    handle_post_ms: int = 500,
+    enable_neural_depth: bool = True,
+    render_clips: bool = True,
+    out_dir: str | Path | None = None,
+    hw_accel: bool = True,
+    gpu_accel: bool = True,
+    workers: int | None = None,
+) -> dict[str, Any]:
+    """Create consistently themed 9:16 CelStudio scenes + handle-padded MP4 clips ready for CutStudio."""
+    fps_val = validate_fps(fps, default=30)
+    if aspect not in ASPECT_DIMS:
+        raise ValueError(f"Unknown aspect '{aspect}' (use 9:16, 4:5, 1:1, or 16:9)")
+    W, H = ASPECT_DIMS[aspect]
+    fid = _slug(film_id)
+
+    pre_ms = max(0, int(handle_pre_ms))
+    post_ms = max(0, int(handle_post_ms))
+    if pre_ms + post_ms < 500:
+        post_ms = 500 - pre_ms
+
+    images = _load_image_list(root, media_paths, media_dir)
+    if not images:
+        raise ValueError("No valid images found for build_reel_clips")
+
+    bmap: dict[str, Any] | None = beat_map
+    if bmap is None and beat_map_path is not None:
+        bp = Path(beat_map_path)
+        if not bp.is_absolute():
+            bp = Path(root) / bp
+        bmap = json.loads(bp.read_text(encoding="utf-8"))
+
+    resolved_specs: list[dict[str, Any]] = []
+    beats_sec: list[float] = list((bmap or {}).get("beats_sec") or [])
+    if segment_specs:
+        for i, sp in enumerate(segment_specs):
+            src_img = sp.get("source_image") or sp.get("imagePath") or images[i % len(images)]
+            if not os.path.isabs(src_img):
+                src_img = os.path.join(root, src_img)
+            resolved_specs.append({
+                "index": i,
+                "source_image": os.path.abspath(src_img),
+                "active_duration_ms": max(300, int(sp.get("active_duration_ms") or sp.get("durationMs") or 2000)),
+                "energy_tier": str(sp.get("energy_tier") or "rising"),
+                "beat_start_sec": float(sp.get("beat_start_sec") or 0.0),
+                "beat_end_sec": float(sp.get("beat_end_sec") or 0.0),
+            })
+    elif bmap and bmap.get("segments"):
+        for i, bseg in enumerate(bmap["segments"]):
+            s0 = float(bseg.get("start_sec", 0.0))
+            s1 = float(bseg.get("end_sec", s0 + 2.0))
+            dur_ms = max(300, int(round(max(0.3, s1 - s0) * 1000.0)))
+            resolved_specs.append({
+                "index": i,
+                "source_image": images[i % len(images)],
+                "active_duration_ms": dur_ms,
+                "energy_tier": str(bseg.get("energy_tier") or "rising"),
+                "beat_start_sec": round(s0, 4),
+                "beat_end_sec": round(s1, 4),
+            })
+    else:
+        cursor = 0.0
+        for i, img in enumerate(images):
+            dur_ms = 2400
+            s0, s1 = cursor, cursor + dur_ms / 1000.0
+            resolved_specs.append({
+                "index": i,
+                "source_image": img,
+                "active_duration_ms": dur_ms,
+                "energy_tier": "rising",
+                "beat_start_sec": round(s0, 4),
+                "beat_end_sec": round(s1, 4),
+            })
+            cursor = s1
+
+    theme_cfg = resolve_theme_config(theme)
+    root_p = Path(root)
+    exports_dir = Path(out_dir) if out_dir else (root_p / "exports" / f"{fid}_clips")
+    if not exports_dir.is_absolute():
+        exports_dir = root_p / exports_dir
+    if render_clips:
+        exports_dir.mkdir(parents=True, exist_ok=True)
+
+    film_clips: list[dict[str, Any]] = []
+    manifest_clips: list[dict[str, Any]] = []
+    scene_ids: list[str] = []
+
+    for spec in resolved_specs:
+        idx = int(spec["index"])
+        sid = f"{fid}_r{idx + 1:02d}"
+        sdir = root_p / "scenes" / sid
+        assets_dir = sdir / "assets"
+        assets_dir.mkdir(parents=True, exist_ok=True)
+
+        img_name = "plate.png"
+        plate_path = assets_dir / img_name
+        _copy_exif_upright(spec["source_image"], plate_path)
+
+        active_ms = int(spec["active_duration_ms"])
+        total_ms = active_ms + pre_ms + post_ms
+        tier = spec["energy_tier"]
+
+        base_layer: dict[str, Any] = {
+            "id": "reel_bg",
+            "name": os.path.basename(spec["source_image"]),
+            "type": "image",
+            "file": img_name,
+            "fit": "cover",
+            "parallax": 1.0,
+            "visible": True,
+            "opacity": 1.0,
+            "inMs": 0,
+            "outMs": total_ms,
+            "keyframes": _motion_keyframes(W, H, total_ms, tier, idx),
+        }
+
+        fx: dict[str, Any] = {
+            "filmGrade": copy.deepcopy(theme_cfg["filmGrade"]),
+        }
+        if theme_cfg.get("handheld"):
+            hh = copy.deepcopy(theme_cfg["handheld"])
+            hh["rotDeg"] = 0.0
+            if tier == "peak":
+                hh["ampPx"] = round(float(hh.get("ampPx", 2.5)) * 1.4, 2)
+            fx["handheld"] = hh
+        if theme_cfg.get("ambient"):
+            fx["ambient"] = copy.deepcopy(theme_cfg["ambient"])
+
+        if enable_neural_depth:
+            d_rel = "reel_depth.png"
+            d_abs = str(assets_dir / d_rel)
+            try:
+                estimate_depth_map(str(plate_path), d_abs, root=root)
+                if os.path.exists(d_abs):
+                    dp = copy.deepcopy(theme_cfg.get("depthParallax") or {"shiftX": 0.85, "shiftY": 0.22, "focusDepth": 0.58, "maxShiftPx": 22.0})
+                    if idx % 2 == 1:
+                        dp["shiftX"] = -abs(float(dp.get("shiftX", 0.85)))
+                    base_layer["depthMap"] = d_rel
+                    base_layer["depthParallax"] = dp
+                    fx["depthDof"] = {"depthMap": d_rel, "focusDepth": dp.get("focusDepth", 0.58), "blurRadius": 4.5, "focusBand": 0.20}
+            except Exception:
+                pass
+
+        # Beat-shifted accents inside handles when spiderverse styleMode is active
+        local_beats_ms = [
+            int(round((b - spec["beat_start_sec"]) * 1000.0)) + pre_ms
+            for b in beats_sec
+            if spec["beat_start_sec"] - 0.02 <= b <= spec["beat_end_sec"] + 0.02
+        ]
+        if theme_cfg.get("styleMode") == "spiderverse" and tier == "peak" and local_beats_ms:
+            fx["bassPulse"] = 0.07
+            fx["beatHitMs"] = local_beats_ms
+            fx["cmykHitMs"] = local_beats_ms[:4]
+            fx["speedLines"] = 0.30
+
+        scene_doc: dict[str, Any] = {
+            "id": sid,
+            "name": f"{fid} · Clip {idx + 1:02d} ({tier})",
+            "aspect": aspect,
+            "width": W,
+            "height": H,
+            "fps": fps_val,
+            "durationMs": total_ms,
+            "activeDurationMs": active_ms,
+            "handlePreMs": pre_ms,
+            "handlePostMs": post_ms,
+            "styleMode": theme_cfg.get("styleMode", "classic"),
+            "locked": False,
+            "fx": fx,
+            "camera": {"keyframes": [{"t": 0, "x": 0, "y": 0, "zoom": 1.0, "ease": "linear"}]},
+            "layers": [base_layer],
+            "comments": [],
+        }
+        atomic_write_json(sdir / "scene.json", scene_doc)
+        scene_ids.append(sid)
+        film_clips.append({
+            "id": f"c_{idx + 1:02d}",
+            "sceneId": sid,
+            "durationMs": total_ms,
+            "transition": "cut",
+            "transitionMs": 0,
+        })
+
+        mp4_path: str | None = None
+        if render_clips:
+            target_mp4 = exports_dir / f"clip_{idx + 1:02d}.mp4"
+            film_stub = {
+                "id": fid,
+                "name": fid,
+                "aspect": aspect,
+                "width": W,
+                "height": H,
+                "fps": fps_val,
+                "clips": [film_clips[-1]],
+                "audio": {},
+                "sfxTracks": [],
+            }
+            render_film_mp4(
+                root,
+                film_stub,
+                str(target_mp4),
+                scene_id=sid,
+                hw_accel=hw_accel,
+                gpu_accel=gpu_accel,
+                workers=workers,
+                strip_audio=True,
+                fps=fps_val,
+            )
+            mp4_path = str(target_mp4.resolve())
+
+        manifest_clips.append({
+            "clip_index": idx,
+            "scene_id": sid,
+            "source_image": spec["source_image"],
+            "mp4_path": mp4_path,
+            "fps": fps_val,
+            "width": W,
+            "height": H,
+            "active_duration_ms": active_ms,
+            "handle_pre_ms": pre_ms,
+            "handle_post_ms": post_ms,
+            "total_duration_ms": total_ms,
+            "energy_tier": tier,
+            "beat_start_sec": spec["beat_start_sec"],
+            "beat_end_sec": spec["beat_end_sec"],
+            "local_beats_ms": local_beats_ms,
+        })
+
+    film_doc = {
+        "id": fid,
+        "name": fid,
+        "aspect": aspect,
+        "width": W,
+        "height": H,
+        "fps": fps_val,
+        "theme": theme_cfg,
+        "clips": film_clips,
+        "audio": {},
+        "sfxTracks": [],
+    }
+    film_json = root_p / "films" / fid / "film.json"
+    atomic_write_json(film_json, film_doc)
+
+    manifest = {
+        "manifest_version": "1.0",
+        "film_id": fid,
+        "aspect": aspect,
+        "width": W,
+        "height": H,
+        "fps": fps_val,
+        "theme": theme_cfg.get("name"),
+        "handle_pre_ms": pre_ms,
+        "handle_post_ms": post_ms,
+        "clip_count": len(manifest_clips),
+        "clips": manifest_clips,
+    }
+    manifest_path = exports_dir / "cel_clips_manifest.json"
+    atomic_write_json(manifest_path, manifest)
+
+    return {
+        "ok": True,
+        "filmId": fid,
+        "aspect": aspect,
+        "width": W,
+        "height": H,
+        "fps": fps_val,
+        "theme": theme_cfg.get("name"),
+        "handlePreMs": pre_ms,
+        "handlePostMs": post_ms,
+        "clipCount": len(manifest_clips),
+        "sceneIds": scene_ids,
+        "filmJsonPath": str(film_json),
+        "manifestPath": str(manifest_path),
+        "clips": manifest_clips,
+    }

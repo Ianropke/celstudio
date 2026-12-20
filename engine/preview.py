@@ -23,12 +23,29 @@ from PIL import Image, ImageDraw, ImageFilter, ImageOps
 from engine.audio_mix import build_film_audio_mix
 from engine.web_overlay import render_web_overlay_frame, render_web_overlay_sequence
 from engine.compositor import (
+    SPLIT_TONE_PRESETS,
     apply_depth_of_field,
     apply_global_film_grade,
     compute_handheld_drift,
     draw_contact_shadow,
     render_ambient_particles,
 )
+
+
+def _film_grade_requires_cpu(fg_cfg) -> bool:
+    """Return True when filmGrade uses split-tone, bloom, custom tint/brightness, or forceCpuGrade."""
+    if not isinstance(fg_cfg, dict) or fg_cfg.get("enabled", True) is False:
+        return False
+    preset = str(fg_cfg.get("preset", "")).lower()
+    if preset in SPLIT_TONE_PRESETS:
+        return True
+    for k in ("shadowTint", "highlightTint", "tint", "bloom", "brightness", "forceCpuGrade"):
+        val = fg_cfg.get(k)
+        if val is not None and val is not False and val != 0 and val != 0.0:
+            if k == "brightness" and abs(float(val) - 1.0) <= 0.005:
+                continue
+            return True
+    return False
 from engine.gpu_compositor import get_metal_client, get_metal_info
 from engine.lipsync import draw_vector_blink, draw_vector_mouth, is_blinking_at, pick_viseme_at
 from engine.mixed_media import apply_occlusion_mask, match_layer_lighting
@@ -931,9 +948,10 @@ class SceneRenderer:
         # Batched Metal GPU post-FX pass (paperTexture + cmykSplit + filmGrade preset/custom)
         pt = fx.get("paperTexture") if not is_realism else None
         fg_cfg = fx.get("filmGrade") if not is_realism else None
+        fg_needs_cpu = _film_grade_requires_cpu(fg_cfg)
         gpu_handled = False
 
-        if gpu_accel and get_metal_info(self.root).get("metal") and (pt or cmyk_offset > 0 or fg_cfg):
+        if gpu_accel and get_metal_info(self.root).get("metal") and (pt or cmyk_offset > 0 or (fg_cfg and not fg_needs_cpu)):
             paper_im = None
             paper_str = 0.0
             paper_mode = "multiply"
@@ -949,24 +967,25 @@ class SceneRenderer:
                 gpu_params["paperMode"] = paper_mode
             if not is_realism and cmyk_offset > 0:
                 gpu_params["cmykOffset"] = max(3, int(round(cmyk_offset * k)))
-            if isinstance(fg_cfg, dict) and fg_cfg.get("enabled", True) is not False:
-                preset = str(fg_cfg.get("preset", "sunlit_comic")).lower()
-                preset_map = {
-                    "sunlit_comic": (0.14, 1.06, 1.08),
-                    "warm_cinema": (0.16, 1.09, 1.04),
-                    "nordic_noir": (-0.16, 1.12, 0.84),
-                    "nordic_editorial": (-0.06, 1.03, 0.98),
-                    "cool_night": (-0.18, 1.08, 0.96),
-                    "vintage_16mm": (0.14, 1.04, 0.92),
-                    "clean": (0.0, 1.0, 1.0),
-                }
-                pw, pc, ps = preset_map.get(preset, (0.10, 1.06, 1.08))
-                gpu_params["warmth"] = float(fg_cfg.get("warmth", pw))
-                gpu_params["contrast"] = float(fg_cfg.get("contrast", pc))
-                gpu_params["saturation"] = float(fg_cfg.get("saturation", ps))
-                gpu_params["vignette"] = float(fg_cfg.get("vignette", 0.14))
-            elif isinstance(fg_cfg, bool) and fg_cfg:
-                gpu_params.update({"warmth": 0.14, "contrast": 1.06, "saturation": 1.08, "vignette": 0.14})
+            if not fg_needs_cpu:
+                if isinstance(fg_cfg, dict) and fg_cfg.get("enabled", True) is not False:
+                    preset = str(fg_cfg.get("preset", "sunlit_comic")).lower()
+                    preset_map = {
+                        "sunlit_comic": (0.14, 1.06, 1.08),
+                        "warm_cinema": (0.16, 1.09, 1.04),
+                        "nordic_noir": (-0.16, 1.12, 0.84),
+                        "nordic_editorial": (-0.06, 1.03, 0.98),
+                        "cool_night": (-0.18, 1.08, 0.96),
+                        "vintage_16mm": (0.14, 1.04, 0.92),
+                        "clean": (0.0, 1.0, 1.0),
+                    }
+                    pw, pc, ps = preset_map.get(preset, (0.10, 1.06, 1.08))
+                    gpu_params["warmth"] = float(fg_cfg.get("warmth", pw))
+                    gpu_params["contrast"] = float(fg_cfg.get("contrast", pc))
+                    gpu_params["saturation"] = float(fg_cfg.get("saturation", ps))
+                    gpu_params["vignette"] = float(fg_cfg.get("vignette", 0.14))
+                elif isinstance(fg_cfg, bool) and fg_cfg:
+                    gpu_params.update({"warmth": 0.14, "contrast": 1.06, "saturation": 1.08, "vignette": 0.14})
 
             if gpu_params:
                 gpu_out, gpu_st = get_metal_client(self.root).process_postfx(
@@ -987,6 +1006,15 @@ class SceneRenderer:
             out_rgb = canvas.convert("RGB")
             if fg_cfg:
                 out_rgb = apply_global_film_grade(out_rgb, t, fg_cfg)
+            if post_grade_layers:
+                canvas = out_rgb.convert("RGBA")
+                for layer in post_grade_layers:
+                    _render_layer(layer)
+                return canvas.convert("RGB")
+            return out_rgb
+
+        if fg_needs_cpu and fg_cfg:
+            out_rgb = apply_global_film_grade(canvas.convert("RGB"), t, fg_cfg)
             if post_grade_layers:
                 canvas = out_rgb.convert("RGBA")
                 for layer in post_grade_layers:

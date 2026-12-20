@@ -32,8 +32,10 @@ from engine.agent_tools import (
 )
 from engine.analysis import apply_timing_preset, compute_gap_scores
 from engine.audio_mix import configure_film_audio_ducking
-from engine.beats import analyze_music_sections
+from engine.beats import analyze_music_sections, build_beat_map
 from engine.blueprints import build_film_from_blueprint, list_blueprints
+from engine.reel_clips import THEME_PRESETS, build_reel_clips
+from engine.song_resolver import parse_timecode_or_sec, resolve_song_guide
 from engine.bridge import complete_bridge_span, ingest_bridge_span
 from engine.comic_book import (
     cast_from_inbox,
@@ -1115,14 +1117,133 @@ def tool_generate_video_matte(args: dict) -> dict:
     return _text_res(res)
 
 
+def tool_resolve_song_guide(args: dict) -> dict:
+    out_bm = args.get("outBeatMapPath")
+    if out_bm and not os.path.isabs(out_bm):
+        out_bm = os.path.join(ROOT, out_bm)
+    res = resolve_song_guide(
+        args["query"],
+        cache_dir=Path(ROOT) / ".audio_cache" / "guides",
+        local_search_dirs=[Path(ROOT) / "raw-media", Path.home() / "Music"],
+        scout_sections=bool(args.get("scoutSections", True)),
+        prefer_full_track=bool(args.get("preferFullTrack", True)),
+        section_hint=args.get("sectionHint"),
+        start_sec=args.get("startSec"),
+        end_sec=args.get("endSec"),
+        max_duration_sec=float(args.get("maxDurationSec", 30.0)),
+        build_map=bool(args.get("buildBeatMap", False)),
+        out_beat_map_path=out_bm,
+        fps=int(args.get("fps", 30)),
+    )
+    return _text_res(res)
+
+
 def tool_analyze_music_sections(args: dict) -> dict:
-    ap = args["audioPath"]
+    song_query = args.get("songQuery")
+    ap = args.get("audioPath")
+    if not ap and not song_query:
+        raise ValueError("Angiv enten 'audioPath' eller 'songQuery'.")
+
+    start_val = parse_timecode_or_sec(args.get("startSec"))
+    end_val = parse_timecode_or_sec(args.get("endSec"))
+    out_bm = args.get("outBeatMapPath")
+    if out_bm and not os.path.isabs(out_bm):
+        out_bm = os.path.join(ROOT, out_bm)
+    exp_aud = args.get("exportAudioPath")
+    if exp_aud and not os.path.isabs(exp_aud):
+        exp_aud = os.path.join(ROOT, exp_aud)
+
+    if song_query and not ap:
+        resolved = resolve_song_guide(
+            str(song_query),
+            cache_dir=Path(ROOT) / ".audio_cache" / "guides",
+            local_search_dirs=[Path(ROOT) / "raw-media", Path.home() / "Music"],
+            scout_sections=True,
+            prefer_full_track=bool(args.get("preferFullTrack", True)),
+            section_hint=args.get("sectionHint"),
+            start_sec=start_val,
+            end_sec=end_val,
+            max_duration_sec=float(args.get("maxDurationSec", 30.0)),
+            build_map=True,
+            out_beat_map_path=out_bm,
+            fps=int(args.get("fps", 30)),
+        )
+        if not resolved.get("ok"):
+            return _text_res(resolved)
+        bmap = resolved["beat_map"]
+        if exp_aud:
+            from engine.beats import export_audio_excerpt
+            export_audio_excerpt(resolved["audio_path"], exp_aud, bmap["original_start_sec"], bmap["duration_sec"])
+            bmap["excerpt_audio_path"] = str(Path(exp_aud).resolve())
+        legacy = {
+            "bpm": bmap["bpm"],
+            "beats": [int(round(t * 1000.0)) for t in bmap["beats_sec"]],
+            "bars": [int(round(t * 1000.0)) for t in bmap["downbeats_sec"]],
+            "accents": [int(round(t * 1000.0)) for t in bmap["accents_sec"]],
+            "energyCurve": bmap["energy_curve"],
+            "sections": bmap["sections"],
+            "beatMap": bmap,
+            "songResolution": {k: v for k, v in resolved.items() if k not in ("beat_map", "structure")},
+        }
+        return _text_res(legacy)
+
     abs_ap = ap if os.path.isabs(ap) else os.path.join(ROOT, ap)
+    use_beat_map = any(
+        args.get(k) is not None
+        for k in ("startSec", "endSec", "autoBpm", "outBeatMapPath", "exportAudioPath", "maxDurationSec", "sectionHint")
+    )
+    if use_beat_map:
+        raw_bpm = args.get("targetBpm") if args.get("targetBpm") is not None else args.get("bpm")
+        t_bpm = None if (args.get("autoBpm") or raw_bpm is None) else float(raw_bpm)
+        bmap = build_beat_map(
+            abs_ap,
+            start_sec=float(start_val if start_val is not None else (args.get("offsetMs") or args.get("startOffsetMs") or 0) / 1000.0),
+            end_sec=end_val,
+            max_duration_sec=float(args.get("maxDurationSec", 30.0)),
+            target_bpm=t_bpm,
+            auto_anchor=bool(args.get("autoAnchor", True)),
+            fps=int(args.get("fps", 30)),
+            out_path=out_bm,
+            export_excerpt_path=exp_aud,
+        )
+        legacy = {
+            "bpm": bmap["bpm"],
+            "beats": [int(round(t * 1000.0)) for t in bmap["beats_sec"]],
+            "bars": [int(round(t * 1000.0)) for t in bmap["downbeats_sec"]],
+            "accents": [int(round(t * 1000.0)) for t in bmap["accents_sec"]],
+            "energyCurve": bmap["energy_curve"],
+            "sections": bmap["sections"],
+            "beatMap": bmap,
+        }
+        return _text_res(legacy)
     return _text_res(analyze_music_sections(
         abs_ap,
         target_bpm=float(args.get("targetBpm") or args.get("bpm") or 112.0),
         offset_ms=int(args.get("offsetMs") if args.get("offsetMs") is not None else args.get("startOffsetMs", 0)),
         max_duration_s=float(args.get("maxDurationS", 180.0)),
+    ))
+
+
+def tool_build_reel_clips(args: dict) -> dict:
+    return _text_res(build_reel_clips(
+        ROOT,
+        film_id=args["filmId"],
+        media_paths=args.get("mediaPaths"),
+        media_dir=args.get("mediaDir"),
+        beat_map_path=args.get("beatMapPath"),
+        beat_map=args.get("beatMap"),
+        segment_specs=args.get("segmentSpecs"),
+        theme=args.get("theme", "neon_noir"),
+        aspect=args.get("aspect", "9:16"),
+        fps=int(args.get("fps", 30)),
+        handle_pre_ms=int(args.get("handlePreMs", 250)),
+        handle_post_ms=int(args.get("handlePostMs", 500)),
+        enable_neural_depth=bool(args.get("enableNeuralDepth", True)),
+        render_clips=bool(args.get("renderClips", True)),
+        out_dir=args.get("outDir"),
+        hw_accel=bool(args.get("hwAccel", True)),
+        gpu_accel=bool(args.get("gpuAccel", True)),
+        workers=args.get("workers"),
     ))
 
 
@@ -1803,11 +1924,35 @@ TOOLS = [
          "subjectType": {"type": "string", "enum": ["person", "foreground"]},
          "targetW": {"type": "integer"}, "targetH": {"type": "integer"},
          "maxFrames": {"type": "integer"}, "featherPx": {"type": "integer"}}}, tool_generate_video_matte),
-    ("analyze_music_sections", "Analysér taktslag, energikurve og musikalske sektioner (intro/buildup/drop/chorus/quiet/outro) fra lydfil.",
-     {"type": "object", "required": ["audioPath"], "properties": {
-         "audioPath": {"type": "string"}, "targetBpm": {"type": "number"}, "bpm": {"type": "number"},
+    ("resolve_song_guide", "Slå sangnavn op (lokal -> yt-dlp fuldt studiemaster -> officiel 30s preview fallback), mål BPM fra bølgeformen og udtræk hele sangens sektioner + anbefalede Reel-udsnit.",
+     {"type": "object", "required": ["query"], "properties": {
+         "query": {"type": "string"}, "scoutSections": {"type": "boolean"},
+         "preferFullTrack": {"type": "boolean"}, "sectionHint": {"type": "string"},
+         "startSec": {"type": ["number", "string"]}, "endSec": {"type": ["number", "string"]},
+         "maxDurationSec": {"type": "number"}, "buildBeatMap": {"type": "boolean"},
+         "outBeatMapPath": {"type": "string"}, "fps": {"type": "integer", "enum": list(ALLOWED_FPS)}}}, tool_resolve_song_guide),
+    ("analyze_music_sections", "Analysér taktslag, energikurve, musikalske sektioner samt evt. komplet beat_map.json v1.0 fra lokal lydfil eller songQuery.",
+     {"type": "object", "properties": {
+         "audioPath": {"type": "string"}, "songQuery": {"type": "string"},
+         "sectionHint": {"type": "string"}, "preferFullTrack": {"type": "boolean"},
+         "targetBpm": {"type": "number"}, "bpm": {"type": "number"},
          "offsetMs": {"type": "integer"}, "startOffsetMs": {"type": "integer"},
-         "maxDurationS": {"type": "number"}}}, tool_analyze_music_sections),
+         "maxDurationS": {"type": "number"}, "startSec": {"type": ["number", "string"]},
+         "endSec": {"type": ["number", "string"]}, "maxDurationSec": {"type": "number"},
+         "autoBpm": {"type": "boolean"}, "autoAnchor": {"type": "boolean"},
+         "fps": {"type": "integer", "enum": list(ALLOWED_FPS)},
+         "outBeatMapPath": {"type": "string"}, "exportAudioPath": {"type": "string"}}}, tool_analyze_music_sections),
+    ("build_reel_clips", f"Byg konsistent tematiserede 9:16 CelStudio Reel-scener og handle-paddede MP4-klip (min. 0,5 s handles). Tema-presets: {', '.join(THEME_PRESETS)}.",
+     {"type": "object", "required": ["filmId"], "properties": {
+         "filmId": {"type": "string"}, "mediaPaths": {"type": "array", "items": {"type": "string"}},
+         "mediaDir": {"type": "string"}, "beatMapPath": {"type": "string"},
+         "beatMap": {"type": "object"}, "segmentSpecs": {"type": "array"},
+         "theme": {"type": ["string", "object"]}, "aspect": {"type": "string", "enum": ["9:16", "4:5", "1:1", "16:9"]},
+         "fps": {"type": "integer", "enum": list(ALLOWED_FPS)},
+         "handlePreMs": {"type": "integer"}, "handlePostMs": {"type": "integer"},
+         "enableNeuralDepth": {"type": "boolean"}, "renderClips": {"type": "boolean"},
+         "outDir": {"type": "string"}, "hwAccel": {"type": "boolean"},
+         "gpuAccel": {"type": "boolean"}, "workers": {"type": "integer"}}}, tool_build_reel_clips),
     ("list_open_feedback_pins", "List alle åbne (eller alle) fastgjorte brugerkommentarer/feedback-pins på tværs af scener.",
      {"type": "object", "properties": {
          "filmId": {"type": "string"}, "includeResolved": {"type": "boolean"}}}, tool_list_open_feedback_pins),

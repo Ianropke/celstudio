@@ -806,7 +806,7 @@ def test_auto_subject_mask_and_mcp_stdio_dispatch():
         by_id = {r["id"]: r for r in resps}
         assert by_id[1]["result"]["serverInfo"]["version"] == "10.3.0"
         tlist = by_id[2]["result"]["tools"]
-        assert len(tlist) == 56
+        assert len(tlist) == 58
         assert {"comic_book", "comic_qa", "comic_export", "create_film"} <= {t["name"] for t in tlist}
         assert json.loads(by_id[3]["result"]["content"][0]["text"])["ok"]
         assert json.loads(by_id[4]["result"]["content"][0]["text"])["ok"]

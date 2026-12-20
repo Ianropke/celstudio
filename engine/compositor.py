@@ -8,6 +8,83 @@ from PIL import Image, ImageDraw, ImageEnhance, ImageFilter
 
 _VIGNETTE_CACHE: dict[tuple[int, int, float], np.ndarray] = {}
 
+SPLIT_TONE_PRESETS: dict[str, dict] = {
+    "miami_vice": {
+        "shadowTint": [0.70, 1.06, 1.26],
+        "highlightTint": [1.28, 0.84, 1.18],
+        "splitStrength": 0.65,
+        "contrast": 1.16,
+        "saturation": 1.22,
+        "vignette": 0.24,
+        "grain": 0.030,
+        "bloom": 0.18,
+    },
+    "neon_noir": {
+        "shadowTint": [0.74, 0.98, 1.24],
+        "highlightTint": [1.20, 0.90, 1.18],
+        "splitStrength": 0.60,
+        "contrast": 1.18,
+        "saturation": 1.16,
+        "vignette": 0.28,
+        "grain": 0.028,
+        "bloom": 0.16,
+    },
+    "golden_hour": {
+        "shadowTint": [1.04, 0.94, 0.84],
+        "highlightTint": [1.18, 1.05, 0.82],
+        "splitStrength": 0.55,
+        "contrast": 1.08,
+        "saturation": 1.14,
+        "vignette": 0.16,
+        "grain": 0.022,
+        "bloom": 0.12,
+    },
+    "moody_cinema": {
+        "shadowTint": [0.82, 0.98, 1.12],
+        "highlightTint": [1.12, 1.01, 0.88],
+        "splitStrength": 0.50,
+        "contrast": 1.14,
+        "saturation": 0.94,
+        "vignette": 0.22,
+        "grain": 0.026,
+        "bloom": 0.06,
+    },
+    "high_contrast_bw": {
+        "contrast": 1.24,
+        "saturation": 0.0,
+        "vignette": 0.24,
+        "grain": 0.032,
+        "bloom": 0.0,
+    },
+}
+
+
+def _parse_rgb_multiplier(val) -> np.ndarray | None:
+    """Parse [r, g, b] tint multipliers or '#RRGGBB' hex into a float32 RGB multiplier around 1.0."""
+    if val is None:
+        return None
+    if isinstance(val, str):
+        h = val.strip().lstrip("#")
+        if len(h) == 3:
+            h = "".join(c * 2 for c in h)
+        if len(h) == 6:
+            try:
+                rgb = np.array(
+                    [int(h[0:2], 16) / 255.0, int(h[2:4], 16) / 255.0, int(h[4:6], 16) / 255.0],
+                    dtype=np.float32,
+                )
+                mean_c = max(0.05, float(np.mean(rgb)))
+                return np.clip(rgb / mean_c, 0.55, 1.45).astype(np.float32)
+            except ValueError:
+                return None
+        return None
+    if isinstance(val, (list, tuple)) and len(val) >= 3:
+        try:
+            return np.clip(np.array([float(val[0]), float(val[1]), float(val[2])], dtype=np.float32), 0.3, 1.8)
+        except (TypeError, ValueError):
+            return None
+    return None
+
 
 def apply_depth_of_field(sprite: Image.Image, parallax: float, dof_cfg: dict | None) -> Image.Image:
     """Apply subtle Multiplane Gaussian blur to background/foreground planes away from focal depth."""
@@ -193,51 +270,106 @@ def render_ambient_particles(
 
 
 def apply_global_film_grade(img: Image.Image, t_ms: float, cfg: dict | bool | None) -> Image.Image:
-    """Apply unifying post-composite color grade, vignette, and living film grain across the whole frame."""
+    """Apply unifying post-composite color grade, split-tone, bloom, vignette, and living film grain."""
     if not cfg:
         return img
     if isinstance(cfg, bool):
         preset, grain_amt, vig_amt = "sunlit_comic", 0.028, 0.14
+        cfg_d: dict = {}
     else:
         if cfg.get("enabled", True) is False:
             return img
+        cfg_d = cfg
         preset = str(cfg.get("preset", "sunlit_comic")).lower()
-        def_grain = 0.016 if preset == "nordic_editorial" else 0.028
-        def_vig = 0.08 if preset == "nordic_editorial" else 0.14
+        st_preset = SPLIT_TONE_PRESETS.get(preset)
+        if st_preset:
+            def_grain = float(st_preset.get("grain", 0.028))
+            def_vig = float(st_preset.get("vignette", 0.18))
+        else:
+            def_grain = 0.016 if preset == "nordic_editorial" else 0.028
+            def_vig = 0.08 if preset == "nordic_editorial" else 0.14
         grain_amt = float(cfg.get("grain", def_grain))
         vig_amt = float(cfg.get("vignette", def_vig))
 
-    if preset == "clean" and grain_amt <= 0.001 and vig_amt <= 0.001:
+    st_p = SPLIT_TONE_PRESETS.get(preset) or {}
+    bloom_amt = max(0.0, min(0.5, float(cfg_d.get("bloom", st_p.get("bloom", 0.0)))))
+    has_custom_grade = any(
+        cfg_d.get(k) is not None for k in ("shadowTint", "highlightTint", "tint", "brightness", "contrast", "saturation")
+    )
+    if preset == "clean" and grain_amt <= 0.001 and vig_amt <= 0.001 and bloom_amt <= 0.001 and not has_custom_grade:
         return img
 
     rgb = img.convert("RGB")
-    if preset == "sunlit_comic":
-        rgb = ImageEnhance.Contrast(rgb).enhance(1.06)
-        rgb = ImageEnhance.Color(rgb).enhance(1.08)
+    tint = np.array([1.0, 1.0, 1.0], dtype=np.float32)
+    def_contrast = 1.0
+    def_sat = 1.0
+
+    if st_p:
+        def_contrast = float(st_p.get("contrast", 1.0))
+        def_sat = float(st_p.get("saturation", 1.0))
+    elif preset == "sunlit_comic":
+        def_contrast, def_sat = 1.06, 1.08
         tint = np.array([1.03, 1.01, 0.95], dtype=np.float32)
     elif preset == "warm_cinema":
-        rgb = ImageEnhance.Contrast(rgb).enhance(1.09)
-        rgb = ImageEnhance.Color(rgb).enhance(1.04)
+        def_contrast, def_sat = 1.09, 1.04
         tint = np.array([1.06, 1.00, 0.91], dtype=np.float32)
     elif preset == "nordic_noir":
-        rgb = ImageEnhance.Contrast(rgb).enhance(1.12)
-        rgb = ImageEnhance.Color(rgb).enhance(0.84)
+        def_contrast, def_sat = 1.12, 0.84
         tint = np.array([0.94, 0.98, 1.06], dtype=np.float32)
     elif preset == "nordic_editorial":
-        rgb = ImageEnhance.Contrast(rgb).enhance(1.03)
-        rgb = ImageEnhance.Color(rgb).enhance(0.98)
+        def_contrast, def_sat = 1.03, 0.98
         tint = np.array([0.97, 0.99, 1.02], dtype=np.float32)
+    elif preset == "cool_night":
+        def_contrast, def_sat = 1.08, 0.96
+        tint = np.array([0.92, 0.98, 1.08], dtype=np.float32)
     elif preset == "vintage_16mm":
-        rgb = ImageEnhance.Contrast(rgb).enhance(1.04)
-        rgb = ImageEnhance.Color(rgb).enhance(0.92)
+        def_contrast, def_sat = 1.04, 0.92
         tint = np.array([1.05, 1.02, 0.92], dtype=np.float32)
-    else:
-        tint = np.array([1.0, 1.0, 1.0], dtype=np.float32)
+
+    brightness = float(cfg_d.get("brightness", 1.0)) if cfg_d else 1.0
+    contrast = float(cfg_d.get("contrast", def_contrast)) if cfg_d else def_contrast
+    saturation = float(cfg_d.get("saturation", def_sat)) if cfg_d else def_sat
+
+    if abs(brightness - 1.0) > 0.005:
+        rgb = ImageEnhance.Brightness(rgb).enhance(max(0.2, min(2.0, brightness)))
+    if abs(contrast - 1.0) > 0.005:
+        rgb = ImageEnhance.Contrast(rgb).enhance(max(0.2, min(2.5, contrast)))
+    if abs(saturation - 1.0) > 0.005:
+        rgb = ImageEnhance.Color(rgb).enhance(max(0.0, min(2.5, saturation)))
 
     arr = np.asarray(rgb, dtype=np.float32)
+
+    # Optional uniform tint override
+    custom_tint = _parse_rgb_multiplier(cfg_d.get("tint")) if cfg_d else None
+    if custom_tint is not None:
+        tint = custom_tint
     arr = arr * tint[None, None, :]
 
+    # Split-toning (cyan shadows / magenta highlights for Miami Vice & Neon Noir, etc.)
+    sh_raw = cfg_d.get("shadowTint", st_p.get("shadowTint")) if (cfg_d or st_p) else None
+    hi_raw = cfg_d.get("highlightTint", st_p.get("highlightTint")) if (cfg_d or st_p) else None
+    sh_tint = _parse_rgb_multiplier(sh_raw)
+    hi_tint = _parse_rgb_multiplier(hi_raw)
+    split_strength = max(0.0, min(1.0, float(cfg_d.get("splitStrength", st_p.get("splitStrength", 0.6)))))
+    if (sh_tint is not None or hi_tint is not None) and split_strength > 0.005:
+        sh_t = sh_tint if sh_tint is not None else np.array([1.0, 1.0, 1.0], dtype=np.float32)
+        hi_t = hi_tint if hi_tint is not None else np.array([1.0, 1.0, 1.0], dtype=np.float32)
+        luma = (0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]) / 255.0
+        w_sh = np.clip((0.55 - luma) / 0.55, 0.0, 1.0)[:, :, None]
+        w_hi = np.clip((luma - 0.45) / 0.55, 0.0, 1.0)[:, :, None]
+        tint_map = 1.0 + split_strength * (w_sh * (sh_t[None, None, :] - 1.0) + w_hi * (hi_t[None, None, :] - 1.0))
+        arr = arr * tint_map
+
+    # Optional neon bloom (threshold > 175, downsample 1/4, blur r=8, upsample, additive blend)
     h, w, _ = arr.shape
+    if bloom_amt > 0.005:
+        bright = np.clip((arr - 175.0) / 80.0, 0.0, 1.0) * arr
+        bw, bh = max(2, w // 4), max(2, h // 4)
+        glow_im = Image.fromarray(np.clip(bright, 0, 255).astype(np.uint8), mode="RGB")
+        glow_im = glow_im.resize((bw, bh), Image.Resampling.BILINEAR).filter(ImageFilter.GaussianBlur(radius=8.0))
+        glow_im = glow_im.resize((w, h), Image.Resampling.BILINEAR)
+        arr = arr + bloom_amt * np.asarray(glow_im, dtype=np.float32)
+
     if vig_amt > 0.005:
         vkey = (w, h, round(vig_amt, 3))
         mask = _VIGNETTE_CACHE.get(vkey)
