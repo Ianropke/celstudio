@@ -205,7 +205,7 @@ def test_build_reel_clips_and_mcp() -> None:
             assert init_res["result"]["serverInfo"]["version"] == "10.3.0"
             tools_res = mcp_server.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
             tools = {t["name"]: t for t in tools_res["result"]["tools"]}
-            assert len(tools) == 58, f"Expected 58 CelStudio MCP tools, got {len(tools)}"
+            assert len(tools) == 60, f"Expected 60 CelStudio MCP tools, got {len(tools)}"
             assert "build_reel_clips" in tools
             assert "resolve_song_guide" in tools
 

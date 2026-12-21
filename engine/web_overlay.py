@@ -20,6 +20,7 @@ Guarantees:
 from __future__ import annotations
 
 import base64
+import bisect
 import hashlib
 import io
 import json
@@ -133,6 +134,67 @@ def _canonical_json(obj: Any) -> str:
     return json.dumps(obj if obj is not None else {}, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
 
 
+def _eval_overlay_beat_context(beat_map: dict[str, Any], t_sec: float, hit_window_ms: float = 65.0) -> dict[str, Any]:
+    """Self-contained deterministic beat/kick/snare/band-energy evaluator for web overlay frames."""
+    t = max(0.0, float(t_sec))
+    bpm = float(beat_map.get("bpm") or 120.0)
+    beat_period = 60.0 / max(30.0, bpm)
+    beats = [float(x) for x in (beat_map.get("beats_sec") or [])]
+    kicks = [float(x) for x in (beat_map.get("kick_hits_sec") or [])]
+    snares = [float(x) for x in (beat_map.get("snare_hits_sec") or [])]
+
+    def _since(evs: list[float]) -> float | None:
+        if not evs:
+            return None
+        p = bisect.bisect_right(evs, t + 1e-6) - 1
+        return round(max(0.0, (t - evs[p]) * 1000.0), 2) if p >= 0 else None
+
+    b_idx = bisect.bisect_right(beats, t + 1e-6) - 1 if beats else -1
+    if b_idx >= 0 and beats:
+        b0 = beats[b_idx]
+        b1 = beats[b_idx + 1] if b_idx + 1 < len(beats) else (b0 + beat_period)
+        phase = max(0.0, min(1.0, (t - b0) / max(0.05, b1 - b0)))
+        since_b: float | None = round(max(0.0, (t - b0) * 1000.0), 2)
+    else:
+        phase = (t % beat_period) / beat_period
+        since_b = None
+
+    since_k = _since(kicks)
+    since_s = _since(snares)
+
+    energy = 0.5
+    ec = beat_map.get("energy_curve") or []
+    if ec:
+        ec_t = [float(c.get("time_sec", 0.0)) for c in ec]
+        ep = max(0, bisect.bisect_right(ec_t, t + 1e-6) - 1)
+        energy = float(ec[ep].get("energy", 0.5))
+
+    bands = {"low": round(energy, 3), "mid": round(energy, 3), "high": round(energy, 3)}
+    bc = beat_map.get("band_energy_curve") or []
+    if bc:
+        bc_t = [float(c.get("time_sec", 0.0)) for c in bc]
+        bp = max(0, bisect.bisect_right(bc_t, t + 1e-6) - 1)
+        bands = {
+            "low": round(float(bc[bp].get("low", energy)), 3),
+            "mid": round(float(bc[bp].get("mid", energy)), 3),
+            "high": round(float(bc[bp].get("high", energy)), 3),
+        }
+
+    return {
+        "bpm": round(bpm, 2),
+        "beatIndex": int(b_idx),
+        "beatPhase": round(float(phase), 4),
+        "sinceLastBeatMs": since_b,
+        "sinceLastKickMs": since_k,
+        "sinceLastSnareMs": since_s,
+        "isBeatHit": (since_b is not None and since_b <= hit_window_ms),
+        "isKickHit": (since_k is not None and since_k <= hit_window_ms),
+        "isSnareHit": (since_s is not None and since_s <= hit_window_ms),
+        "energy": round(float(energy), 3),
+        "bands": bands,
+    }
+
+
 def compute_overlay_cache_key(
     html_path: Path,
     props: dict[str, Any] | None,
@@ -141,6 +203,8 @@ def compute_overlay_cache_key(
     fps: int,
     duration_ms: float,
     aspect: str = "",
+    beat_map: dict[str, Any] | None = None,
+    timeline_offset_ms: float = 0.0,
 ) -> str:
     """Compute SHA-256 content-addressed cache key for a deterministic web overlay render."""
     h = hashlib.sha256()
@@ -156,7 +220,7 @@ def compute_overlay_cache_key(
                 h.update(sib.relative_to(hp.parent).as_posix().encode("utf-8"))
                 h.update(b"\x00")
                 h.update(sib.read_bytes())
-    meta = {
+    meta: dict[str, Any] = {
         "props": props or {},
         "width": int(width),
         "height": int(height),
@@ -164,6 +228,15 @@ def compute_overlay_cache_key(
         "durationMs": round(float(duration_ms), 2),
         "aspect": str(aspect or ""),
     }
+    if beat_map is not None:
+        meta["beatOffsetMs"] = round(float(timeline_offset_ms), 2)
+        meta["beatSig"] = {
+            "bpm": beat_map.get("bpm"),
+            "beats": beat_map.get("beats_sec"),
+            "kicks": beat_map.get("kick_hits_sec"),
+            "snares": beat_map.get("snare_hits_sec"),
+            "bands": beat_map.get("band_energy_curve"),
+        }
     h.update(b"\x00")
     h.update(_canonical_json(meta).encode("utf-8"))
     return h.hexdigest()
@@ -728,6 +801,8 @@ def render_web_overlay_sequence(
     aspect: str = "",
     require_non_empty: bool = True,
     max_cache_bytes: int = 512 * 1024 * 1024,
+    beat_map: dict[str, Any] | None = None,
+    timeline_offset_ms: float = 0.0,
 ) -> dict[str, Any]:
     """Render deterministic RGBA PNG frames for a web overlay with content-addressed caching."""
     html_path = resolve_overlay_template(template_ref, base_dirs=base_dirs, library_root=library_root)
@@ -744,7 +819,17 @@ def render_web_overlay_sequence(
     if not wanted:
         wanted = [0]
 
-    cache_key = compute_overlay_cache_key(html_path, props, W, H, fps_i, dur_ms, aspect=eff_aspect)
+    cache_key = compute_overlay_cache_key(
+        html_path,
+        props,
+        W,
+        H,
+        fps_i,
+        dur_ms,
+        aspect=eff_aspect,
+        beat_map=beat_map,
+        timeline_offset_ms=timeline_offset_ms,
+    )
     root_cache = Path(cache_dir).expanduser().resolve() if cache_dir else Path(tempfile.gettempdir()) / "studio_overlay_cache"
     entry_dir = root_cache / cache_key[:24]
     manifest_path = entry_dir / "manifest.json"
@@ -771,7 +856,7 @@ def render_web_overlay_sequence(
                 for idx in missing:
                     t_ms = (idx / float(fps_i)) * 1000.0
                     progress = (idx / float(total_frames - 1)) if total_frames > 1 else 1.0
-                    ctx = {
+                    ctx: dict[str, Any] = {
                         "frame": idx,
                         "totalFrames": total_frames,
                         "fps": fps_i,
@@ -783,6 +868,8 @@ def render_web_overlay_sequence(
                         "aspect": eff_aspect,
                         "props": dict(props or {}),
                     }
+                    if beat_map is not None:
+                        ctx["beat"] = _eval_overlay_beat_context(beat_map, (float(timeline_offset_ms) + t_ms) / 1000.0)
                     png_bytes = sess.render_frame_png(ctx)
                     with Image.open(io.BytesIO(png_bytes)) as raw_im:
                         im = raw_im.convert("RGBA")
@@ -884,6 +971,8 @@ def render_web_overlay_frame(
     library_root: str | Path | None = None,
     aspect: str = "",
     require_non_empty: bool = False,
+    beat_map: dict[str, Any] | None = None,
+    timeline_offset_ms: float = 0.0,
 ) -> tuple[Image.Image, dict[str, Any]]:
     """Render (or fetch from cache) a single deterministic RGBA frame for time `t_ms`."""
     fps_i = max(1, int(round(float(fps or 30))))
@@ -903,6 +992,8 @@ def render_web_overlay_frame(
         frame_indices=[idx],
         aspect=aspect,
         require_non_empty=require_non_empty,
+        beat_map=beat_map,
+        timeline_offset_ms=timeline_offset_ms,
     )
     with Image.open(res["framePaths"][0]) as im:
         return im.convert("RGBA").copy(), res

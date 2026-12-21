@@ -185,16 +185,19 @@ func applyPostFX(
             rMat.setValue(CIVector(x: 1, y: 0, z: 0, w: 0), forKey: "inputRVector")
             rMat.setValue(CIVector(x: 0, y: 0, z: 0, w: 0), forKey: "inputGVector")
             rMat.setValue(CIVector(x: 0, y: 0, z: 0, w: 0), forKey: "inputBVector")
+            rMat.setValue(CIVector(x: 0, y: 0, z: 0, w: 1), forKey: "inputAVector")
 
             gMat.setValue(img, forKey: kCIInputImageKey)
             gMat.setValue(CIVector(x: 0, y: 0, z: 0, w: 0), forKey: "inputRVector")
             gMat.setValue(CIVector(x: 0, y: 1, z: 0, w: 0), forKey: "inputGVector")
             gMat.setValue(CIVector(x: 0, y: 0, z: 0, w: 0), forKey: "inputBVector")
+            gMat.setValue(CIVector(x: 0, y: 0, z: 0, w: 0), forKey: "inputAVector")
 
             bMat.setValue(bImg, forKey: kCIInputImageKey)
             bMat.setValue(CIVector(x: 0, y: 0, z: 0, w: 0), forKey: "inputRVector")
             bMat.setValue(CIVector(x: 0, y: 0, z: 0, w: 0), forKey: "inputGVector")
             bMat.setValue(CIVector(x: 0, y: 0, z: 1, w: 0), forKey: "inputBVector")
+            bMat.setValue(CIVector(x: 0, y: 0, z: 0, w: 0), forKey: "inputAVector")
 
             if let rr = rMat.outputImage, let gg = gMat.outputImage, let bb = bMat.outputImage {
                 add1.setValue(rr, forKey: kCIInputImageKey)
@@ -238,6 +241,55 @@ func applyPostFX(
             vf.setValue(vignette * 1.4, forKey: kCIInputIntensityKey)
             vf.setValue(1.35, forKey: kCIInputRadiusKey)
             if let out = vf.outputImage?.cropped(to: extent) { img = out }
+        }
+    }
+
+    // 6. Optional Metal Halftone Dot Screen (for Zine / Post-Punk / Pop)
+    let halftoneWidth = (params["halftoneWidth"] as? NSNumber)?.doubleValue ?? 0.0
+    if halftoneWidth >= 2.0 {
+        if let hf = CIFilter(name: "CIDotScreen") {
+            hf.setValue(img, forKey: kCIInputImageKey)
+            hf.setValue(CIVector(x: CGFloat(w) * 0.5, y: CGFloat(h) * 0.5), forKey: kCIInputCenterKey)
+            hf.setValue(Double.pi * 0.25, forKey: kCIInputAngleKey)
+            hf.setValue(halftoneWidth, forKey: kCIInputWidthKey)
+            hf.setValue(0.75, forKey: kCIInputSharpnessKey)
+            if let hOut = hf.outputImage?.cropped(to: extent) {
+                let hStrength = CGFloat(max(0.0, min(1.0, (params["halftoneStrength"] as? NSNumber)?.doubleValue ?? 0.85)))
+                if hStrength >= 0.98 {
+                    img = hOut
+                } else if let alphaF = CIFilter(name: "CIColorMatrix"),
+                          let comp = CIFilter(name: "CISourceOverCompositing") {
+                    alphaF.setValue(hOut, forKey: kCIInputImageKey)
+                    alphaF.setValue(CIVector(x: 0, y: 0, z: 0, w: hStrength), forKey: "inputAVector")
+                    if let fg = alphaF.outputImage {
+                        comp.setValue(fg, forKey: kCIInputImageKey)
+                        comp.setValue(img, forKey: kCIInputBackgroundImageKey)
+                        if let out = comp.outputImage?.cropped(to: extent) { img = out }
+                    }
+                }
+            }
+        }
+    }
+
+    // 7. Optional 1-frame Negative / Invert Flash on Beat or Snare Hit
+    let invertAmt = (params["invertAmount"] as? NSNumber)?.doubleValue ?? 0.0
+    if invertAmt > 0.02 {
+        if let inv = CIFilter(name: "CIColorInvert") {
+            inv.setValue(img, forKey: kCIInputImageKey)
+            if let invOut = inv.outputImage?.cropped(to: extent) {
+                if invertAmt >= 0.98 {
+                    img = invOut
+                } else if let alphaF = CIFilter(name: "CIColorMatrix"),
+                          let comp = CIFilter(name: "CISourceOverCompositing") {
+                    alphaF.setValue(invOut, forKey: kCIInputImageKey)
+                    alphaF.setValue(CIVector(x: 0, y: 0, z: 0, w: CGFloat(min(1.0, invertAmt))), forKey: "inputAVector")
+                    if let fg = alphaF.outputImage {
+                        comp.setValue(fg, forKey: kCIInputImageKey)
+                        comp.setValue(img, forKey: kCIInputBackgroundImageKey)
+                        if let out = comp.outputImage?.cropped(to: extent) { img = out }
+                    }
+                }
+            }
         }
     }
 

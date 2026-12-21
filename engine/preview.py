@@ -21,6 +21,15 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageOps
 
 from engine.audio_mix import build_film_audio_mix
+from engine.beat_fx import evaluate_beat_triggers
+from engine.direction import evaluate_beat_context
+from engine.layouts import draw_graphic_frame, draw_interlude_card
+from engine.materials import (
+    apply_material_morph,
+    apply_material_stack,
+    render_graphic_backdrop,
+    stack_is_time_varying,
+)
 from engine.web_overlay import render_web_overlay_frame, render_web_overlay_sequence
 from engine.compositor import (
     SPLIT_TONE_PRESETS,
@@ -211,7 +220,7 @@ def _invert(m):
     return (ia, ib, -(ia * tx + ib * ty), ic, id_, -(ic * tx + id_ * ty))
 
 
-def _paste(canvas, sprite, m, alpha=1.0, pivot=(0.5, 0.5), occlusion_mask=None, blend_mode="normal"):
+def _paste(canvas, sprite, m, alpha=1.0, pivot=(0.5, 0.5), occlusion_mask=None, blend_mode="normal", clip_rect=None):
     iw, ih = sprite.size
     px, py = float(pivot[0]), float(pivot[1])
     full = _mul(m, _translate(-iw * px, -ih * py))
@@ -219,14 +228,23 @@ def _paste(canvas, sprite, m, alpha=1.0, pivot=(0.5, 0.5), occlusion_mask=None, 
     cw, ch = canvas.size
     mode = (blend_mode or "normal").strip().lower()
 
+    rx0, ry0, rx1, ry1 = 0, 0, cw, ch
+    if clip_rect is not None and len(clip_rect) >= 4:
+        rx0 = max(0, int(round(clip_rect[0])))
+        ry0 = max(0, int(round(clip_rect[1])))
+        rx1 = min(cw, int(round(clip_rect[2])))
+        ry1 = min(ch, int(round(clip_rect[3])))
+        if rx1 <= rx0 or ry1 <= ry0:
+            return
+
     # Axis-aligned sub-pixel fast-path (no rotation, positive scale, full-coverage -> exact float box, zero 1px jitter)
     if abs(b) < 1e-4 and abs(c) < 1e-4 and a > 0.01 and d > 0.01 and occlusion_mask is None:
         dw = iw * a
         dh = ih * d
-        cx0 = max(0, int(math.floor(tx)))
-        cy0 = max(0, int(math.floor(ty)))
-        cx1 = min(cw, int(math.ceil(tx + dw)))
-        cy1 = min(ch, int(math.ceil(ty + dh)))
+        cx0 = max(rx0, int(math.floor(tx)))
+        cy0 = max(ry0, int(math.floor(ty)))
+        cx1 = min(rx1, int(math.ceil(tx + dw)))
+        cy1 = min(ry1, int(math.ceil(ty + dh)))
         if cx1 <= cx0 or cy1 <= cy0:
             return
         u0 = (cx0 - tx) / a
@@ -254,6 +272,14 @@ def _paste(canvas, sprite, m, alpha=1.0, pivot=(0.5, 0.5), occlusion_mask=None, 
         warped.putalpha(a_ch)
     if occlusion_mask is not None:
         warped = apply_occlusion_mask(warped, occlusion_mask)
+    if clip_rect is not None:
+        sub_w = warped.crop((rx0, ry0, rx1, ry1))
+        if mode != "normal":
+            patch = blend_rgba(canvas.crop((rx0, ry0, rx1, ry1)), sub_w, mode=mode)
+            canvas.paste(patch, (rx0, ry0))
+        else:
+            canvas.alpha_composite(sub_w, (rx0, ry0))
+        return
     if mode != "normal":
         comp = blend_rgba(canvas, warped, mode=mode)
         canvas.paste(comp, (0, 0))
@@ -329,6 +355,7 @@ class SceneRenderer:
         self._img_cache = {}
         self._graded_cache = {}
         self._style_cache = {}
+        self._material_cache = {}
         self._scrapbook_cache = {}
         self._dof_cache = {}
         self._matte_manifest_cache = {}
@@ -367,6 +394,30 @@ class SceneRenderer:
         if key not in self._style_cache:
             self._style_cache[key] = stylize_photo_watercolor(im_rgba, ink_strength=ink_strength, warmth=warmth)
         return self._style_cache[key]
+
+    def _material_plate(
+        self,
+        cache_id: str | None,
+        im_rgba: Image.Image,
+        stack: list[dict],
+        t_ms: float = 0.0,
+        seed: int = 17,
+        beat_ctx: dict | None = None,
+    ) -> Image.Image:
+        if not stack:
+            return im_rgba
+        if cache_id and not stack_is_time_varying(stack):
+            key = (cache_id, im_rgba.size, json.dumps(stack, sort_keys=True))
+            cached = self._material_cache.get(key)
+            if cached is not None:
+                return cached
+            res = apply_material_stack(im_rgba, stack, t_ms=0.0, seed=seed, beat_ctx=beat_ctx)
+            if len(self._material_cache) >= 12:
+                # 8 GB Apple Silicon memory guardrail
+                self._material_cache.pop(next(iter(self._material_cache)))
+            self._material_cache[key] = res
+            return res
+        return apply_material_stack(im_rgba, stack, t_ms=t_ms, seed=seed, beat_ctx=beat_ctx)
 
     def _video_frames(self, path, fps=24, out_w=1080, out_h=1920):
         if not path or not os.path.exists(path):
@@ -447,8 +498,28 @@ class SceneRenderer:
         bass_pulse_amt = 0.0
         shake_dx = shake_dy = cam_rot_deg = 0.0
         cmyk_offset = 0
+        invert_amount = 0.0
         speed_lines_amt = 0.0
         dof_cfg = fx.get("dof") if use_camera else None
+
+        beat_map_ctx = sc.get("beatContextMap")
+        shot_beat_offset_ms = float(sc.get("beatStartMs") or 0.0) - float(sc.get("handlePreMs") or 0.0)
+        beat_ctx = evaluate_beat_context(beat_map_ctx, max(0.0, (shot_beat_offset_ms + float(t)) / 1000.0)) if beat_map_ctx else None
+
+        # Generic composable beat triggers (works in every styleMode)
+        trig_state = evaluate_beat_triggers(
+            fx.get("beatTriggers"),
+            fx.get("beatEventsMs"),
+            float(t),
+            fps=float(sc.get("fps") or 30.0),
+        )
+        if use_camera:
+            bass_pulse_amt += float(trig_state.get("scale_pop_add") or 0.0)
+            shake_dx += float(trig_state.get("shake_dx") or 0.0)
+            shake_dy += float(trig_state.get("shake_dy") or 0.0)
+            cmyk_offset = max(cmyk_offset, int(trig_state.get("rgb_shift_px") or 0))
+            invert_amount = max(invert_amount, float(trig_state.get("invert_amount") or 0.0))
+            speed_lines_amt = max(speed_lines_amt, float(trig_state.get("speed_lines") or 0.0))
 
         if use_camera and fx.get("handheld"):
             hdx, hdy, hrot = compute_handheld_drift(t, fx.get("handheld"))
@@ -469,7 +540,7 @@ class SceneRenderer:
             for hb in fx.get("cmykHitMs") or []:
                 dt = t - float(hb)
                 if 0 <= dt < 105:
-                    cmyk_offset = int(round(12 * (1.0 - dt / 105.0)))
+                    cmyk_offset = max(cmyk_offset, int(round(12 * (1.0 - dt / 105.0))))
                     break
             # Camera shake hits
             for sh in fx.get("shakeHits") or []:
@@ -479,7 +550,7 @@ class SceneRenderer:
                     amp = float(sh.get("amp", 14)) * (1.0 - dt / dur)
                     shake_dx += math.sin(dt * 0.27) * amp
                     shake_dy += math.cos(dt * 0.34) * amp * 0.75
-            speed_lines_amt = float(fx.get("speedLines") or 0)
+            speed_lines_amt = max(speed_lines_amt, float(fx.get("speedLines") or 0))
 
         piv_x = W * float(cam.get("focalX", 0.5))
         piv_y = H * float(cam.get("focalY", 0.5))
@@ -553,6 +624,8 @@ class SceneRenderer:
             opacity = max(0.0, min(1.0, float(layer.get("opacity", 1.0)) * float(tr.get("opacity", 1.0))))
             typ = layer.get("type")
             blend_mode = str(layer.get("blendMode") or "normal")
+            raw_cr = layer.get("clipRect")
+            clip_rect = [float(v) * k for v in raw_cr[:4]] if isinstance(raw_cr, (list, tuple)) and len(raw_cr) >= 4 else None
             occ_mask = None
             if layer.get("occlusionMatteDir"):
                 mdir = _resolve_asset_path(self.root, sc["id"], layer["occlusionMatteDir"])
@@ -564,6 +637,57 @@ class SceneRenderer:
             def _apply_photo_fusion_fx(sp: Image.Image, src_path: str | None = None, allow_live_match: bool = False) -> Image.Image:
                 if sp is None:
                     return None
+                # Composable material stack + optional beat/time material morph
+                mat_stack = layer.get("materials")
+                mat_target = str(layer.get("materialTarget") or "").strip().lower()
+                swap_info = (trig_state.get("material_swaps") or {}).get(mat_target) if mat_target else None
+                morph_cfg = layer.get("materialMorph")
+                if mat_stack or swap_info or morph_cfg:
+                    l_seed = abs(hash(str(layer.get("id") or "layer"))) % 997
+                    base_mat = (
+                        self._material_plate(src_path, sp, mat_stack, t_ms=t_layer, seed=l_seed, beat_ctx=beat_ctx)
+                        if mat_stack
+                        else sp
+                    )
+                    if swap_info and swap_info.get("active"):
+                        alt_stack = swap_info.get("alt_materials") or [{"op": "photo"}]
+                        alt_mat = self._material_plate(
+                            f"{src_path}#alt" if src_path else None,
+                            sp,
+                            alt_stack,
+                            t_ms=t_layer,
+                            seed=l_seed + 5,
+                            beat_ctx=beat_ctx,
+                        )
+                        sp = apply_material_morph(
+                            base_mat,
+                            alt_mat,
+                            float(swap_info.get("progress", 1.0)),
+                            mode=str(swap_info.get("mode", "blend")),
+                            seed=l_seed,
+                        )
+                    elif isinstance(morph_cfg, dict) and morph_cfg.get("to_materials"):
+                        ms0 = float(morph_cfg.get("start_ms", layer.get("inMs") or 0.0))
+                        ms1 = float(morph_cfg.get("end_ms", sc.get("durationMs") or (ms0 + 1500.0)))
+                        u_m = 1.0 if ms1 <= ms0 else max(0.0, min(1.0, (t_layer - ms0) / (ms1 - ms0)))
+                        u_ease = u_m * u_m * (3.0 - 2.0 * u_m)
+                        alt_mat = self._material_plate(
+                            f"{src_path}#morph" if src_path else None,
+                            sp,
+                            morph_cfg["to_materials"],
+                            t_ms=t_layer,
+                            seed=l_seed + 11,
+                            beat_ctx=beat_ctx,
+                        )
+                        sp = apply_material_morph(
+                            base_mat,
+                            alt_mat,
+                            u_ease,
+                            mode=str(morph_cfg.get("mode", "torn_bleed")),
+                            seed=l_seed,
+                        )
+                    else:
+                        sp = base_mat
                 ps_cfg = layer.get("photoStyle")
                 if ps_cfg and not is_realism:
                     if isinstance(ps_cfg, (int, float)):
@@ -734,6 +858,46 @@ class SceneRenderer:
                     if occ_mask is not None:
                         ov = apply_occlusion_mask(ov, occ_mask)
                     canvas.alpha_composite(ov)
+            elif typ == "graphicBackdrop":
+                b_ctx_eff = dict(beat_ctx or {})
+                if trig_state.get("bg_color_step"):
+                    b_ctx_eff["beatIndex"] = int(trig_state["bg_color_step"])
+                ov = render_graphic_backdrop(
+                    W,
+                    H,
+                    mode=str(layer.get("mode", "sunburst")),
+                    colors=layer.get("colors"),
+                    t_ms=t_layer,
+                    speed=float(layer.get("speed", 1.0)),
+                    beat_ctx=b_ctx_eff,
+                    cycle_on_beat=bool(layer.get("cycleOnBeat", True)),
+                )
+                if layer.get("materials"):
+                    ov = apply_material_stack(ov, layer["materials"], t_ms=t_layer, beat_ctx=b_ctx_eff)
+                if abs(k - 1.0) > 0.01:
+                    ov = ov.resize(canvas.size, Image.Resampling.BILINEAR)
+                if opacity < 1.0:
+                    ov.putalpha(ov.getchannel("A").point(lambda v: int(v * opacity)))
+                canvas.alpha_composite(ov)
+            elif typ == "graphicFrame":
+                ov = draw_graphic_frame(W, H, layer, t_layer)
+                if abs(k - 1.0) > 0.01:
+                    ov = ov.resize(canvas.size, Image.Resampling.BILINEAR)
+                if opacity < 1.0:
+                    ov.putalpha(ov.getchannel("A").point(lambda v: int(v * opacity)))
+                canvas.alpha_composite(ov)
+            elif typ == "interludeCard":
+                ov = draw_interlude_card(W, H, layer, t_layer)
+                if abs(k - 1.0) > 0.01:
+                    ov = ov.resize(canvas.size, Image.Resampling.LANCZOS)
+                if opacity < 1.0:
+                    ov.putalpha(ov.getchannel("A").point(lambda v: int(v * opacity)))
+                if occ_mask is not None:
+                    ov = apply_occlusion_mask(ov, occ_mask)
+                if blend_mode != "normal":
+                    canvas = blend_rgba(canvas, ov, mode=blend_mode)
+                else:
+                    canvas.alpha_composite(ov)
             elif typ == "webOverlay" or (typ == "vectorOverlay" and str(layer.get("preset") or "").lower() == "web_overlay"):
                 dur_ms_sc = float(resolve_scene_take(sc).get("durationMs") or 5000.0)
                 in_ms_l = float(layer.get("inMs") or 0.0)
@@ -756,6 +920,8 @@ class SceneRenderer:
                     base_dirs=[os.path.join(self.root, "scenes", sc["id"]), self.root],
                     aspect=str(sc.get("aspect") or ""),
                     require_non_empty=False,
+                    beat_map=beat_map_ctx,
+                    timeline_offset_ms=shot_beat_offset_ms + in_ms_l,
                 )
                 if abs(k - 1.0) > 0.01:
                     ov = ov.resize(canvas.size, Image.Resampling.LANCZOS)
@@ -788,17 +954,23 @@ class SceneRenderer:
                 fp = _resolve_asset_path(self.root, sc["id"], layer.get("file", ""))
                 im = self._img(fp, spiderverse_filter=use_sv_filter)
                 if im is not None:
-                    if layer.get("fit") == "cover" and im.size != (W, H):
+                    fit_sz_raw = layer.get("fitSize")
+                    target_fit = (
+                        (max(2, int(round(fit_sz_raw[0]))), max(2, int(round(fit_sz_raw[1]))))
+                        if isinstance(fit_sz_raw, (list, tuple)) and len(fit_sz_raw) >= 2
+                        else (W, H)
+                    )
+                    if layer.get("fit") == "cover" and im.size != target_fit:
                         fc_raw = layer.get("fitCenter")
                         if isinstance(fc_raw, (list, tuple)) and len(fc_raw) >= 2:
                             fc = (max(0.0, min(1.0, float(fc_raw[0]))), max(0.0, min(1.0, float(fc_raw[1]))))
                         else:
                             fc = (0.5, 0.5)
-                        fit_key = (fp, bool(use_sv_filter), "cover", W, H, round(fc[0], 3), round(fc[1], 3))
+                        fit_key = (fp, bool(use_sv_filter), "cover", target_fit[0], target_fit[1], round(fc[0], 3), round(fc[1], 3))
                         if fit_key not in self._img_cache:
-                            self._img_cache[fit_key] = ImageOps.fit(im, (W, H), method=Image.Resampling.LANCZOS, centering=fc)
+                            self._img_cache[fit_key] = ImageOps.fit(im, target_fit, method=Image.Resampling.LANCZOS, centering=fc)
                         im = self._img_cache[fit_key]
-                        fp = f"{fp}#cover{W}x{H}_{fc[0]:.2f}_{fc[1]:.2f}"
+                        fp = f"{fp}#cover{target_fit[0]}x{target_fit[1]}_{fc[0]:.2f}_{fc[1]:.2f}"
                     dp_cfg = layer.get("depthParallax")
                     if dp_cfg and layer.get("depthMap") and use_camera:
                         dp_path = _resolve_asset_path(self.root, sc["id"], layer["depthMap"])
@@ -822,9 +994,9 @@ class SceneRenderer:
                         vis_h = int(im.size[1] * (1 - cb))
                         crop = _apply_photo_fusion_fx(im.crop((0, 0, im.size[0], vis_h)), src_path=None, allow_live_match=bool(layer.get("liveActionMatch")))
                         shift = _translate(0, -(im.size[1] - vis_h) / 2)
-                        _paste(canvas, crop, _mul(m, shift), opacity, pivot=pivot, occlusion_mask=occ_mask, blend_mode=blend_mode)
+                        _paste(canvas, crop, _mul(m, shift), opacity, pivot=pivot, occlusion_mask=occ_mask, blend_mode=blend_mode, clip_rect=clip_rect)
                     else:
-                        _paste(canvas, _apply_photo_fusion_fx(im, src_path=fp, allow_live_match=bool(layer.get("liveActionMatch"))), m, opacity, pivot=pivot, occlusion_mask=occ_mask, blend_mode=blend_mode)
+                        _paste(canvas, _apply_photo_fusion_fx(im, src_path=fp, allow_live_match=bool(layer.get("liveActionMatch"))), m, opacity, pivot=pivot, occlusion_mask=occ_mask, blend_mode=blend_mode, clip_rect=clip_rect)
             elif typ == "video":
                 fp = _resolve_asset_path(self.root, sc["id"], layer.get("file", ""))
                 vfps = int(layer.get("videoFps") or sc.get("fps") or 30)
@@ -939,13 +1111,25 @@ class SceneRenderer:
                 focal_y=float(cam.get("focalY", 0.5)),
             )
 
-        # Batched Metal GPU post-FX pass (paperTexture + cmykSplit + filmGrade preset/custom)
+        # Global composable material stack (e.g., vhs_pal, film_16mm, fisheye, xerox, halftone_mono)
+        glob_mats = fx.get("globalMaterials")
+        if glob_mats:
+            canvas = apply_material_stack(canvas, glob_mats, t_ms=float(t), seed=abs(hash(str(sc.get("id") or ""))) % 997, beat_ctx=beat_ctx)
+
+        # Short snare/accent graphic interlude flash overlay
+        if trig_state.get("interlude_flash"):
+            fl_ov = draw_interlude_card(W, H, trig_state["interlude_flash"], float(t))
+            if abs(k - 1.0) > 0.01:
+                fl_ov = fl_ov.resize(canvas.size, Image.Resampling.LANCZOS)
+            canvas.alpha_composite(fl_ov)
+
+        # Batched Metal GPU post-FX pass (paperTexture + cmykSplit + invertFlash + filmGrade preset/custom)
         pt = fx.get("paperTexture") if not is_realism else None
         fg_cfg = fx.get("filmGrade") if not is_realism else None
         fg_needs_cpu = _film_grade_requires_cpu(fg_cfg)
         gpu_handled = False
 
-        if gpu_accel and get_metal_info(self.root).get("metal") and (pt or cmyk_offset > 0 or (fg_cfg and not fg_needs_cpu)):
+        if gpu_accel and get_metal_info(self.root).get("metal") and (pt or cmyk_offset > 0 or invert_amount > 0.02 or (fg_cfg and not fg_needs_cpu)):
             paper_im = None
             paper_str = 0.0
             paper_mode = "multiply"
@@ -961,6 +1145,8 @@ class SceneRenderer:
                 gpu_params["paperMode"] = paper_mode
             if not is_realism and cmyk_offset > 0:
                 gpu_params["cmykOffset"] = max(3, int(round(cmyk_offset * k)))
+            if invert_amount > 0.02:
+                gpu_params["invertAmount"] = float(invert_amount)
             if not fg_needs_cpu:
                 if isinstance(fg_cfg, dict) and fg_cfg.get("enabled", True) is not False:
                     preset = str(fg_cfg.get("preset", "sunlit_comic")).lower()
@@ -997,7 +1183,13 @@ class SceneRenderer:
                 canvas = apply_paper_texture_overlay(canvas, paper_path=pt_file, strength=pt_str, mode=pt_mode)
             if not is_realism and cmyk_offset > 0:
                 canvas = apply_cmyk_split(canvas, offset_px=max(3, int(round(cmyk_offset * k))))
-            out_rgb = canvas.convert("RGB")
+            if invert_amount > 0.02:
+                inv_rgb = ImageOps.invert(canvas.convert("RGB"))
+                if invert_amount < 0.98:
+                    inv_rgb = Image.blend(canvas.convert("RGB"), inv_rgb, invert_amount)
+                out_rgb = inv_rgb
+            else:
+                out_rgb = canvas.convert("RGB")
             if fg_cfg:
                 out_rgb = apply_global_film_grade(out_rgb, t, fg_cfg)
             if post_grade_layers:

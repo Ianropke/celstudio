@@ -12,6 +12,8 @@ from typing import Any
 from PIL import Image, ImageOps
 
 from engine.blueprints import ASPECT_DIMS, IMG_EXTS, scout_media_folder
+from engine.direction import resolve_shot_plan, validate_direction
+from engine.layouts import compile_shot_layers
 from engine.neural_depth import estimate_depth_map
 from engine.preview import render_film_mp4
 from engine.studio_fabric import atomic_write_json, validate_fps
@@ -586,6 +588,233 @@ def build_reel_clips(
         "handlePostMs": post_ms,
         "clipCount": len(manifest_clips),
         "sceneIds": scene_ids,
+        "filmJsonPath": str(film_json),
+        "manifestPath": str(manifest_path),
+        "clips": manifest_clips,
+    }
+
+
+def build_music_video_clips(
+    root: str,
+    direction: dict[str, Any] | str | Path,
+    *,
+    beat_map_path: str | Path | None = None,
+    beat_map: dict[str, Any] | None = None,
+    media_paths: list[str] | None = None,
+    media_dir: str | None = None,
+    hero_resolved_map: dict[str, str] | None = None,
+    render_clips: bool = True,
+    out_dir: str | Path | None = None,
+    hw_accel: bool = True,
+    gpu_accel: bool = True,
+    workers: int | None = None,
+) -> dict[str, Any]:
+    """Compile a MusicVideoDirection (direction.json) + beat_map into multi-layer graphic shots + handle-padded MP4s."""
+    dir_doc = validate_direction(direction)
+    fid = _slug(dir_doc["film_id"])
+    aspect = dir_doc["aspect"]
+    fps_val = validate_fps(dir_doc["fps"], default=30)
+    W, H = ASPECT_DIMS[aspect]
+    pre_ms = max(0, int(dir_doc.get("handle_pre_ms", 250)))
+    post_ms = max(0, int(dir_doc.get("handle_post_ms", 500)))
+    if pre_ms + post_ms < 500:
+        post_ms = 500 - pre_ms
+
+    bmap: dict[str, Any] | None = beat_map
+    if bmap is None and beat_map_path is not None:
+        bp = Path(beat_map_path)
+        if not bp.is_absolute():
+            bp = Path(root) / bp
+        bmap = json.loads(bp.read_text(encoding="utf-8"))
+    if bmap is None:
+        raise ValueError("build_music_video_clips kræver enten beat_map eller beat_map_path.")
+
+    fallback_imgs: list[str] = []
+    if media_paths or media_dir:
+        fallback_imgs = _load_image_list(root, media_paths, media_dir)
+
+    shot_plan = resolve_shot_plan(dir_doc, bmap, fallback_images=fallback_imgs)
+    hero_map = dict(hero_resolved_map or {})
+    if dir_doc.get("hero_transforms") and not hero_map:
+        # Resolve hero images lazily via pluggable hero_transform if module is present
+        try:
+            from engine.hero_transform import resolve_hero_transforms
+            hres = resolve_hero_transforms(dir_doc["hero_transforms"], root=root, max_transforms=dir_doc["max_hero_transforms"])
+            hero_map = {item["id"]: item["outputPath"] for item in hres.get("results") or [] if item.get("outputPath")}
+        except ImportError:
+            pass
+
+    root_p = Path(root)
+    exports_dir = Path(out_dir) if out_dir else (root_p / "exports" / f"{fid}_clips")
+    if not exports_dir.is_absolute():
+        exports_dir = root_p / exports_dir
+    if render_clips:
+        exports_dir.mkdir(parents=True, exist_ok=True)
+
+    # Compact beat_map snapshot embedded in scene.json for beat-aware web overlays
+    compact_bmap = {
+        "bpm": bmap.get("bpm"),
+        "beats_sec": bmap.get("beats_sec") or [],
+        "downbeats_sec": bmap.get("downbeats_sec") or [],
+        "kick_hits_sec": bmap.get("kick_hits_sec") or [],
+        "snare_hits_sec": bmap.get("snare_hits_sec") or [],
+        "energy_curve": bmap.get("energy_curve") or [],
+        "band_energy_curve": bmap.get("band_energy_curve") or [],
+    }
+
+    film_clips: list[dict[str, Any]] = []
+    manifest_clips: list[dict[str, Any]] = []
+    scene_ids: list[str] = []
+
+    for spec in shot_plan:
+        idx = int(spec["index"])
+        sid = f"{fid}_mv{idx + 1:02d}"
+        sdir = root_p / "scenes" / sid
+        assets_dir = sdir / "assets"
+        assets_dir.mkdir(parents=True, exist_ok=True)
+
+        # Substitute resolved hero image if hero_ref is specified
+        spec_eff = copy.deepcopy(spec)
+        href = spec_eff.get("hero_ref")
+        if href and href in hero_map:
+            spec_eff["images"] = [hero_map[href]] + list(spec_eff.get("images") or [])[1:]
+
+        active_ms = int(spec_eff["active_duration_ms"])
+        total_ms = active_ms + pre_ms + post_ms
+        layers, fx = compile_shot_layers(
+            spec_eff,
+            W,
+            H,
+            total_ms,
+            assets_dir=assets_dir,
+            root=root,
+            beat_map=bmap,
+            handle_pre_ms=pre_ms,
+            handle_post_ms=post_ms,
+            fps=fps_val,
+        )
+
+        scene_doc: dict[str, Any] = {
+            "id": sid,
+            "name": f"{fid} · Shot {idx + 1:02d} ({spec_eff['act_id']} / {spec_eff['layout'].get('type', 'full')})",
+            "aspect": aspect,
+            "width": W,
+            "height": H,
+            "fps": fps_val,
+            "durationMs": total_ms,
+            "activeDurationMs": active_ms,
+            "handlePreMs": pre_ms,
+            "handlePostMs": post_ms,
+            "beatStartMs": round(float(spec_eff["beat_start_sec"]) * 1000.0, 2),
+            "beatContextMap": compact_bmap,
+            "styleMode": "classic",
+            "locked": False,
+            "fx": fx,
+            "camera": {"keyframes": [{"t": 0, "x": 0, "y": 0, "zoom": 1.0, "ease": "linear"}]},
+            "layers": layers,
+            "comments": [],
+        }
+        atomic_write_json(sdir / "scene.json", scene_doc)
+        scene_ids.append(sid)
+        film_clips.append({
+            "id": f"c_{idx + 1:02d}",
+            "sceneId": sid,
+            "durationMs": total_ms,
+            "transition": "cut",
+            "transitionMs": 0,
+        })
+
+        mp4_path: str | None = None
+        if render_clips:
+            target_mp4 = exports_dir / f"clip_{idx + 1:02d}.mp4"
+            film_stub = {
+                "id": fid,
+                "name": fid,
+                "aspect": aspect,
+                "width": W,
+                "height": H,
+                "fps": fps_val,
+                "clips": [film_clips[-1]],
+                "audio": {},
+                "sfxTracks": [],
+            }
+            render_film_mp4(
+                root,
+                film_stub,
+                str(target_mp4),
+                scene_id=sid,
+                hw_accel=hw_accel,
+                gpu_accel=gpu_accel,
+                workers=workers,
+                strip_audio=True,
+                fps=fps_val,
+            )
+            mp4_path = str(target_mp4.resolve())
+
+        manifest_clips.append({
+            "clip_index": idx,
+            "scene_id": sid,
+            "act_id": spec_eff["act_id"],
+            "layout_type": spec_eff["layout"].get("type", "full"),
+            "source_image": (spec_eff.get("images") or [None])[0],
+            "mp4_path": mp4_path,
+            "fps": fps_val,
+            "width": W,
+            "height": H,
+            "active_duration_ms": active_ms,
+            "handle_pre_ms": pre_ms,
+            "handle_post_ms": post_ms,
+            "total_duration_ms": total_ms,
+            "energy_tier": spec_eff["energy_tier"],
+            "beat_start_sec": spec_eff["beat_start_sec"],
+            "beat_end_sec": spec_eff["beat_end_sec"],
+            "cut_fx": spec_eff.get("cut_fx") or {},
+        })
+
+    dir_out = root_p / "films" / fid / "direction.json"
+    atomic_write_json(dir_out, dir_doc)
+    film_doc = {
+        "id": fid,
+        "name": dir_doc.get("title") or fid,
+        "aspect": aspect,
+        "width": W,
+        "height": H,
+        "fps": fps_val,
+        "directionPath": str(dir_out),
+        "clips": film_clips,
+        "audio": {},
+        "sfxTracks": [],
+    }
+    film_json = root_p / "films" / fid / "film.json"
+    atomic_write_json(film_json, film_doc)
+
+    manifest = {
+        "manifest_version": "1.0",
+        "manifest_schema_revision": "1.1",
+        "film_id": fid,
+        "aspect": aspect,
+        "width": W,
+        "height": H,
+        "fps": fps_val,
+        "direction_path": str(dir_out),
+        "handle_pre_ms": pre_ms,
+        "handle_post_ms": post_ms,
+        "clip_count": len(manifest_clips),
+        "clips": manifest_clips,
+    }
+    manifest_path = exports_dir / "cel_clips_manifest.json"
+    atomic_write_json(manifest_path, manifest)
+
+    return {
+        "ok": True,
+        "filmId": fid,
+        "aspect": aspect,
+        "width": W,
+        "height": H,
+        "fps": fps_val,
+        "clipCount": len(manifest_clips),
+        "sceneIds": scene_ids,
+        "directionPath": str(dir_out),
         "filmJsonPath": str(film_json),
         "manifestPath": str(manifest_path),
         "clips": manifest_clips,

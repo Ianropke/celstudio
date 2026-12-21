@@ -1,0 +1,447 @@
+"""Shared MusicVideoDirection contract (direction.json v1.0) & BeatContext evaluator.
+
+Pure Python stdlib (zero third-party dependencies). Mirrored byte-identically across
+CelStudio (engine/direction.py) and CutStudio (cutstudio/direction.py).
+"""
+
+from __future__ import annotations
+
+import bisect
+import copy
+import json
+from pathlib import Path
+from typing import Any
+
+DIRECTION_VERSION = "1.0"
+
+SUPPORTED_ASPECTS = {"9:16", "4:5", "1:1", "16:9"}
+
+SUPPORTED_LAYOUT_TYPES = {
+    "full",
+    "framed_4x3",
+    "split_2h",
+    "split_2v",
+    "split_3",
+    "grid_2x2",
+    "collage_zine",
+    "filmstrip",
+    "pip_stack",
+    "cutout_world",
+    "interlude_card",
+}
+
+SUPPORTED_MATERIAL_OPS = {
+    "photo",
+    "pencil_sketch",
+    "xerox",
+    "halftone_mono",
+    "duotone_accent",
+    "vhs_pal",
+    "film_16mm",
+    "fisheye",
+    "cutout_sticker",
+    "graphic_backdrop",
+    "watercolor",
+    "spiderverse",
+}
+
+SUPPORTED_TRIGGER_EVENTS = {"beat", "downbeat", "kick", "snare", "accent", "onset", "drop"}
+
+SUPPORTED_TRIGGER_FX = {
+    "scale_pop",
+    "rgb_shift",
+    "invert_flash",
+    "shake",
+    "material_swap",
+    "material_toggle",
+    "pip_push",
+    "bg_color_cycle",
+    "speed_lines",
+    "interlude_flash",
+}
+
+SUPPORTED_Z_BANDS = {"under_subject", "over_subject", "hud"}
+
+SUPPORTED_HERO_PROVIDERS = {"auto", "local", "flow", "gemini"}
+
+
+def _ensure_list_of_dicts(val: Any, field_name: str, errors: list[str]) -> list[dict[str, Any]]:
+    if val is None:
+        return []
+    if not isinstance(val, list):
+        errors.append(f"'{field_name}' skal være en liste.")
+        return []
+    out: list[dict[str, Any]] = []
+    for i, item in enumerate(val):
+        if not isinstance(item, dict):
+            errors.append(f"'{field_name}[{i}]' skal være et objekt.")
+        else:
+            out.append(item)
+    return out
+
+
+def _validate_material_stack(stack: Any, ctx_label: str, errors: list[str]) -> list[dict[str, Any]]:
+    items = _ensure_list_of_dicts(stack, ctx_label, errors)
+    out: list[dict[str, Any]] = []
+    for i, op_cfg in enumerate(items):
+        op = str(op_cfg.get("op") or "").strip().lower()
+        if not op:
+            errors.append(f"{ctx_label}[{i}] mangler feltet 'op'.")
+        elif op not in SUPPORTED_MATERIAL_OPS:
+            errors.append(f"{ctx_label}[{i}] har ukendt materiale-op '{op}'.")
+        else:
+            norm = copy.deepcopy(op_cfg)
+            norm["op"] = op
+            out.append(norm)
+    return out
+
+
+def _validate_triggers(triggers: Any, ctx_label: str, errors: list[str]) -> list[dict[str, Any]]:
+    items = _ensure_list_of_dicts(triggers, ctx_label, errors)
+    out: list[dict[str, Any]] = []
+    for i, trig in enumerate(items):
+        ev = str(trig.get("on") or "beat").strip().lower()
+        fx = str(trig.get("fx") or "").strip().lower()
+        if ev not in SUPPORTED_TRIGGER_EVENTS:
+            errors.append(f"{ctx_label}[{i}] har ukendt trigger-event '{ev}'.")
+        if fx not in SUPPORTED_TRIGGER_FX:
+            errors.append(f"{ctx_label}[{i}] har ukendt trigger-fx '{fx}'.")
+        norm = copy.deepcopy(trig)
+        norm["on"] = ev
+        norm["fx"] = fx
+        if "alt_materials" in norm and norm["alt_materials"] is not None:
+            norm["alt_materials"] = _validate_material_stack(norm["alt_materials"], f"{ctx_label}[{i}].alt_materials", errors)
+        out.append(norm)
+    return out
+
+
+def validate_direction(direction_or_path: dict[str, Any] | str | Path) -> dict[str, Any]:
+    """Load, normalize, and validate a MusicVideoDirection (direction.json v1.0) document."""
+    if isinstance(direction_or_path, (str, Path)):
+        p = Path(direction_or_path)
+        if not p.exists():
+            raise FileNotFoundError(f"direction.json ikke fundet: {p}")
+        raw = json.loads(p.read_text(encoding="utf-8"))
+    elif isinstance(direction_or_path, dict):
+        raw = copy.deepcopy(direction_or_path)
+    else:
+        raise TypeError("direction skal være en dict eller filsti.")
+
+    errors: list[str] = []
+    version = str(raw.get("direction_version") or DIRECTION_VERSION)
+    if version != DIRECTION_VERSION:
+        errors.append(f"Ikke-understøttet direction_version '{version}' (forventet '{DIRECTION_VERSION}').")
+
+    aspect = str(raw.get("aspect") or "9:16")
+    if aspect not in SUPPORTED_ASPECTS:
+        errors.append(f"Ukendt aspect '{aspect}' (brug en af {sorted(SUPPORTED_ASPECTS)}).")
+
+    fps = int(raw.get("fps") or 30)
+    if fps not in (24, 25, 30):
+        errors.append(f"Ugyldig fps={fps} (brug 24, 25 eller 30).")
+
+    max_hero = int(raw.get("max_hero_transforms", 6))
+    if max_hero < 0 or max_hero > 32:
+        errors.append("max_hero_transforms skal ligge i intervallet 0..32.")
+
+    hero_transforms: list[dict[str, Any]] = []
+    seen_hero_ids: set[str] = set()
+    for i, h in enumerate(_ensure_list_of_dicts(raw.get("hero_transforms"), "hero_transforms", errors)):
+        hid = str(h.get("id") or f"hero_{i + 1:02d}").strip()
+        if hid in seen_hero_ids:
+            errors.append(f"Duplikeret hero_transforms id '{hid}'.")
+        seen_hero_ids.add(hid)
+        prov = str(h.get("provider") or "auto").strip().lower()
+        if prov not in SUPPORTED_HERO_PROVIDERS:
+            errors.append(f"hero_transforms[{i}] har ukendt provider '{prov}'.")
+        if not h.get("source_image"):
+            errors.append(f"hero_transforms[{i}] mangler 'source_image'.")
+        norm_h = copy.deepcopy(h)
+        norm_h["id"] = hid
+        norm_h["provider"] = prov
+        norm_h.setdefault("preserve_subject", True)
+        norm_h.setdefault("fallback", "local")
+        hero_transforms.append(norm_h)
+
+    if len(hero_transforms) > max_hero:
+        errors.append(
+            f"hero_transforms ({len(hero_transforms)}) overstiger max_hero_transforms ({max_hero})."
+        )
+
+    acts: list[dict[str, Any]] = []
+    act_ids: set[str] = set()
+    for i, act in enumerate(_ensure_list_of_dicts(raw.get("acts"), "acts", errors)):
+        aid = str(act.get("id") or f"act_{i + 1:02d}").strip()
+        if aid in act_ids:
+            errors.append(f"Duplikeret act id '{aid}'.")
+        act_ids.add(aid)
+        norm_a = copy.deepcopy(act)
+        norm_a["id"] = aid
+        if isinstance(norm_a.get("layout_defaults"), dict):
+            lt = str(norm_a["layout_defaults"].get("type") or "full").strip().lower()
+            if lt not in SUPPORTED_LAYOUT_TYPES:
+                errors.append(f"acts[{i}].layout_defaults.type ukendt: '{lt}'.")
+            norm_a["layout_defaults"]["type"] = lt
+        for mkey in ("fg_materials", "bg_materials", "global_materials"):
+            if norm_a.get(mkey) is not None:
+                norm_a[mkey] = _validate_material_stack(norm_a[mkey], f"acts[{i}].{mkey}", errors)
+        if norm_a.get("beat_triggers") is not None:
+            norm_a["beat_triggers"] = _validate_triggers(norm_a["beat_triggers"], f"acts[{i}].beat_triggers", errors)
+        if norm_a.get("stepped_fps") is not None:
+            sf = float(norm_a["stepped_fps"])
+            if sf <= 0 or sf > fps:
+                errors.append(f"acts[{i}].stepped_fps ({sf}) skal være i (0, {fps}].")
+        acts.append(norm_a)
+
+    shots: list[dict[str, Any]] = []
+    for i, sh in enumerate(_ensure_list_of_dicts(raw.get("shots"), "shots", errors)):
+        norm_s = copy.deepcopy(sh)
+        if norm_s.get("act_id") and act_ids and str(norm_s["act_id"]) not in act_ids:
+            errors.append(f"shots[{i}] refererer til ukendt act_id '{norm_s['act_id']}'.")
+        if norm_s.get("hero_ref") and str(norm_s["hero_ref"]) not in seen_hero_ids:
+            errors.append(f"shots[{i}] refererer til ukendt hero_ref '{norm_s['hero_ref']}'.")
+        if isinstance(norm_s.get("layout"), dict):
+            lt = str(norm_s["layout"].get("type") or "full").strip().lower()
+            if lt not in SUPPORTED_LAYOUT_TYPES:
+                errors.append(f"shots[{i}].layout.type ukendt: '{lt}'.")
+            norm_s["layout"]["type"] = lt
+        for mkey in ("fg_materials", "bg_materials", "global_materials"):
+            if norm_s.get(mkey) is not None:
+                norm_s[mkey] = _validate_material_stack(norm_s[mkey], f"shots[{i}].{mkey}", errors)
+        if norm_s.get("beat_triggers") is not None:
+            norm_s["beat_triggers"] = _validate_triggers(norm_s["beat_triggers"], f"shots[{i}].beat_triggers", errors)
+        for ti, tcfg in enumerate(_ensure_list_of_dicts(norm_s.get("typography"), f"shots[{i}].typography", errors)):
+            zb = str(tcfg.get("z_band") or "over_subject").strip().lower()
+            if zb not in SUPPORTED_Z_BANDS:
+                errors.append(f"shots[{i}].typography[{ti}].z_band ukendt: '{zb}'.")
+            tcfg["z_band"] = zb
+        if norm_s.get("stepped_fps") is not None:
+            sf = float(norm_s["stepped_fps"])
+            if sf <= 0 or sf > fps:
+                errors.append(f"shots[{i}].stepped_fps ({sf}) skal være i (0, {fps}].")
+        shots.append(norm_s)
+
+    if errors:
+        raise ValueError("Ugyldig MusicVideoDirection:\n - " + "\n - ".join(errors))
+
+    return {
+        "direction_version": DIRECTION_VERSION,
+        "film_id": str(raw.get("film_id") or "music_video").strip(),
+        "title": str(raw.get("title") or "").strip(),
+        "aspect": aspect,
+        "fps": fps,
+        "handle_pre_ms": max(0, int(raw.get("handle_pre_ms", 250))),
+        "handle_post_ms": max(0, int(raw.get("handle_post_ms", 500))),
+        "max_hero_transforms": max_hero,
+        "hero_transforms": hero_transforms,
+        "acts": acts,
+        "shots": shots,
+        "global_overlays": _ensure_list_of_dicts(raw.get("global_overlays"), "global_overlays", []),
+    }
+
+
+def _match_act_for_segment(
+    acts: list[dict[str, Any]],
+    seg_idx: int,
+    section_idx: int,
+    section_label: str,
+    energy_tier: str,
+) -> dict[str, Any] | None:
+    for act in acts:
+        sr = act.get("segment_range")
+        if isinstance(sr, (list, tuple)) and len(sr) == 2:
+            if int(sr[0]) <= seg_idx <= int(sr[1]):
+                return act
+        sec_r = act.get("section_range")
+        if isinstance(sec_r, (list, tuple)) and len(sec_r) == 2:
+            if int(sec_r[0]) <= section_idx <= int(sec_r[1]):
+                return act
+        lbls = act.get("section_labels")
+        if isinstance(lbls, list) and section_label in lbls:
+            return act
+        tiers = act.get("energy_tiers")
+        if isinstance(tiers, list) and energy_tier in tiers:
+            return act
+    return acts[0] if acts else None
+
+
+def resolve_shot_plan(
+    direction: dict[str, Any],
+    beat_map: dict[str, Any],
+    fallback_images: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Merge beat_map.segments + acts defaults + explicit shot overrides into concrete shot specs."""
+    d = validate_direction(direction)
+    acts = d["acts"]
+    acts_by_id = {a["id"]: a for a in acts}
+    shots_by_idx = {
+        int(sh["segment_index"]): sh
+        for sh in d["shots"]
+        if sh.get("segment_index") is not None
+    }
+    sections = list(beat_map.get("sections") or [])
+    bsegs = list(beat_map.get("segments") or [])
+    imgs = list(fallback_images or [])
+
+    def _section_index_at(t_sec: float) -> int:
+        for si, sec in enumerate(sections):
+            if float(sec.get("start_sec", 0.0)) - 0.05 <= t_sec < float(sec.get("end_sec", 0.0)):
+                return si
+        return max(0, len(sections) - 1)
+
+    resolved: list[dict[str, Any]] = []
+    for idx, bseg in enumerate(bsegs):
+        s0 = float(bseg.get("start_sec", 0.0))
+        s1 = float(bseg.get("end_sec", s0 + 2.0))
+        dur_ms = max(300, int(round(max(0.3, s1 - s0) * 1000.0)))
+        tier = str(bseg.get("energy_tier") or "rising")
+        sec_lbl = str(bseg.get("section_label") or "buildup")
+        sec_idx = _section_index_at(s0)
+
+        explicit = shots_by_idx.get(idx) or (d["shots"][idx] if idx < len(d["shots"]) and d["shots"][idx].get("segment_index") is None else {})
+        act = (
+            acts_by_id.get(str(explicit["act_id"]))
+            if explicit.get("act_id")
+            else _match_act_for_segment(acts, idx, sec_idx, sec_lbl, tier)
+        ) or {}
+
+        layout = copy.deepcopy(act.get("layout_defaults") or {"type": "full"})
+        if isinstance(explicit.get("layout"), dict):
+            layout.update(copy.deepcopy(explicit["layout"]))
+
+        fg_mats = copy.deepcopy(explicit.get("fg_materials") if explicit.get("fg_materials") is not None else (act.get("fg_materials") or []))
+        bg_mats = copy.deepcopy(explicit.get("bg_materials") if explicit.get("bg_materials") is not None else (act.get("bg_materials") or []))
+        glob_mats = copy.deepcopy(explicit.get("global_materials") if explicit.get("global_materials") is not None else (act.get("global_materials") or []))
+        triggers = copy.deepcopy(explicit.get("beat_triggers") if explicit.get("beat_triggers") is not None else (act.get("beat_triggers") or []))
+        typography = copy.deepcopy(explicit.get("typography") if explicit.get("typography") is not None else (act.get("typography_defaults") or []))
+
+        cut_fx = copy.deepcopy(act.get("cut_fx_defaults") or {})
+        if isinstance(explicit.get("cut_fx"), dict):
+            cut_fx.update(copy.deepcopy(explicit["cut_fx"]))
+
+        shot_imgs = list(explicit.get("images") or [])
+        if not shot_imgs and explicit.get("source_image"):
+            shot_imgs = [str(explicit["source_image"])]
+        if not shot_imgs and imgs:
+            shot_imgs = [imgs[idx % len(imgs)]]
+
+        stepped_fps = explicit.get("stepped_fps") if explicit.get("stepped_fps") is not None else act.get("stepped_fps")
+        film_grade = copy.deepcopy(explicit.get("film_grade") if explicit.get("film_grade") is not None else act.get("film_grade"))
+        material_morph = copy.deepcopy(explicit.get("material_morph") if explicit.get("material_morph") is not None else act.get("material_morph"))
+
+        resolved.append({
+            "index": idx,
+            "act_id": act.get("id") or "default",
+            "section_index": sec_idx,
+            "section_label": sec_lbl,
+            "energy_tier": tier,
+            "beat_start_sec": round(s0, 4),
+            "beat_end_sec": round(s1, 4),
+            "active_duration_ms": dur_ms,
+            "images": shot_imgs,
+            "hero_ref": explicit.get("hero_ref"),
+            "layout": layout,
+            "stepped_fps": stepped_fps,
+            "fg_materials": fg_mats,
+            "bg_materials": bg_mats,
+            "global_materials": glob_mats,
+            "material_morph": material_morph,
+            "film_grade": film_grade,
+            "beat_triggers": triggers,
+            "typography": typography,
+            "motion": copy.deepcopy(explicit.get("motion") or act.get("motion_defaults") or {}),
+            "cut_fx": cut_fx,
+            "interlude": copy.deepcopy(explicit.get("interlude")),
+            "enable_depth": explicit.get("enable_depth") if explicit.get("enable_depth") is not None else act.get("enable_depth"),
+            "needs_subject_planes": bool(
+                fg_mats
+                or bg_mats
+                or layout.get("breakout")
+                or layout.get("type") == "cutout_world"
+                or any(str(t.get("z_band") or "") == "under_subject" for t in typography)
+                or any(str(tr.get("target") or "") in ("fg", "bg") for tr in triggers)
+            ),
+        })
+
+    return resolved
+
+
+def _since_last_ms(events_sec: list[float], t_sec: float) -> float | None:
+    if not events_sec:
+        return None
+    pos = bisect.bisect_right(events_sec, t_sec + 1e-6) - 1
+    if pos < 0:
+        return None
+    return round(max(0.0, (t_sec - float(events_sec[pos])) * 1000.0), 2)
+
+
+def evaluate_beat_context(beat_map: dict[str, Any] | None, t_sec: float, hit_window_ms: float = 65.0) -> dict[str, Any]:
+    """Evaluate deterministic beat, kick, snare, phase & 3-band energy context at `t_sec`."""
+    t = max(0.0, float(t_sec))
+    if not isinstance(beat_map, dict):
+        return {
+            "bpm": 120.0,
+            "beatIndex": -1,
+            "beatPhase": 0.0,
+            "sinceLastBeatMs": None,
+            "sinceLastKickMs": None,
+            "sinceLastSnareMs": None,
+            "isBeatHit": False,
+            "isKickHit": False,
+            "isSnareHit": False,
+            "energy": 0.5,
+            "bands": {"low": 0.5, "mid": 0.5, "high": 0.5},
+        }
+
+    bpm = float(beat_map.get("bpm") or 120.0)
+    beat_period = 60.0 / max(30.0, bpm)
+    beats = [float(x) for x in (beat_map.get("beats_sec") or [])]
+    kicks = [float(x) for x in (beat_map.get("kick_hits_sec") or [])]
+    snares = [float(x) for x in (beat_map.get("snare_hits_sec") or [])]
+
+    beat_idx = bisect.bisect_right(beats, t + 1e-6) - 1 if beats else -1
+    if beat_idx >= 0 and beats:
+        b0 = beats[beat_idx]
+        b1 = beats[beat_idx + 1] if beat_idx + 1 < len(beats) else (b0 + beat_period)
+        span = max(0.05, b1 - b0)
+        beat_phase = max(0.0, min(1.0, (t - b0) / span))
+        since_beat_ms: float | None = round(max(0.0, (t - b0) * 1000.0), 2)
+    else:
+        beat_phase = (t % beat_period) / beat_period
+        since_beat_ms = None
+
+    since_kick_ms = _since_last_ms(kicks, t)
+    since_snare_ms = _since_last_ms(snares, t)
+
+    # Energy lookup
+    energy = 0.5
+    ec = beat_map.get("energy_curve") or []
+    if ec:
+        ec_times = [float(c.get("time_sec", 0.0)) for c in ec]
+        epos = max(0, bisect.bisect_right(ec_times, t + 1e-6) - 1)
+        energy = float(ec[epos].get("energy", 0.5))
+
+    bands = {"low": energy, "mid": energy, "high": energy}
+    bc = beat_map.get("band_energy_curve") or []
+    if bc:
+        bc_times = [float(c.get("time_sec", 0.0)) for c in bc]
+        bpos = max(0, bisect.bisect_right(bc_times, t + 1e-6) - 1)
+        bands = {
+            "low": round(float(bc[bpos].get("low", energy)), 3),
+            "mid": round(float(bc[bpos].get("mid", energy)), 3),
+            "high": round(float(bc[bpos].get("high", energy)), 3),
+        }
+
+    return {
+        "bpm": round(bpm, 2),
+        "beatIndex": int(beat_idx),
+        "beatPhase": round(float(beat_phase), 4),
+        "sinceLastBeatMs": since_beat_ms,
+        "sinceLastKickMs": since_kick_ms,
+        "sinceLastSnareMs": since_snare_ms,
+        "isBeatHit": (since_beat_ms is not None and since_beat_ms <= hit_window_ms),
+        "isKickHit": (since_kick_ms is not None and since_kick_ms <= hit_window_ms),
+        "isSnareHit": (since_snare_ms is not None and since_snare_ms <= hit_window_ms),
+        "energy": round(float(energy), 3),
+        "bands": bands,
+    }

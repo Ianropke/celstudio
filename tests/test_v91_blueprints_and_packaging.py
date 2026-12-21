@@ -134,7 +134,7 @@ def test_mcp_v91_blueprints():
             assert init_res["result"]["serverInfo"]["version"] == "10.3.0"
             tools_res = mcp_server.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
             tools = {t["name"]: t for t in tools_res["result"]["tools"]}
-            assert len(tools) == 58, f"Expected 58 MCP tools, got {len(tools)}"
+            assert len(tools) == 60, f"Expected 60 MCP tools, got {len(tools)}"
             assert "list_film_blueprints" in tools and "build_film_from_blueprint" in tools
 
             b_res = mcp_server.handle_request({

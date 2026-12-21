@@ -307,7 +307,7 @@ def _compute_spectral_onset_and_bands(
     if samples.size < n_fft:
         z = np.zeros(1, dtype=np.float32)
         return {
-            "onset_env": z, "raw_flux": z, "low_flux": z,
+            "onset_env": z, "raw_flux": z, "low_flux": z, "mid_high_flux": z,
             "rms": z, "low_env": z, "mid_env": z, "high_env": z,
             "frame_ms": frame_ms,
         }
@@ -343,11 +343,62 @@ def _compute_spectral_onset_and_bands(
     lf_ref = float(np.percentile(low_flux_raw, 98)) if low_flux_raw.size else 1.0
     low_flux = np.clip(low_flux_raw / max(lf_ref, 1e-6), 0.0, 2.0).astype(np.float32)
 
+    mh_env = (0.55 * mid_env + 0.45 * high_env).astype(np.float32)
+    mh_log = np.log1p(5.0 * mh_env)
+    mh_flux_raw = np.maximum(0.0, np.diff(mh_log, prepend=mh_log[:1])).astype(np.float32)
+    mhf_ref = float(np.percentile(mh_flux_raw, 98)) if mh_flux_raw.size else 1.0
+    mid_high_flux = np.clip(mh_flux_raw / max(mhf_ref, 1e-6), 0.0, 2.0).astype(np.float32)
+
     return {
-        "onset_env": onset_env, "raw_flux": raw_flux, "low_flux": low_flux,
+        "onset_env": onset_env, "raw_flux": raw_flux, "low_flux": low_flux, "mid_high_flux": mid_high_flux,
         "rms": rms, "low_env": low_env, "mid_env": mid_env, "high_env": high_env,
         "frame_ms": frame_ms,
     }
+
+
+def _detect_kick_snare_hits(spec: dict, analyzed_ms: int) -> tuple[list[float], list[float]]:
+    """Detect low-band (kick/808) and mid-high-band (snare/clap) transient hits in pure NumPy."""
+    frame_ms = float(spec.get("frame_ms") or 11.61)
+    low_flux = spec["low_flux"]
+    mh_flux = spec.get("mid_high_flux")
+    low_env = spec["low_env"]
+    mid_env = spec["mid_env"]
+    high_env = spec["high_env"]
+    n = int(low_flux.size)
+    if n < 3 or mh_flux is None or analyzed_ms < 200:
+        return [], []
+
+    min_sep = max(1, int(round(160.0 / max(1.0, frame_ms))))
+    total_env = np.maximum(1e-6, low_env + mid_env + high_env)
+    low_share = low_env / total_env
+    mh_share = (mid_env + high_env) / total_env
+
+    def _pick(flux: np.ndarray, share: np.ndarray, other_flux: np.ndarray, share_min: float, ratio_min: float) -> list[float]:
+        med = float(np.median(flux))
+        mad = float(np.median(np.abs(flux - med)))
+        thresh = max(0.32, med + 2.0 * mad)
+        peaks: list[tuple[int, float]] = []
+        for i in range(1, n - 1):
+            v = float(flux[i])
+            if v < thresh or v < float(flux[i - 1]) or v < float(flux[i + 1]):
+                continue
+            lo = max(0, i - 1)
+            hi = min(n, i + 2)
+            local_share = float(np.max(share[lo:hi]))
+            other_local = float(np.max(other_flux[lo:hi]))
+            if local_share < share_min:
+                continue
+            if other_local > 0.15 and v < other_local * ratio_min:
+                continue
+            if not peaks or (i - peaks[-1][0]) >= min_sep:
+                peaks.append((i, v))
+            elif v > peaks[-1][1]:
+                peaks[-1] = (i, v)
+        return [round((i * frame_ms) / 1000.0, 3) for i, _ in peaks if (i * frame_ms) <= analyzed_ms]
+
+    kicks = _pick(low_flux, low_share, mh_flux, share_min=0.45, ratio_min=0.80)
+    snares = _pick(mh_flux, mh_share, low_flux, share_min=0.42, ratio_min=0.75)
+    return kicks, snares
 
 
 def _detect_musical_anchor(
@@ -651,10 +702,17 @@ def build_beat_map(
 
     rms = spec["rms"]
     onset_env = spec["onset_env"]
+    low_env = spec["low_env"]
+    mid_env = spec["mid_env"]
+    high_env = spec["high_env"]
     frame_sec = spec["frame_ms"] / 1000.0
+    kick_hits_sec, snare_hits_sec = _detect_kick_snare_hits(spec, analyzed_ms)
 
     raw_b_rms: list[float] = []
     raw_b_flux: list[float] = []
+    raw_b_low: list[float] = []
+    raw_b_mid: list[float] = []
+    raw_b_high: list[float] = []
     b_bounds = beats_sec if beats_sec else list(np.arange(0.0, excerpt_dur, 0.5))
     for i, bt in enumerate(b_bounds):
         nxt = b_bounds[i + 1] if i + 1 < len(b_bounds) else excerpt_dur
@@ -662,15 +720,28 @@ def build_beat_map(
         i1 = int(np.clip(round(nxt / frame_sec), i0 + 1, rms.size))
         raw_b_rms.append(float(np.sqrt(np.mean(rms[i0:i1] ** 2) + 1e-12)))
         raw_b_flux.append(float(np.mean(onset_env[i0:i1])))
+        raw_b_low.append(float(np.mean(low_env[i0:i1])))
+        raw_b_mid.append(float(np.mean(mid_env[i0:i1])))
+        raw_b_high.append(float(np.mean(high_env[i0:i1])))
 
     p95_rms = max(1e-6, float(np.percentile(raw_b_rms, 95)) if raw_b_rms else 1.0)
     p95_flux = max(1e-6, float(np.percentile(raw_b_flux, 95)) if raw_b_flux else 1.0)
+    p95_low = max(1e-6, float(np.percentile(raw_b_low, 95)) if raw_b_low else 1.0)
+    p95_mid = max(1e-6, float(np.percentile(raw_b_mid, 95)) if raw_b_mid else 1.0)
+    p95_high = max(1e-6, float(np.percentile(raw_b_high, 95)) if raw_b_high else 1.0)
     energy_curve: list[dict] = []
-    for bt, r_val, f_val in zip(b_bounds, raw_b_rms, raw_b_flux):
+    band_energy_curve: list[dict] = []
+    for bt, r_val, f_val, lv, mv, hv in zip(b_bounds, raw_b_rms, raw_b_flux, raw_b_low, raw_b_mid, raw_b_high):
         nr = min(1.0, r_val / p95_rms)
         nf = min(1.0, f_val / p95_flux)
         e_val = round(min(1.0, 0.65 * nr + 0.35 * nf), 3)
         energy_curve.append({"time_sec": round(float(bt), 3), "energy": e_val, "rms": round(nr, 3), "flux": round(nf, 3)})
+        band_energy_curve.append({
+            "time_sec": round(float(bt), 3),
+            "low": round(min(1.0, lv / p95_low), 3),
+            "mid": round(min(1.0, mv / p95_mid), 3),
+            "high": round(min(1.0, hv / p95_high), 3),
+        })
 
     bar_starts = list(downbeats_sec) if len(downbeats_sec) >= 2 else [float(x) for x in np.arange(0.0, max(1.0, excerpt_dur), 2.0)]
     if bar_starts[0] > 0.35:
@@ -920,6 +991,7 @@ def build_beat_map(
 
     beat_map = {
         "beat_map_version": "1.0",
+        "beat_map_schema_revision": "1.1",
         "source_audio_path": str(ap.resolve()),
         "excerpt_audio_path": str(Path(export_excerpt_path).resolve()) if export_excerpt_path else None,
         "fps": int(fps),
@@ -931,7 +1003,10 @@ def build_beat_map(
         "downbeats_sec": downbeats_sec,
         "onsets_sec": onsets_sec,
         "accents_sec": accents_sec,
+        "kick_hits_sec": kick_hits_sec,
+        "snare_hits_sec": snare_hits_sec,
         "energy_curve": energy_curve,
+        "band_energy_curve": band_energy_curve,
         "sections": sections,
         "cut_points": cut_points,
         "segments": segments,

@@ -34,7 +34,8 @@ from engine.analysis import apply_timing_preset, compute_gap_scores
 from engine.audio_mix import configure_film_audio_ducking
 from engine.beats import analyze_music_sections, build_beat_map
 from engine.blueprints import build_film_from_blueprint, list_blueprints
-from engine.reel_clips import THEME_PRESETS, build_reel_clips
+from engine.hero_transform import resolve_hero_transforms, transform_hero_image
+from engine.reel_clips import THEME_PRESETS, build_music_video_clips, build_reel_clips
 from engine.song_resolver import parse_timecode_or_sec, resolve_song_guide
 from engine.bridge import complete_bridge_span, ingest_bridge_span
 from engine.comic_book import (
@@ -1253,6 +1254,44 @@ def tool_build_reel_clips(args: dict) -> dict:
     ))
 
 
+def tool_build_music_video_clips(args: dict) -> dict:
+    direction = args.get("direction") if args.get("direction") is not None else args.get("directionPath")
+    if direction is None:
+        raise ValueError("Angiv enten 'direction' (objekt) eller 'directionPath' (filsti).")
+    return _text_res(build_music_video_clips(
+        ROOT,
+        direction=direction,
+        beat_map_path=args.get("beatMapPath"),
+        beat_map=args.get("beatMap"),
+        media_paths=args.get("mediaPaths"),
+        media_dir=args.get("mediaDir"),
+        hero_resolved_map=args.get("heroResolvedMap"),
+        render_clips=bool(args.get("renderClips", True)),
+        out_dir=args.get("outDir"),
+        hw_accel=bool(args.get("hwAccel", True)),
+        gpu_accel=bool(args.get("gpuAccel", True)),
+        workers=args.get("workers"),
+    ))
+
+
+def tool_transform_hero_images(args: dict) -> dict:
+    if args.get("specs") is not None:
+        return _text_res(resolve_hero_transforms(
+            args["specs"],
+            root=ROOT,
+            max_transforms=int(args.get("maxTransforms", 6)),
+        ))
+    return _text_res(transform_hero_image(
+        args["sourceImage"],
+        str(args.get("prompt") or ""),
+        root=ROOT,
+        provider=str(args.get("provider") or "auto"),
+        preserve_subject=bool(args.get("preserveSubject", True)),
+        params=args.get("params") if isinstance(args.get("params"), dict) else None,
+        allow_fallback=bool(args.get("allowFallback", True)),
+    ))
+
+
 def tool_list_open_feedback_pins(args: dict) -> dict:
     return _text_res(list_open_feedback_pins(
         Path(ROOT),
@@ -1959,6 +1998,21 @@ TOOLS = [
          "enableNeuralDepth": {"type": "boolean"}, "renderClips": {"type": "boolean"},
          "outDir": {"type": "string"}, "hwAccel": {"type": "boolean"},
          "gpuAccel": {"type": "boolean"}, "workers": {"type": "integer"}}}, tool_build_reel_clips),
+    ("build_music_video_clips", "Kompilér en struktureret MusicVideoDirection (direction.json) + beat_map til multi-lag grafiske musikvideo-scener og handle-paddede MP4-klip (layouts, FG/BG-materialer, breakout, behind-subject typografi og beat-triggers).",
+     {"type": "object", "properties": {
+         "direction": {"type": "object"}, "directionPath": {"type": "string"},
+         "beatMapPath": {"type": "string"}, "beatMap": {"type": "object"},
+         "mediaPaths": {"type": "array", "items": {"type": "string"}}, "mediaDir": {"type": "string"},
+         "heroResolvedMap": {"type": "object"}, "renderClips": {"type": "boolean"},
+         "outDir": {"type": "string"}, "hwAccel": {"type": "boolean"},
+         "gpuAccel": {"type": "boolean"}, "workers": {"type": "integer"}}}, tool_build_music_video_clips),
+    ("transform_hero_images", "Pluggable indholds-, miljø-, lys- og stilændring af udvalgte hero-billeder med SHA-256 cache, budgetloft og lokal 0-kr fallback (providers: auto, local, flow, gemini).",
+     {"type": "object", "properties": {
+         "specs": {"type": "array"}, "maxTransforms": {"type": "integer"},
+         "sourceImage": {"type": "string"}, "prompt": {"type": "string"},
+         "provider": {"type": "string", "enum": ["auto", "local", "flow", "gemini"]},
+         "preserveSubject": {"type": "boolean"}, "params": {"type": "object"},
+         "allowFallback": {"type": "boolean"}}}, tool_transform_hero_images),
     ("list_open_feedback_pins", "List alle åbne (eller alle) fastgjorte brugerkommentarer/feedback-pins på tværs af scener.",
      {"type": "object", "properties": {
          "filmId": {"type": "string"}, "includeResolved": {"type": "boolean"}}}, tool_list_open_feedback_pins),
