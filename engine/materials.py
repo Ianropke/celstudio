@@ -26,7 +26,9 @@ _FISHEYE_GRID_CACHE: dict[tuple[int, int, float], tuple[np.ndarray, np.ndarray]]
 _HATCH_CACHE: dict[tuple[int, int, int], tuple[np.ndarray, np.ndarray]] = {}
 _HALFTONE_DIST_CACHE: dict[tuple[int, int, int, float], np.ndarray] = {}
 
-TIME_VARYING_OPS = {"vhs_pal", "film_16mm", "graphic_backdrop"}
+TIME_VARYING_OPS = {"vhs_pal", "film_16mm", "graphic_backdrop", "digital_glitch", "night_vision_ir"}
+
+_THERMAL_LUT_CACHE: dict[str, np.ndarray] = {}
 
 
 def _parse_hex_rgb(val: Any, default: tuple[int, int, int] = (20, 20, 24)) -> tuple[int, int, int]:
@@ -615,6 +617,339 @@ def render_graphic_backdrop(
     return Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), mode="RGB").convert("RGBA")
 
 
+def apply_silhouette(
+    im: Image.Image,
+    *,
+    color: Any = "#000000",
+    alpha_threshold: float = 0.15,
+    luma_threshold: float = 0.55,
+    edge_glow_px: int = 0,
+    edge_glow_color: Any = "#FFFFFF",
+) -> Image.Image:
+    """Convert a cutout (or opaque photo via luma threshold) into a razor-sharp graphic silhouette."""
+    rgba = im.convert("RGBA")
+    w, h = rgba.size
+    col = _parse_hex_rgb(color, (0, 0, 0))
+    alpha = rgba.getchannel("A")
+    ext = alpha.getextrema()
+
+    if ext and ext[0] < 245:
+        # Cutout layer: crisp solid fill preserving anti-aliased alpha silhouette
+        a_arr = np.asarray(alpha, dtype=np.float32) / 255.0
+        th = max(0.02, min(0.85, float(alpha_threshold)))
+        crisp_a = np.clip((a_arr - th) / max(0.08, 0.30 - th * 0.2), 0.0, 1.0)
+        sil_a = Image.fromarray(np.clip(crisp_a * 255.0, 0, 255).astype(np.uint8), mode="L")
+    else:
+        # Opaque fallback: dark-subject silhouette from luminance threshold
+        lum = np.asarray(rgba.convert("L"), dtype=np.float32) / 255.0
+        mask_f = np.clip((float(luma_threshold) - lum) / 0.12 + 0.5, 0.0, 1.0)
+        sil_a = Image.fromarray(np.clip(mask_f * 255.0, 0, 255).astype(np.uint8), mode="L")
+
+    sil = Image.new("RGBA", (w, h), (*col, 0))
+    sil.putalpha(sil_a)
+
+    glow_px = max(0, min(36, int(edge_glow_px)))
+    if glow_px > 0:
+        g_col = _parse_hex_rgb(edge_glow_color, (255, 255, 255))
+        g_a = sil_a.filter(ImageFilter.GaussianBlur(radius=float(glow_px)))
+        out = Image.new("RGBA", (w, h), (*g_col, 0))
+        out.putalpha(g_a)
+        out.alpha_composite(sil)
+        return out
+    return sil
+
+
+def apply_digital_glitch(
+    im: Image.Image,
+    *,
+    t_ms: float = 0.0,
+    strength: float = 0.80,
+    slices: int = 14,
+    max_shift_px: int = 48,
+    block_size: int = 28,
+    corrupt_blocks: int = 10,
+    rgb_tear_px: int = 16,
+    seed: int = 2001,
+) -> Image.Image:
+    """Hard-edged Y2K/Hyperpop digital glitch: horizontal slice shifts, macroblock corruption & RGB scan-tears."""
+    st = max(0.0, min(1.0, float(strength)))
+    if st <= 0.01:
+        return im
+    rgba = im.convert("RGBA")
+    alpha = rgba.getchannel("A")
+    arr = np.asarray(rgba.convert("RGB"), dtype=np.uint8).copy()
+    h, w, _ = arr.shape
+    frame_seed = (int(seed) + int(math.floor(float(t_ms) / 33.333)) * 97) & 0xFFFFFFFF
+    rng = np.random.default_rng(frame_seed)
+
+    # 1. Sharp horizontal slice shifts
+    n_slices = max(2, int(round(int(slices) * st)))
+    max_dx = max(4, int(round(int(max_shift_px) * st)))
+    for _ in range(n_slices):
+        y0 = int(rng.integers(0, max(1, h - 8)))
+        sh = int(rng.integers(4, max(8, int(h * 0.06))))
+        y1 = min(h, y0 + sh)
+        dx = int(rng.integers(-max_dx, max_dx + 1))
+        if dx != 0:
+            arr[y0:y1] = np.roll(arr[y0:y1], shift=dx, axis=1)
+
+    # 2. Quantized macroblock corruption (copy / posterize / channel-swap blocks)
+    bs = max(8, min(96, int(block_size)))
+    n_blocks = max(1, int(round(int(corrupt_blocks) * st)))
+    for _ in range(n_blocks):
+        bx = int(rng.integers(0, max(1, (w - bs) // bs + 1))) * bs
+        by = int(rng.integers(0, max(1, (h - bs) // bs + 1))) * bs
+        bw = min(w - bx, bs * int(rng.integers(1, 4)))
+        bh = min(h - by, bs * int(rng.integers(1, 3)))
+        if bw <= 1 or bh <= 1:
+            continue
+        mode = int(rng.integers(0, 3))
+        if mode == 0:
+            # Quantize to harsh 2-bit macroblock
+            arr[by : by + bh, bx : bx + bw] = (arr[by : by + bh, bx : bx + bw] // 85) * 85
+        elif mode == 1:
+            # Channel swap (R<->B) inside digital artifact block
+            blk = arr[by : by + bh, bx : bx + bw]
+            arr[by : by + bh, bx : bx + bw] = blk[:, :, [2, 1, 0]]
+        else:
+            # Horizontal smear of single column inside block
+            arr[by : by + bh, bx : bx + bw] = arr[by : by + bh, bx : bx + 1]
+
+    # 3. Sharp RGB scan-tears on selective bands
+    tear = max(0, int(round(int(rgb_tear_px) * st)))
+    if tear >= 2:
+        n_tears = max(2, n_slices // 2)
+        for _ in range(n_tears):
+            y0 = int(rng.integers(0, max(1, h - 10)))
+            th = int(rng.integers(6, max(12, int(h * 0.08))))
+            y1 = min(h, y0 + th)
+            arr[y0:y1, :, 0] = np.roll(arr[y0:y1, :, 0], shift=tear, axis=1)
+            arr[y0:y1, :, 2] = np.roll(arr[y0:y1, :, 2], shift=-tear, axis=1)
+
+    out = Image.fromarray(arr, mode="RGB").convert("RGBA")
+    out.putalpha(alpha)
+    return out
+
+
+def apply_pixel_sort(
+    im: Image.Image,
+    *,
+    threshold_low: float = 0.25,
+    threshold_high: float = 0.85,
+    axis: str = "x",
+    strength: float = 1.0,
+    reverse: bool = False,
+) -> Image.Image:
+    """Vectorized pure-NumPy masked contiguous-run luminance pixel-sorting (zero Python pixel loops)."""
+    st = max(0.0, min(1.0, float(strength)))
+    if st <= 0.01:
+        return im
+    rgba = im.convert("RGBA")
+    arr = np.asarray(rgba, dtype=np.uint8)
+    ax = str(axis or "x").strip().lower()
+    work = np.transpose(arr, (1, 0, 2)) if ax == "y" else arr
+    h, w, _ = work.shape
+
+    # Normalized luminance in [0, 1]
+    luma = (
+        0.299 * work[:, :, 0].astype(np.float32)
+        + 0.587 * work[:, :, 1].astype(np.float32)
+        + 0.114 * work[:, :, 2].astype(np.float32)
+    ) / 255.0
+    lo = max(0.0, min(1.0, float(threshold_low)))
+    hi = max(lo + 0.01, min(1.0, float(threshold_high)))
+    mask = (luma >= lo) & (luma <= hi)
+    if not np.any(mask):
+        return rgba
+
+    # Assign unique monotonically increasing run_id to each contiguous masked or unmasked span per row
+    transitions = np.zeros((h, w), dtype=np.int32)
+    transitions[:, 1:] = (mask[:, 1:] != mask[:, :-1]).astype(np.int32)
+    run_id = np.cumsum(transitions, axis=1).astype(np.float64)
+
+    col_frac = (np.arange(w, dtype=np.float64) / float(w + 1))[None, :]
+    luma_key = (1.0 - luma.astype(np.float64)) if reverse else luma.astype(np.float64)
+    # Unmasked pixels keep exact column order; masked pixels sort by luma strictly inside their own span
+    sort_key = run_id * 2.0 + np.where(mask, luma_key * 0.999, col_frac)
+    order = np.argsort(sort_key, axis=1, kind="mergesort")
+    sorted_work = np.take_along_axis(work, order[:, :, None], axis=1)
+
+    if ax == "y":
+        sorted_arr = np.transpose(sorted_work, (1, 0, 2))
+    else:
+        sorted_arr = sorted_work
+
+    if st < 0.995:
+        blended = arr.astype(np.float32) * (1.0 - st) + sorted_arr.astype(np.float32) * st
+        out_arr = np.clip(blended, 0, 255).astype(np.uint8)
+    else:
+        out_arr = sorted_arr
+    return Image.fromarray(out_arr, mode="RGBA")
+
+
+def apply_hsv_color_key(
+    im: Image.Image,
+    *,
+    target_hue_deg: float = 0.0,
+    hue_tolerance_deg: float = 24.0,
+    min_sat: float = 0.22,
+    softness: float = 0.25,
+    bw_contrast: float = 1.35,
+    sat_boost: float = 1.30,
+) -> Image.Image:
+    """Sin City selective color isolation: preserve one narrow hue band in vivid color, rest high-contrast B&W."""
+    rgba = im.convert("RGBA")
+    alpha = rgba.getchannel("A")
+    rgb = rgba.convert("RGB")
+    arr = np.asarray(rgb, dtype=np.float32) / 255.0
+
+    hue, sat = _rgb_to_hue_sat(arr)
+    target = float(target_hue_deg) % 360.0
+    tol = max(4.0, min(180.0, float(hue_tolerance_deg)))
+    dh = np.minimum(np.abs(hue - target), 360.0 - np.abs(hue - target))
+
+    soft_w = max(2.0, tol * max(0.05, float(softness)))
+    h_keep = np.clip((tol + soft_w - dh) / (2.0 * soft_w), 0.0, 1.0)
+    ms = max(0.02, min(0.95, float(min_sat)))
+    s_keep = np.clip((sat - ms) / max(0.08, 0.22), 0.0, 1.0)
+    keep_mask = (h_keep * s_keep)[:, :, None]
+
+    # High-contrast noir B&W base
+    bw_im = ImageEnhance.Contrast(rgb.convert("L")).enhance(max(0.6, min(2.6, float(bw_contrast))))
+    bw_arr = np.repeat(np.asarray(bw_im, dtype=np.float32)[:, :, None], 3, axis=2)
+
+    # Boosted vivid keyed color
+    vivid_im = ImageEnhance.Color(rgb).enhance(max(0.8, min(2.4, float(sat_boost))))
+    vivid_arr = np.asarray(vivid_im, dtype=np.float32)
+
+    comp = bw_arr * (1.0 - keep_mask) + vivid_arr * keep_mask
+    out = Image.fromarray(np.clip(comp, 0, 255).astype(np.uint8), mode="RGB").convert("RGBA")
+    out.putalpha(alpha)
+    return out
+
+
+def _get_thermal_lut(palette: str = "ironbow") -> np.ndarray:
+    pal = str(palette or "ironbow").strip().lower()
+    cached = _THERMAL_LUT_CACHE.get(pal)
+    if cached is not None:
+        return cached
+    if pal == "rainbow":
+        stops = [
+            (0.00, (12, 8, 64)),
+            (0.25, (0, 120, 255)),
+            (0.50, (24, 225, 110)),
+            (0.75, (255, 215, 20)),
+            (1.00, (255, 35, 35)),
+        ]
+    elif pal == "white_hot":
+        stops = [
+            (0.00, (8, 10, 16)),
+            (0.45, (72, 82, 96)),
+            (0.80, (210, 222, 232)),
+            (1.00, (255, 255, 255)),
+        ]
+    else:
+        # Classic FLIR Ironbow thermal heat palette
+        stops = [
+            (0.00, (10, 6, 36)),
+            (0.22, (74, 14, 122)),
+            (0.46, (176, 30, 108)),
+            (0.68, (238, 92, 24)),
+            (0.88, (255, 216, 46)),
+            (1.00, (255, 255, 248)),
+        ]
+    xs = np.linspace(0.0, 1.0, 256, dtype=np.float32)
+    lut = np.zeros((256, 3), dtype=np.uint8)
+    s_pos = np.array([s[0] for s in stops], dtype=np.float32)
+    for c in range(3):
+        s_val = np.array([s[1][c] for s in stops], dtype=np.float32)
+        lut[:, c] = np.clip(np.interp(xs, s_pos, s_val), 0, 255).astype(np.uint8)
+    _THERMAL_LUT_CACHE[pal] = lut
+    return lut
+
+
+def apply_thermal_flir(
+    im: Image.Image,
+    *,
+    palette: str = "ironbow",
+    contrast: float = 1.22,
+    glow: float = 0.16,
+) -> Image.Image:
+    """False-color FLIR thermal imaging LUT mapping from luminance with optional heat bloom."""
+    rgba = im.convert("RGBA")
+    alpha = rgba.getchannel("A")
+    gray = ImageEnhance.Contrast(rgba.convert("L")).enhance(max(0.6, min(2.4, float(contrast))))
+    g_arr = np.asarray(gray, dtype=np.uint8)
+    lut = _get_thermal_lut(palette)
+    mapped = lut[g_arr].astype(np.float32)
+
+    gl = max(0.0, min(0.5, float(glow)))
+    if gl > 0.01:
+        h, w, _ = mapped.shape
+        hot = np.clip((g_arr.astype(np.float32) - 185.0) / 70.0, 0.0, 1.0)[:, :, None] * mapped
+        bw, bh = max(2, w // 4), max(2, h // 4)
+        gl_im = Image.fromarray(np.clip(hot, 0, 255).astype(np.uint8), mode="RGB")
+        gl_im = gl_im.resize((bw, bh), Image.Resampling.BILINEAR).filter(ImageFilter.GaussianBlur(radius=6.0)).resize((w, h), Image.Resampling.BILINEAR)
+        mapped = mapped + gl * np.asarray(gl_im, dtype=np.float32)
+
+    out = Image.fromarray(np.clip(mapped, 0, 255).astype(np.uint8), mode="RGB").convert("RGBA")
+    out.putalpha(alpha)
+    return out
+
+
+def apply_night_vision_ir(
+    im: Image.Image,
+    *,
+    t_ms: float = 0.0,
+    grain: float = 0.065,
+    scanlines: float = 0.18,
+    vignette: float = 0.42,
+    gain: float = 1.18,
+    seed: int = 2009,
+) -> Image.Image:
+    """Found-footage green phosphor IR night-vision look with living sensor grain, scanlines & optic vignette."""
+    rgba = im.convert("RGBA")
+    alpha = rgba.getchannel("A")
+    lum = np.asarray(rgba.convert("L"), dtype=np.float32) / 255.0
+    lum = np.clip((lum ** 0.85) * float(gain), 0.0, 1.0)
+    h, w = lum.shape
+
+    # Phosphor green curve (deep pine blacks -> vivid green mids -> hot pale green highlights)
+    r = np.clip((lum ** 2.2) * 195.0, 0, 255)
+    g = np.clip((lum ** 0.82) * 255.0 + 10.0, 0, 255)
+    b = np.clip((lum ** 2.0) * 170.0, 0, 255)
+    arr = np.stack([r, g, b], axis=2).astype(np.float32)
+
+    # Living IR sensor noise
+    gr = max(0.0, min(0.22, float(grain)))
+    if gr > 0.002:
+        rng = np.random.default_rng((int(seed) + int(math.floor(float(t_ms) / 33.333)) * 53) & 0xFFFFFFFF)
+        gh, gw = max(2, h // 2), max(2, w // 2)
+        n_half = rng.normal(0.0, 255.0 * gr, size=(gh, gw, 1)).astype(np.float32)
+        arr = arr + np.repeat(np.repeat(n_half, 2, axis=0), 2, axis=1)[:h, :w, :]
+
+    # Faint CRT/IR scanlines
+    sl = max(0.0, min(0.6, float(scanlines)))
+    if sl > 0.01:
+        rmask = np.ones((h, 1, 1), dtype=np.float32)
+        rmask[1::2] = 1.0 - sl
+        arr = arr * rmask
+
+    # Dark optic tube vignette
+    vig = max(0.0, min(0.95, float(vignette)))
+    if vig > 0.01:
+        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+        nx = (xx / max(1.0, w - 1.0)) * 2.0 - 1.0
+        ny = (yy / max(1.0, h - 1.0)) * 2.0 - 1.0
+        r2 = (nx * nx + ny * ny) * 0.65
+        vmask = np.clip(1.0 - vig * np.maximum(0.0, r2 - 0.18), 0.12, 1.0)[:, :, None]
+        arr = arr * vmask
+
+    out = Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), mode="RGB").convert("RGBA")
+    out.putalpha(alpha)
+    return out
+
+
 def stack_is_time_varying(stack: list[dict[str, Any]] | None) -> bool:
     if not stack:
         return False
@@ -770,6 +1105,63 @@ def apply_material_stack(
                 halftone=float(op_cfg.get("halftone", 0.22)),
                 grain=float(op_cfg.get("grain", 0.05)),
                 warm_boost=float(op_cfg.get("warm_boost", 1.10)),
+            )
+        elif op == "silhouette":
+            cur = apply_silhouette(
+                cur,
+                color=op_cfg.get("color", "#000000"),
+                alpha_threshold=float(op_cfg.get("alpha_threshold", 0.15)),
+                luma_threshold=float(op_cfg.get("luma_threshold", 0.55)),
+                edge_glow_px=int(op_cfg.get("edge_glow_px", 0)),
+                edge_glow_color=op_cfg.get("edge_glow_color", "#FFFFFF"),
+            )
+        elif op == "digital_glitch":
+            cur = apply_digital_glitch(
+                cur,
+                t_ms=t_ms,
+                strength=float(op_cfg.get("strength", 0.80)),
+                slices=int(op_cfg.get("slices", 14)),
+                max_shift_px=int(op_cfg.get("max_shift_px", 48)),
+                block_size=int(op_cfg.get("block_size", 28)),
+                corrupt_blocks=int(op_cfg.get("corrupt_blocks", 10)),
+                rgb_tear_px=int(op_cfg.get("rgb_tear_px", 16)),
+                seed=op_seed,
+            )
+        elif op == "pixel_sort":
+            cur = apply_pixel_sort(
+                cur,
+                threshold_low=float(op_cfg.get("threshold_low", 0.25)),
+                threshold_high=float(op_cfg.get("threshold_high", 0.85)),
+                axis=str(op_cfg.get("axis", "x")),
+                strength=float(op_cfg.get("strength", 1.0)),
+                reverse=bool(op_cfg.get("reverse", False)),
+            )
+        elif op == "hsv_color_key":
+            cur = apply_hsv_color_key(
+                cur,
+                target_hue_deg=float(op_cfg.get("target_hue_deg", 0.0)),
+                hue_tolerance_deg=float(op_cfg.get("hue_tolerance_deg", 24.0)),
+                min_sat=float(op_cfg.get("min_sat", 0.22)),
+                softness=float(op_cfg.get("softness", 0.25)),
+                bw_contrast=float(op_cfg.get("bw_contrast", 1.35)),
+                sat_boost=float(op_cfg.get("sat_boost", 1.30)),
+            )
+        elif op == "thermal_flir":
+            cur = apply_thermal_flir(
+                cur,
+                palette=str(op_cfg.get("palette", "ironbow")),
+                contrast=float(op_cfg.get("contrast", 1.22)),
+                glow=float(op_cfg.get("glow", 0.16)),
+            )
+        elif op == "night_vision_ir":
+            cur = apply_night_vision_ir(
+                cur,
+                t_ms=t_ms,
+                grain=float(op_cfg.get("grain", 0.065)),
+                scanlines=float(op_cfg.get("scanlines", 0.18)),
+                vignette=float(op_cfg.get("vignette", 0.42)),
+                gain=float(op_cfg.get("gain", 1.18)),
+                seed=op_seed,
             )
     return cur
 

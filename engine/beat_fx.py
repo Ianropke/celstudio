@@ -75,6 +75,8 @@ def evaluate_beat_triggers(
         "pip_count": 0,
         "bg_color_step": 0,
         "interlude_flash": None,
+        "digital_glitch": None,
+        "mask_progress": None,
     }
     if not triggers or not events_ms:
         return res
@@ -113,6 +115,32 @@ def evaluate_beat_triggers(
 
         if fx_name == "bg_color_cycle":
             res["bg_color_step"] = max(res["bg_color_step"], fired_count)
+            continue
+
+        if fx_name == "mask_toggle":
+            closed_p = max(0.0, min(1.0, float(trig.get("closed_progress", 0.28))))
+            open_p = max(0.0, min(1.0, float(trig.get("open_progress", 0.96))))
+            is_open = (fired_count % 2) == 1
+            morph_ms = float(trig.get("morph_ms", 120.0))
+            if morph_ms > 1.0 and dt_last is not None and dt_last < morph_ms:
+                u = max(0.0, min(1.0, dt_last / morph_ms))
+                u_s = u * u * (3.0 - 2.0 * u)
+                val = (closed_p + (open_p - closed_p) * u_s) if is_open else (open_p + (closed_p - open_p) * u_s)
+            else:
+                val = open_p if is_open else closed_p
+            res["mask_progress"] = round(float(val), 4)
+            continue
+
+        if fx_name == "mask_pulse":
+            base_p = max(0.0, min(1.0, float(trig.get("base_progress", 0.35))))
+            peak_p = max(0.0, min(1.0, float(trig.get("peak_progress", 0.95))))
+            decay_ms = max(40.0, float(trig.get("decay_ms", 220.0)))
+            if dt_last is not None and dt_last < decay_ms:
+                u = dt_last / decay_ms
+                val = base_p + (peak_p - base_p) * ((1.0 - u) ** 1.8)
+            else:
+                val = base_p
+            res["mask_progress"] = round(float(val), 4)
             continue
 
         if fx_name == "material_toggle":
@@ -185,6 +213,21 @@ def evaluate_beat_triggers(
                     "progress": prog,
                     "mode": str(trig.get("morph_mode", "blend")),
                     "alt_materials": trig.get("alt_materials") or [{"op": "photo"}],
+                }
+
+        elif fx_name == "digital_glitch":
+            dur_ms = max(frame_ms, float(trig.get("duration_ms", 140.0)))
+            if dt_last < dur_ms:
+                u = 1.0 - (dt_last / dur_ms)
+                st = max(0.1, min(1.0, float(trig.get("strength", 0.85)) * (0.45 + 0.55 * u)))
+                res["digital_glitch"] = {
+                    "strength": round(st, 3),
+                    "slices": int(trig.get("slices", 14)),
+                    "max_shift_px": int(trig.get("max_shift_px", 52)),
+                    "block_size": int(trig.get("block_size", 28)),
+                    "corrupt_blocks": int(trig.get("corrupt_blocks", 10)),
+                    "rgb_tear_px": int(trig.get("rgb_tear_px", 18)),
+                    "seed": int(trig.get("seed", 2001)),
                 }
 
         elif fx_name == "interlude_flash":

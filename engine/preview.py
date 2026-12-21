@@ -6,6 +6,7 @@ CMYK 808 misregistration, speed lines, comic bubbles/SFX, vector TIME cover, Eas
 match-cut transitions, and deterministic 30 fps H.264 MP4 rendering.
 """
 
+import collections
 import concurrent.futures
 import hashlib
 import io
@@ -23,8 +24,9 @@ from PIL import Image, ImageDraw, ImageFilter, ImageOps
 from engine.audio_mix import build_film_audio_mix
 from engine.beat_fx import evaluate_beat_triggers
 from engine.direction import evaluate_beat_context
-from engine.layouts import draw_graphic_frame, draw_interlude_card
+from engine.layouts import apply_shape_mask, draw_graphic_frame, draw_interlude_card, render_shape_mask
 from engine.materials import (
+    apply_digital_glitch,
     apply_material_morph,
     apply_material_stack,
     render_graphic_backdrop,
@@ -220,6 +222,46 @@ def _invert(m):
     return (ia, ib, -(ia * tx + ib * ty), ic, id_, -(ic * tx + id_ * ty))
 
 
+def _blend_frame_echo_stack(
+    frames_rgb: list[Image.Image],
+    decay: float = 0.65,
+    blend_mode: str = "screen",
+) -> Image.Image:
+    """Blend N chronological frames (frames_rgb[0] = current, frames_rgb[k] = k steps older) for Wong Kar-wai step-printing."""
+    if not frames_rgb:
+        raise ValueError("frames_rgb cannot be empty")
+    if len(frames_rgb) == 1:
+        return frames_rgb[0]
+    d = max(0.1, min(0.95, float(decay)))
+    mode = str(blend_mode or "screen").strip().lower()
+    cur = np.asarray(frames_rgb[0].convert("RGB"), dtype=np.float32)
+
+    if mode == "alpha":
+        acc = cur.copy()
+        w_sum = 1.0
+        for k in range(1, len(frames_rgb)):
+            wk = d ** k
+            acc += np.asarray(frames_rgb[k].convert("RGB"), dtype=np.float32) * wk
+            w_sum += wk
+        return Image.fromarray(np.clip(acc / w_sum, 0, 255).astype(np.uint8), mode="RGB")
+
+    if mode == "lighten":
+        out = cur.copy()
+        for k in range(1, len(frames_rgb)):
+            wk = d ** k
+            ghost = np.asarray(frames_rgb[k].convert("RGB"), dtype=np.float32) * wk
+            out = np.maximum(out, ghost)
+        return Image.fromarray(np.clip(out, 0, 255).astype(np.uint8), mode="RGB")
+
+    # "screen": luminous Wong Kar-wai neon trail blend
+    base = cur / 255.0
+    for k in range(1, len(frames_rgb)):
+        wk = (d ** k) * 0.72
+        ghost = (np.asarray(frames_rgb[k].convert("RGB"), dtype=np.float32) / 255.0) * wk
+        base = 1.0 - (1.0 - base) * (1.0 - ghost)
+    return Image.fromarray(np.clip(base * 255.0, 0, 255).astype(np.uint8), mode="RGB")
+
+
 def _paste(canvas, sprite, m, alpha=1.0, pivot=(0.5, 0.5), occlusion_mask=None, blend_mode="normal", clip_rect=None):
     iw, ih = sprite.size
     px, py = float(pivot[0]), float(pivot[1])
@@ -361,6 +403,7 @@ class SceneRenderer:
         self._matte_manifest_cache = {}
         self._act_cache = {}
         self._video_cache = {}
+        self._echo_ring = collections.deque(maxlen=6)
 
     def _matte_frame(self, matte_dir: str, local_t_ms: float, loop: bool = True) -> Image.Image | None:
         if not matte_dir or not os.path.isdir(matte_dir):
@@ -475,8 +518,50 @@ class SceneRenderer:
             return str(layer.get("style") or "").lower() == "nordic_editorial"
         return False
 
-    def render(self, t, out_w=None, use_camera=True, show_easter_eggs=True, gpu_accel=True, show_subtitles=True, hide_layer_ids=None, hide_roles=None):
+    def render(self, t, out_w=None, use_camera=True, show_easter_eggs=True, gpu_accel=True, show_subtitles=True, hide_layer_ids=None, hide_roles=None, _apply_scene_echo=True):
         sc = self.sc
+        fx_top = sc.get("fx") or {}
+        echo_cfg = fx_top.get("frameEcho")
+        if _apply_scene_echo and isinstance(echo_cfg, dict) and echo_cfg.get("enabled", True) is not False:
+            n_echo = max(2, min(6, int(echo_cfg.get("frames", 4))))
+            decay = float(echo_cfg.get("decay", 0.65))
+            bm = str(echo_cfg.get("blendMode", echo_cfg.get("blend_mode", "screen"))).strip().lower()
+            fps_sc = max(1.0, float(sc.get("fps") or 30.0))
+            step_ms = float(echo_cfg.get("stepMs", echo_cfg.get("step_ms", (1000.0 / fps_sc) * max(1, int(echo_cfg.get("stepFrames", echo_cfg.get("step_frames", 2)))))))
+
+            base_cur = self.render(
+                t, out_w=out_w, use_camera=use_camera, show_easter_eggs=show_easter_eggs,
+                gpu_accel=gpu_accel, show_subtitles=show_subtitles,
+                hide_layer_ids=hide_layer_ids, hide_roles=hide_roles, _apply_scene_echo=False,
+            )
+            # Reuse bounded ring buffer when stepping sequentially; otherwise sample prior timestamps deterministically
+            hist_frames: list[Image.Image] = [base_cur]
+            can_use_ring = (
+                len(self._echo_ring) > 0
+                and self._echo_ring[-1][0] < float(t)
+                and (float(t) - self._echo_ring[-1][0]) <= step_ms * 1.5
+                and self._echo_ring[-1][1].size == base_cur.size
+            )
+            if can_use_ring:
+                for _, prev_im in reversed(self._echo_ring):
+                    hist_frames.append(prev_im)
+                    if len(hist_frames) >= n_echo:
+                        break
+            else:
+                self._echo_ring.clear()
+                for k_step in range(1, n_echo):
+                    tk = max(0.0, float(t) - k_step * step_ms)
+                    if tk < float(t) - 1.0:
+                        hist_frames.append(
+                            self.render(
+                                tk, out_w=out_w, use_camera=use_camera, show_easter_eggs=show_easter_eggs,
+                                gpu_accel=gpu_accel, show_subtitles=show_subtitles,
+                                hide_layer_ids=hide_layer_ids, hide_roles=hide_roles, _apply_scene_echo=False,
+                            )
+                        )
+            self._echo_ring.append((float(t), base_cur))
+            return _blend_frame_echo_stack(hist_frames, decay=decay, blend_mode=bm)
+
         W, H = int(sc.get("width", 1280)), int(sc.get("height", 720))
         out_w = out_w or W
         k = out_w / W
@@ -990,13 +1075,60 @@ class SceneRenderer:
                             im = render_depth_parallax_frame(im, d_im, shift_x=sx, shift_y=sy, focus_depth=f_d, max_shift_px=max_px)
                     _maybe_shadow(im.size[0] * 0.65)
                     cb = float(layer.get("clipBottom") or 0)
+                    layer_mask_cfg = layer.get("shapeMask")
+                    layer_echo_cfg = layer.get("frameEcho")
+
+                    def _paste_with_layer_mask(sp_im: Image.Image, m_mat, op_val: float, bm_val: str) -> None:
+                        if sp_im is None:
+                            return
+                        if isinstance(layer_mask_cfg, dict) and layer_mask_cfg.get("enabled", True) is not False:
+                            lm_l = render_shape_mask(
+                                sp_im.size[0],
+                                sp_im.size[1],
+                                layer_mask_cfg,
+                                t_layer,
+                                duration_ms=float(sc.get("durationMs") or 2000.0),
+                                beat_progress=trig_state.get("mask_progress"),
+                                root=self.root,
+                            )
+                            sp_im = apply_shape_mask(
+                                sp_im,
+                                lm_l,
+                                border_px=int(layer_mask_cfg.get("border_px", 0)),
+                                border_color=layer_mask_cfg.get("border_color", "#F4F0E6"),
+                            )
+                        _paste(canvas, sp_im, m_mat, op_val, pivot=pivot, occlusion_mask=occ_mask, blend_mode=bm_val, clip_rect=clip_rect)
+
                     if cb > 0:
                         vis_h = int(im.size[1] * (1 - cb))
                         crop = _apply_photo_fusion_fx(im.crop((0, 0, im.size[0], vis_h)), src_path=None, allow_live_match=bool(layer.get("liveActionMatch")))
                         shift = _translate(0, -(im.size[1] - vis_h) / 2)
-                        _paste(canvas, crop, _mul(m, shift), opacity, pivot=pivot, occlusion_mask=occ_mask, blend_mode=blend_mode, clip_rect=clip_rect)
+                        _paste_with_layer_mask(crop, _mul(m, shift), opacity, blend_mode)
                     else:
-                        _paste(canvas, _apply_photo_fusion_fx(im, src_path=fp, allow_live_match=bool(layer.get("liveActionMatch"))), m, opacity, pivot=pivot, occlusion_mask=occ_mask, blend_mode=blend_mode, clip_rect=clip_rect)
+                        ready_sp = _apply_photo_fusion_fx(im, src_path=fp, allow_live_match=bool(layer.get("liveActionMatch")))
+                        # Optional per-layer temporal frame-echo ghosts (2.5D cutout trails)
+                        if isinstance(layer_echo_cfg, dict) and layer_echo_cfg.get("enabled", True) is not False:
+                            n_ec = max(2, min(6, int(layer_echo_cfg.get("frames", 4))))
+                            ec_decay = max(0.1, min(0.95, float(layer_echo_cfg.get("decay", 0.65))))
+                            ec_bm = str(layer_echo_cfg.get("blendMode", layer_echo_cfg.get("blend_mode", "screen"))).strip().lower()
+                            ec_bm_eff = "normal" if ec_bm == "alpha" else ("screen" if ec_bm == "screen" else "overlay")
+                            fps_l = max(1.0, float(sc.get("fps") or 30.0))
+                            step_e = float(layer_echo_cfg.get("stepMs", layer_echo_cfg.get("step_ms", (1000.0 / fps_l) * 2.0)))
+                            in_l = float(layer.get("inMs") or 0.0)
+                            for k_g in range(n_ec - 1, 0, -1):
+                                tg = max(in_l, t_layer - k_g * step_e)
+                                tr_g = _layer_world(layer, tg, sc)
+                                mg = _scale(k, k)
+                                mg = _mul(mg, _translate(piv_x + shake_dx * p, piv_y + shake_dy * p))
+                                if abs(cam_rot_deg) > 0.005:
+                                    mg = _mul(mg, _rotate(cam_rot_deg * p))
+                                mg = _mul(mg, _scale(z, z))
+                                mg = _mul(mg, _translate(-piv_x - cam["x"] * p, -piv_y - cam["y"] * p))
+                                mg = _mul(mg, _translate(tr_g["x"], tr_g["y"]))
+                                mg = _mul(mg, _rotate(tr_g.get("rot") or 0))
+                                mg = _mul(mg, _scale((-1 if layer.get("flipX") else 1) * tr_g["scale"] * tr_g.get("scaleX", 1.0), tr_g["scale"] * tr_g.get("scaleY", 1.0)))
+                                _paste_with_layer_mask(ready_sp, mg, opacity * (ec_decay ** k_g), ec_bm_eff)
+                        _paste_with_layer_mask(ready_sp, m, opacity, blend_mode)
             elif typ == "video":
                 fp = _resolve_asset_path(self.root, sc["id"], layer.get("file", ""))
                 vfps = int(layer.get("videoFps") or sc.get("fps") or 30)
@@ -1111,10 +1243,45 @@ class SceneRenderer:
                 focal_y=float(cam.get("focalY", 0.5)),
             )
 
-        # Global composable material stack (e.g., vhs_pal, film_16mm, fisheye, xerox, halftone_mono)
+        # Global composable material stack (e.g., vhs_pal, film_16mm, fisheye, xerox, halftone_mono, pixel_sort, thermal_flir)
         glob_mats = fx.get("globalMaterials")
         if glob_mats:
             canvas = apply_material_stack(canvas, glob_mats, t_ms=float(t), seed=abs(hash(str(sc.get("id") or ""))) % 997, beat_ctx=beat_ctx)
+
+        # Beat-triggered digital glitch burst (80-200ms on snare/accent)
+        dg_trig = trig_state.get("digital_glitch")
+        if isinstance(dg_trig, dict):
+            canvas = apply_digital_glitch(
+                canvas,
+                t_ms=float(t),
+                strength=float(dg_trig.get("strength", 0.85)),
+                slices=int(dg_trig.get("slices", 14)),
+                max_shift_px=int(dg_trig.get("max_shift_px", 52)),
+                block_size=int(dg_trig.get("block_size", 28)),
+                corrupt_blocks=int(dg_trig.get("corrupt_blocks", 10)),
+                rgb_tear_px=int(dg_trig.get("rgb_tear_px", 18)),
+                seed=int(dg_trig.get("seed", 2001)),
+            )
+
+        # Optional animated scene-level geometric / SVG reveal mask (iris, diagonal wipe, keyhole, blinds, custom SVG)
+        sc_mask_cfg = fx.get("shapeMask")
+        if isinstance(sc_mask_cfg, dict) and sc_mask_cfg.get("enabled", True) is not False:
+            sm_l = render_shape_mask(
+                canvas.size[0],
+                canvas.size[1],
+                sc_mask_cfg,
+                float(t),
+                duration_ms=float(sc.get("durationMs") or 2000.0),
+                beat_progress=trig_state.get("mask_progress"),
+                root=self.root,
+            )
+            canvas = apply_shape_mask(
+                canvas,
+                sm_l,
+                matte_color=sc_mask_cfg.get("matte_color", sc_mask_cfg.get("matteColor", "#0C0C0E")),
+                border_px=int(sc_mask_cfg.get("border_px", 0)),
+                border_color=sc_mask_cfg.get("border_color", "#F4F0E6"),
+            )
 
         # Short snare/accent graphic interlude flash overlay
         if trig_state.get("interlude_flash"):

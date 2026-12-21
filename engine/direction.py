@@ -43,6 +43,20 @@ SUPPORTED_MATERIAL_OPS = {
     "graphic_backdrop",
     "watercolor",
     "spiderverse",
+    "silhouette",
+    "digital_glitch",
+    "pixel_sort",
+    "hsv_color_key",
+    "thermal_flir",
+    "night_vision_ir",
+}
+
+SUPPORTED_SHAPE_MASKS = {
+    "iris_circle",
+    "diagonal_wipe",
+    "keyhole",
+    "blinds_bars",
+    "custom_svg_mask",
 }
 
 SUPPORTED_TRIGGER_EVENTS = {"beat", "downbeat", "kick", "snare", "accent", "onset", "drop"}
@@ -58,7 +72,12 @@ SUPPORTED_TRIGGER_FX = {
     "bg_color_cycle",
     "speed_lines",
     "interlude_flash",
+    "digital_glitch",
+    "mask_pulse",
+    "mask_toggle",
 }
+
+SUPPORTED_ECHO_BLEND_MODES = {"alpha", "screen", "lighten"}
 
 SUPPORTED_Z_BANDS = {"under_subject", "over_subject", "hud"}
 
@@ -113,6 +132,42 @@ def _validate_triggers(triggers: Any, ctx_label: str, errors: list[str]) -> list
             norm["alt_materials"] = _validate_material_stack(norm["alt_materials"], f"{ctx_label}[{i}].alt_materials", errors)
         out.append(norm)
     return out
+
+
+def _validate_shape_mask(mask_cfg: Any, ctx_label: str, errors: list[str]) -> dict[str, Any] | None:
+    if mask_cfg is None:
+        return None
+    if not isinstance(mask_cfg, dict):
+        errors.append(f"{ctx_label} skal være et objekt.")
+        return None
+    norm = copy.deepcopy(mask_cfg)
+    mtype = str(norm.get("type") or norm.get("shape") or "iris_circle").strip().lower()
+    if mtype not in SUPPORTED_SHAPE_MASKS:
+        errors.append(f"{ctx_label}.type ukendt: '{mtype}' (brug en af {sorted(SUPPORTED_SHAPE_MASKS)}).")
+    norm["type"] = mtype
+    return norm
+
+
+def _validate_frame_echo(echo_cfg: Any, ctx_label: str, errors: list[str]) -> dict[str, Any] | None:
+    if echo_cfg is None:
+        return None
+    if not isinstance(echo_cfg, dict):
+        errors.append(f"{ctx_label} skal være et objekt.")
+        return None
+    norm = copy.deepcopy(echo_cfg)
+    frames = int(norm.get("frames", 4))
+    if frames < 2 or frames > 6:
+        errors.append(f"{ctx_label}.frames ({frames}) skal ligge i 2..6 (8 GB RAM-grænse).")
+    decay = float(norm.get("decay", 0.65))
+    if decay <= 0.0 or decay >= 1.0:
+        errors.append(f"{ctx_label}.decay ({decay}) skal ligge i (0, 1).")
+    bm = str(norm.get("blend_mode", norm.get("blendMode", "screen"))).strip().lower()
+    if bm not in SUPPORTED_ECHO_BLEND_MODES:
+        errors.append(f"{ctx_label}.blend_mode ukendt: '{bm}'.")
+    norm["frames"] = frames
+    norm["decay"] = decay
+    norm["blend_mode"] = bm
+    return norm
 
 
 def validate_direction(direction_or_path: dict[str, Any] | str | Path) -> dict[str, Any]:
@@ -191,6 +246,10 @@ def validate_direction(direction_or_path: dict[str, Any] | str | Path) -> dict[s
             sf = float(norm_a["stepped_fps"])
             if sf <= 0 or sf > fps:
                 errors.append(f"acts[{i}].stepped_fps ({sf}) skal være i (0, {fps}].")
+        if norm_a.get("shape_mask") is not None:
+            norm_a["shape_mask"] = _validate_shape_mask(norm_a["shape_mask"], f"acts[{i}].shape_mask", errors)
+        if norm_a.get("frame_echo") is not None:
+            norm_a["frame_echo"] = _validate_frame_echo(norm_a["frame_echo"], f"acts[{i}].frame_echo", errors)
         acts.append(norm_a)
 
     shots: list[dict[str, Any]] = []
@@ -219,6 +278,10 @@ def validate_direction(direction_or_path: dict[str, Any] | str | Path) -> dict[s
             sf = float(norm_s["stepped_fps"])
             if sf <= 0 or sf > fps:
                 errors.append(f"shots[{i}].stepped_fps ({sf}) skal være i (0, {fps}].")
+        if norm_s.get("shape_mask") is not None:
+            norm_s["shape_mask"] = _validate_shape_mask(norm_s["shape_mask"], f"shots[{i}].shape_mask", errors)
+        if norm_s.get("frame_echo") is not None:
+            norm_s["frame_echo"] = _validate_frame_echo(norm_s["frame_echo"], f"shots[{i}].frame_echo", errors)
         shots.append(norm_s)
 
     if errors:
@@ -328,6 +391,8 @@ def resolve_shot_plan(
         stepped_fps = explicit.get("stepped_fps") if explicit.get("stepped_fps") is not None else act.get("stepped_fps")
         film_grade = copy.deepcopy(explicit.get("film_grade") if explicit.get("film_grade") is not None else act.get("film_grade"))
         material_morph = copy.deepcopy(explicit.get("material_morph") if explicit.get("material_morph") is not None else act.get("material_morph"))
+        shape_mask = copy.deepcopy(explicit.get("shape_mask") if explicit.get("shape_mask") is not None else act.get("shape_mask"))
+        frame_echo = copy.deepcopy(explicit.get("frame_echo") if explicit.get("frame_echo") is not None else act.get("frame_echo"))
 
         resolved.append({
             "index": idx,
@@ -346,6 +411,8 @@ def resolve_shot_plan(
             "bg_materials": bg_mats,
             "global_materials": glob_mats,
             "material_morph": material_morph,
+            "shape_mask": shape_mask,
+            "frame_echo": frame_echo,
             "film_grade": film_grade,
             "beat_triggers": triggers,
             "typography": typography,

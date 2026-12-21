@@ -315,7 +315,7 @@ def test_bt709_mp4_export_and_mcp_create_film():
                 },
             }},
         ])
-        assert resps[1]["result"]["serverInfo"]["version"] == "10.3.0"
+        assert resps[1]["result"]["serverInfo"]["version"] == "10.6.0"
         c_film = json.loads(resps[4]["result"]["content"][0]["text"])
         assert c_film["width"] == 1080 and c_film["height"] == 1350 and c_film["fps"] == 30
         assert preview_tmp.exists()

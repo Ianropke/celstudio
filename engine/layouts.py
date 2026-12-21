@@ -9,12 +9,16 @@ from __future__ import annotations
 import copy
 import math
 import os
+import re
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
-from PIL import Image, ImageDraw, ImageFont, ImageOps
+import numpy as np
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 from engine.beat_fx import extract_shot_events_ms
+from engine.motion import eval_ease
 from engine.subject_planes import extract_subject_planes
 
 
@@ -213,6 +217,313 @@ def draw_interlude_card(W: int, H: int, cfg: dict[str, Any], t_ms: float = 0.0) 
     return ov
 
 
+def _eval_mask_progress(mask_cfg: dict[str, Any], t_ms: float, duration_ms: float, beat_progress: float | None = None) -> float:
+    """Resolve normalized [0.0..1.0] mask progression from beat trigger, keyframes, or start_ms..end_ms."""
+    if beat_progress is not None:
+        u = max(0.0, min(1.0, float(beat_progress)))
+    elif mask_cfg.get("progress") is not None and not mask_cfg.get("keyframes") and mask_cfg.get("end_ms") is None:
+        u = max(0.0, min(1.0, float(mask_cfg["progress"])))
+    elif isinstance(mask_cfg.get("keyframes"), list) and mask_cfg["keyframes"]:
+        kfs = sorted(mask_cfg["keyframes"], key=lambda k: float(k.get("t", 0.0)))
+        if t_ms <= float(kfs[0].get("t", 0.0)):
+            u = float(kfs[0].get("progress", 0.0))
+        elif t_ms >= float(kfs[-1].get("t", 0.0)):
+            u = float(kfs[-1].get("progress", 1.0))
+        else:
+            u = float(kfs[-1].get("progress", 1.0))
+            for a, b in zip(kfs, kfs[1:]):
+                ta, tb = float(a.get("t", 0.0)), float(b.get("t", 0.0))
+                if ta <= t_ms <= tb:
+                    raw = (t_ms - ta) / max(1.0, tb - ta)
+                    eu = eval_ease(raw, b.get("ease") or a.get("ease") or "easeInOut")
+                    pa, pb = float(a.get("progress", 0.0)), float(b.get("progress", 1.0))
+                    u = pa + (pb - pa) * eu
+                    break
+    else:
+        t0 = float(mask_cfg.get("start_ms", 0.0))
+        t1 = float(mask_cfg.get("end_ms", max(t0 + 1.0, float(duration_ms or 2000.0))))
+        raw = 1.0 if t1 <= t0 else max(0.0, min(1.0, (float(t_ms) - t0) / (t1 - t0)))
+        u = eval_ease(raw, mask_cfg.get("ease") or "easeInOut")
+
+    u = max(0.0, min(1.0, float(u)))
+    if mask_cfg.get("reverse"):
+        u = 1.0 - u
+    return u
+
+
+def _rasterize_svg_path_points(d_str: str) -> list[list[tuple[float, float]]]:
+    """Lightweight pure-Python SVG path parser (M/m/L/l/H/h/V/v/Q/q/C/c/Z/z) returning closed polygons."""
+    tokens = re.findall(r"[A-Za-z]|[-+]?(?:\d*\.\d+|\d+)(?:[eE][-+]?\d+)?", str(d_str or ""))
+    polys: list[list[tuple[float, float]]] = []
+    cur_poly: list[tuple[float, float]] = []
+    cx, cy = 0.0, 0.0
+    sx, sy = 0.0, 0.0
+    cmd = ""
+    i = 0
+
+    def _num() -> float:
+        nonlocal i
+        v = float(tokens[i])
+        i += 1
+        return v
+
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok.isalpha():
+            cmd = tok
+            i += 1
+            if cmd in ("Z", "z"):
+                if len(cur_poly) >= 3:
+                    polys.append(cur_poly)
+                cur_poly = []
+                cx, cy = sx, sy
+            continue
+        if cmd in ("M", "m"):
+            if len(cur_poly) >= 3:
+                polys.append(cur_poly)
+            x, y = _num(), _num()
+            cx, cy = (cx + x, cy + y) if cmd == "m" else (x, y)
+            sx, sy = cx, cy
+            cur_poly = [(cx, cy)]
+            cmd = "l" if cmd == "m" else "L"
+        elif cmd in ("L", "l"):
+            x, y = _num(), _num()
+            cx, cy = (cx + x, cy + y) if cmd == "l" else (x, y)
+            cur_poly.append((cx, cy))
+        elif cmd in ("H", "h"):
+            x = _num()
+            cx = (cx + x) if cmd == "h" else x
+            cur_poly.append((cx, cy))
+        elif cmd in ("V", "v"):
+            y = _num()
+            cy = (cy + y) if cmd == "v" else y
+            cur_poly.append((cx, cy))
+        elif cmd in ("Q", "q"):
+            x1, y1, x2, y2 = _num(), _num(), _num(), _num()
+            if cmd == "q":
+                x1, y1, x2, y2 = cx + x1, cy + y1, cx + x2, cy + y2
+            for s in range(1, 9):
+                t = s / 8.0
+                mt = 1.0 - t
+                px = mt * mt * cx + 2 * mt * t * x1 + t * t * x2
+                py = mt * mt * cy + 2 * mt * t * y1 + t * t * y2
+                cur_poly.append((px, py))
+            cx, cy = x2, y2
+        elif cmd in ("C", "c"):
+            x1, y1, x2, y2, x3, y3 = _num(), _num(), _num(), _num(), _num(), _num()
+            if cmd == "c":
+                x1, y1, x2, y2, x3, y3 = cx + x1, cy + y1, cx + x2, cy + y2, cx + x3, cy + y3
+            for s in range(1, 11):
+                t = s / 10.0
+                mt = 1.0 - t
+                px = mt**3 * cx + 3 * mt**2 * t * x1 + 3 * mt * t**2 * x2 + t**3 * x3
+                py = mt**3 * cy + 3 * mt**2 * t * y1 + 3 * mt * t**2 * y2 + t**3 * y3
+                cur_poly.append((px, py))
+            cx, cy = x3, y3
+        else:
+            i += 1
+    if len(cur_poly) >= 3:
+        polys.append(cur_poly)
+    return polys
+
+
+def render_shape_mask(
+    W: int,
+    H: int,
+    mask_cfg: dict[str, Any],
+    t_ms: float,
+    *,
+    duration_ms: float = 2000.0,
+    beat_progress: float | None = None,
+    root: str | Path | None = None,
+) -> Image.Image:
+    """Render an animated 8-bit L geometric/SVG reveal mask (255 = visible, 0 = hidden).
+
+    Supported shapes: iris_circle, diagonal_wipe, keyhole, blinds_bars, custom_svg_mask.
+    """
+    mtype = str(mask_cfg.get("type") or mask_cfg.get("shape") or "iris_circle").strip().lower()
+    u = _eval_mask_progress(mask_cfg, t_ms, duration_ms, beat_progress=beat_progress)
+    cx = float(mask_cfg.get("cx", 0.5)) * W
+    cy = float(mask_cfg.get("cy", 0.48)) * H
+    mask = Image.new("L", (W, H), 0)
+    d = ImageDraw.Draw(mask)
+
+    if mtype == "iris_circle":
+        max_r = max(
+            math.hypot(cx, cy),
+            math.hypot(W - cx, cy),
+            math.hypot(cx, H - cy),
+            math.hypot(W - cx, H - cy),
+        ) * 1.04
+        r = max_r * u
+        if r >= 1.0:
+            d.ellipse((cx - r, cy - r, cx + r, cy + r), fill=255)
+
+    elif mtype == "diagonal_wipe":
+        ang = math.radians(float(mask_cfg.get("angle_deg", 35.0)))
+        nx_v, ny_v = math.cos(ang), math.sin(ang)
+        yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
+        proj = xx * nx_v + yy * ny_v
+        p_min, p_max = float(proj.min()), float(proj.max())
+        span = max(1.0, p_max - p_min)
+        thresh = p_min + u * span
+        soft = max(2.0, float(mask_cfg.get("feather_px", 0.0)) * 2.0 + 2.0)
+        alpha = np.clip((thresh - proj) / soft + 0.5, 0.0, 1.0)
+        mask = Image.fromarray(np.clip(alpha * 255.0, 0, 255).astype(np.uint8), mode="L")
+
+    elif mtype == "keyhole":
+        scale_k = max(0.01, u * float(mask_cfg.get("max_scale", 1.35)))
+        base_r = min(W, H) * 0.24 * scale_k
+        head_cy = cy - base_r * 0.65
+        if base_r >= 2.0:
+            d.ellipse((cx - base_r, head_cy - base_r, cx + base_r, head_cy + base_r), fill=255)
+            top_w = base_r * 0.55
+            bot_w = base_r * 1.18
+            bot_y = head_cy + base_r * 3.1
+            d.polygon(
+                [
+                    (cx - top_w, head_cy + base_r * 0.45),
+                    (cx + top_w, head_cy + base_r * 0.45),
+                    (cx + bot_w, bot_y),
+                    (cx - bot_w, bot_y),
+                ],
+                fill=255,
+            )
+
+    elif mtype == "blinds_bars":
+        count = max(2, min(24, int(mask_cfg.get("count", 8))))
+        axis = str(mask_cfg.get("axis", "y")).strip().lower()
+        if axis == "x":
+            bar_w = W / float(count)
+            open_w = bar_w * u
+            for i in range(count):
+                x0 = int(round(i * bar_w))
+                x1 = int(round(x0 + open_w))
+                if x1 > x0:
+                    d.rectangle((x0, 0, x1, H), fill=255)
+        else:
+            bar_h = H / float(count)
+            open_h = bar_h * u
+            for i in range(count):
+                y0 = int(round(i * bar_h))
+                y1 = int(round(y0 + open_h))
+                if y1 > y0:
+                    d.rectangle((0, y0, W, y1), fill=255)
+
+    elif mtype == "custom_svg_mask":
+        svg_raw = str(mask_cfg.get("svg") or mask_cfg.get("svg_markup") or "").strip()
+        if not svg_raw and mask_cfg.get("svg_path"):
+            sp = Path(str(mask_cfg["svg_path"]))
+            if not sp.is_absolute() and root is not None:
+                sp = Path(root) / sp
+            if sp.is_file():
+                svg_raw = sp.read_text(encoding="utf-8", errors="ignore")
+        if svg_raw:
+            try:
+                elem = ET.fromstring(svg_raw)
+                vb = str(elem.attrib.get("viewBox") or "").replace(",", " ").split()
+                if len(vb) == 4:
+                    vx, vy, vw, vh = [float(v) for v in vb]
+                else:
+                    vx, vy = 0.0, 0.0
+                    vw = float(re.sub(r"[^0-9.]", "", str(elem.attrib.get("width") or W)) or W)
+                    vh = float(re.sub(r"[^0-9.]", "", str(elem.attrib.get("height") or H)) or H)
+                sx_base = W / max(1.0, vw)
+                sy_base = H / max(1.0, vh)
+                sc = max(0.01, u * float(mask_cfg.get("max_scale", 1.15)))
+
+                def _pt(x: float, y: float) -> tuple[float, float]:
+                    px = (x - vx) * sx_base
+                    py = (y - vy) * sy_base
+                    return (cx + (px - cx) * sc, cy + (py - cy) * sc)
+
+                for node in elem.iter():
+                    tag = node.tag.split("}")[-1].lower()
+                    if tag == "circle":
+                        rcx, rcy = float(node.attrib.get("cx", 0)), float(node.attrib.get("cy", 0))
+                        rr = float(node.attrib.get("r", 0))
+                        p0 = _pt(rcx - rr, rcy - rr)
+                        p1 = _pt(rcx + rr, rcy + rr)
+                        d.ellipse((p0[0], p0[1], p1[0], p1[1]), fill=255)
+                    elif tag == "ellipse":
+                        rcx, rcy = float(node.attrib.get("cx", 0)), float(node.attrib.get("cy", 0))
+                        rx, ry = float(node.attrib.get("rx", 0)), float(node.attrib.get("ry", 0))
+                        p0 = _pt(rcx - rx, rcy - ry)
+                        p1 = _pt(rcx + rx, rcy + ry)
+                        d.ellipse((p0[0], p0[1], p1[0], p1[1]), fill=255)
+                    elif tag == "rect":
+                        rx, ry = float(node.attrib.get("x", 0)), float(node.attrib.get("y", 0))
+                        rw, rh = float(node.attrib.get("width", 0)), float(node.attrib.get("height", 0))
+                        p0 = _pt(rx, ry)
+                        p1 = _pt(rx + rw, ry + rh)
+                        d.rectangle((p0[0], p0[1], p1[0], p1[1]), fill=255)
+                    elif tag in ("polygon", "polyline"):
+                        nums = [float(n) for n in re.findall(r"[-+]?(?:\d*\.\d+|\d+)", node.attrib.get("points", ""))]
+                        pts = [_pt(nums[j], nums[j + 1]) for j in range(0, len(nums) - 1, 2)]
+                        if len(pts) >= 3:
+                            d.polygon(pts, fill=255)
+                    elif tag == "path":
+                        for poly in _rasterize_svg_path_points(node.attrib.get("d", "")):
+                            tpts = [_pt(px, py) for px, py in poly]
+                            if len(tpts) >= 3:
+                                d.polygon(tpts, fill=255)
+            except Exception:
+                r = min(W, H) * 0.5 * u
+                d.ellipse((cx - r, cy - r, cx + r, cy + r), fill=255)
+
+    feather = float(mask_cfg.get("feather_px", 0.0))
+    if feather > 0.2 and mtype != "diagonal_wipe":
+        mask = mask.filter(ImageFilter.GaussianBlur(radius=min(40.0, feather)))
+    if mask_cfg.get("invert"):
+        mask = ImageOps.invert(mask)
+    return mask
+
+
+def apply_shape_mask(
+    im_rgba: Image.Image,
+    mask_l: Image.Image,
+    *,
+    matte_color: Any = None,
+    border_px: int = 0,
+    border_color: Any = "#F4F0E6",
+) -> Image.Image:
+    """Apply an 8-bit L geometric/SVG mask to an RGBA canvas or layer, with optional matte fill & rim border."""
+    src = im_rgba.convert("RGBA")
+    w, h = src.size
+    m = mask_l.convert("L")
+    if m.size != (w, h):
+        m = m.resize((w, h), Image.Resampling.BILINEAR)
+
+    m_arr = np.asarray(m, dtype=np.float32) / 255.0
+    s_arr = np.asarray(src, dtype=np.float32)
+
+    if matte_color is not None:
+        mc = np.array(_hex_rgba(matte_color, (12, 12, 14, 255)), dtype=np.float32)
+        out_rgb = s_arr[:, :, :3] * m_arr[:, :, None] + mc[:3][None, None, :] * (1.0 - m_arr[:, :, None])
+        out_a = np.full((h, w), 255.0, dtype=np.float32)
+        out = Image.fromarray(np.dstack([np.clip(out_rgb, 0, 255), out_a]).astype(np.uint8), mode="RGBA")
+    else:
+        out_a = np.clip(s_arr[:, :, 3] * m_arr, 0.0, 255.0)
+        out = Image.fromarray(np.dstack([s_arr[:, :, :3], out_a]).astype(np.uint8), mode="RGBA")
+
+    bp = max(0, min(24, int(border_px)))
+    if bp > 0:
+        k = bp * 2 + 1
+        dil = np.asarray(m.filter(ImageFilter.MaxFilter(size=min(31, k))), dtype=np.float32)
+        ero = np.asarray(m.filter(ImageFilter.MinFilter(size=min(31, k))), dtype=np.float32)
+        rim = np.clip((dil - ero) / 255.0, 0.0, 1.0)
+        bc = _hex_rgba(border_color, (244, 240, 230, 255))
+        rim_im = Image.fromarray(
+            np.dstack([
+                np.broadcast_to(np.array(bc[:3], dtype=np.uint8)[None, None, :], (h, w, 3)),
+                np.clip(rim * bc[3], 0, 255).astype(np.uint8),
+            ]),
+            mode="RGBA",
+        )
+        out.alpha_composite(rim_im)
+    return out
+
+
 def _copy_upright_asset(src_path: str, dst_path: Path) -> str:
     dst_path.parent.mkdir(parents=True, exist_ok=True)
     with Image.open(src_path) as im:
@@ -243,8 +554,8 @@ def _linear_motion_kfs(
         s0, s1 = 1.08, 1.15
         dx, dy = (8.0 if idx % 2 == 0 else -8.0), -4.0
 
-    s0 = max(min_scale, float(mc["scale_start"])) if mc.get("scale_start") is not None else max(min_scale, s0)
-    s1 = max(min_scale, float(mc["scale_end"])) if mc.get("scale_end") is not None else max(min_scale, s1)
+    s0 = max(0.25, float(mc["scale_start"])) if mc.get("scale_start") is not None else max(min_scale, s0)
+    s1 = max(0.25, float(mc["scale_end"])) if mc.get("scale_end") is not None else max(min_scale, s1)
     dx = float(mc["pan_x"]) if mc.get("pan_x") is not None else dx
     dy = float(mc["pan_y"]) if mc.get("pan_y") is not None else dy
     rot0 = float(mc.get("rot_start", 0.0))
@@ -391,6 +702,10 @@ def compile_shot_layers(
         fx["filmGrade"] = copy.deepcopy(shot_spec["film_grade"])
     if glob_mats:
         fx["globalMaterials"] = copy.deepcopy(glob_mats)
+    if shot_spec.get("shape_mask"):
+        fx["shapeMask"] = copy.deepcopy(shot_spec["shape_mask"])
+    if shot_spec.get("frame_echo"):
+        fx["frameEcho"] = copy.deepcopy(shot_spec["frame_echo"])
     if triggers:
         fx["beatTriggers"] = copy.deepcopy(triggers)
         fx["beatEventsMs"] = events_ms
