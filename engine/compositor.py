@@ -49,6 +49,17 @@ SPLIT_TONE_PRESETS: dict[str, dict] = {
         "grain": 0.026,
         "bloom": 0.06,
     },
+    "eastman_70s": {
+        "shadowTint": [0.84, 1.01, 1.05],
+        "highlightTint": [1.18, 1.04, 0.80],
+        "splitStrength": 0.55,
+        "shadowLift": 0.060,
+        "contrast": 1.09,
+        "saturation": 0.82,
+        "vignette": 0.22,
+        "grain": 0.028,
+        "bloom": 0.14,
+    },
     "high_contrast_bw": {
         "contrast": 1.24,
         "saturation": 0.0,
@@ -294,7 +305,7 @@ def apply_global_film_grade(img: Image.Image, t_ms: float, cfg: dict | bool | No
     st_p = SPLIT_TONE_PRESETS.get(preset) or {}
     bloom_amt = max(0.0, min(0.5, float(cfg_d.get("bloom", st_p.get("bloom", 0.0)))))
     has_custom_grade = any(
-        cfg_d.get(k) is not None for k in ("shadowTint", "highlightTint", "tint", "brightness", "contrast", "saturation")
+        cfg_d.get(k) is not None for k in ("shadowTint", "highlightTint", "tint", "brightness", "contrast", "saturation", "shadowLift")
     )
     if preset == "clean" and grain_amt <= 0.001 and vig_amt <= 0.001 and bloom_amt <= 0.001 and not has_custom_grade:
         return img
@@ -360,7 +371,15 @@ def apply_global_film_grade(img: Image.Image, t_ms: float, cfg: dict | bool | No
         tint_map = 1.0 + split_strength * (w_sh * (sh_t[None, None, :] - 1.0) + w_hi * (hi_t[None, None, :] - 1.0))
         arr = arr * tint_map
 
-    # Optional neon bloom (threshold > 175, downsample 1/4, blur r=8, upsample, additive blend)
+    # Optional 16mm / Eastmancolor lifted shadows (matte black floor with soft toe)
+    shadow_lift = max(0.0, min(0.20, float(cfg_d.get("shadowLift", st_p.get("shadowLift", 0.0)))))
+    if shadow_lift > 0.001:
+        lift_px = shadow_lift * 255.0
+        norm = np.clip(arr / 255.0, 0.0, 1.0)
+        # Soft shadow toe: lifts deep shadows most, preserves highlight roll-off
+        arr = arr + lift_px * ((1.0 - norm) ** 2.2)
+
+    # Optional neon/16mm bloom (threshold > 175, downsample 1/4, blur r=8, upsample, additive blend)
     h, w, _ = arr.shape
     if bloom_amt > 0.005:
         bright = np.clip((arr - 175.0) / 80.0, 0.0, 1.0) * arr

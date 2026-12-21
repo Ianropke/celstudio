@@ -133,22 +133,40 @@ def render_depth_parallax_frame(
     if depth_im.size != (w, h):
         depth_im = depth_im.resize((w, h), Image.Resampling.BILINEAR)
 
-    d = (np.asarray(depth_im.convert("L"), dtype=np.float32) / 255.0) - float(focus_depth)
+    # Smooth sharp depth discontinuities slightly to avoid jagged edge-tearing on silhouettes
+    blur_r = max(1.5, min(6.0, min(w, h) * 0.004))
+    depth_smooth = depth_im.convert("L").filter(ImageFilter.GaussianBlur(radius=blur_r))
+
+    d = (np.asarray(depth_smooth, dtype=np.float32) / 255.0) - float(focus_depth)
     d = np.clip(d * 1.45, -1.0, 1.0)
 
     # Mild overscan zoom around image center to hide opposite-direction edge reveals cleanly
-    pad_frac = min(0.14, (abs(sx) / max(1, w) + abs(sy) / max(1, h)) * 0.85 + 0.01)
+    pad_frac = min(0.14, (abs(sx) / max(1, w) + abs(sy) / max(1, h)) * 0.90 + 0.015)
     zoom = 1.0 / max(0.84, 1.0 - pad_frac)
 
     gx = np.linspace(0.0, w - 1.0, w, dtype=np.float32)[None, :]
     gy = np.linspace(0.0, h - 1.0, h, dtype=np.float32)[:, None]
 
     cx, cy = (w - 1.0) * 0.5, (h - 1.0) * 0.5
-    src_x = np.clip(np.rint(cx + (gx - cx) / zoom - sx * d).astype(np.int32), 0, w - 1)
-    src_y = np.clip(np.rint(cy + (gy - cy) / zoom - sy * d).astype(np.int32), 0, h - 1)
+    src_xf = np.clip(cx + (gx - cx) / zoom - sx * d, 0.0, w - 1.001)
+    src_yf = np.clip(cy + (gy - cy) / zoom - sy * d, 0.0, h - 1.001)
 
-    arr = np.asarray(rgb_im)
-    warped = arr[src_y, src_x]
+    # Vectorized bilinear interpolation for sub-pixel smooth 2.5D motion (zero nearest-neighbor stair-stepping)
+    x0 = np.floor(src_xf).astype(np.int32)
+    y0 = np.floor(src_yf).astype(np.int32)
+    x1 = np.minimum(x0 + 1, w - 1)
+    y1 = np.minimum(y0 + 1, h - 1)
+    fx = (src_xf - x0)[:, :, None]
+    fy = (src_yf - y0)[:, :, None]
+
+    arr = np.asarray(rgb_im, dtype=np.float32)
+    c00 = arr[y0, x0]
+    c10 = arr[y0, x1]
+    c01 = arr[y1, x0]
+    c11 = arr[y1, x1]
+    top = c00 * (1.0 - fx) + c10 * fx
+    bot = c01 * (1.0 - fx) + c11 * fx
+    warped = np.clip(top * (1.0 - fy) + bot * fy, 0.0, 255.0).astype(np.uint8)
     return Image.fromarray(warped, mode=rgb_im.mode)
 
 

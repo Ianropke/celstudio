@@ -113,6 +113,26 @@ THEME_PRESETS: dict[str, dict[str, Any]] = {
         "handheld": {"enabled": True, "ampPx": 2.2, "freqHz": 0.22, "rotDeg": 0.0},
         "depthParallax": {"shiftX": 0.78, "shiftY": 0.18, "focusDepth": 0.60, "maxShiftPx": 18.0},
     },
+    "eastman_70s": {
+        "name": "eastman_70s",
+        "styleMode": "classic",
+        "filmGrade": {
+            "preset": "eastman_70s",
+            "shadowTint": [0.84, 1.01, 1.05],
+            "highlightTint": [1.18, 1.04, 0.80],
+            "splitStrength": 0.55,
+            "shadowLift": 0.060,
+            "contrast": 1.09,
+            "saturation": 0.82,
+            "vignette": 0.22,
+            "grain": 0.028,
+            "bloom": 0.14,
+        },
+        "ambient": None,
+        "handheld": {"enabled": True, "ampPx": 2.2, "freqHz": 0.20, "rotDeg": 0.0},
+        "depthParallax": {"shiftX": 0.65, "shiftY": 0.16, "focusDepth": 0.56, "maxShiftPx": 18.0},
+        "depthDof": {"enabled": False},
+    },
     "high_contrast_bw": {
         "name": "high_contrast_bw",
         "styleMode": "classic",
@@ -152,6 +172,8 @@ def resolve_theme_config(theme: str | dict[str, Any] | None) -> dict[str, Any]:
         chosen = "miami_vice"
     elif "neon" in raw or "noir" in raw or "night" in raw or "aften" in raw or "nat" in raw:
         chosen = "neon_noir"
+    elif "70" in raw or "eastman" in raw or "16mm" in raw or "expedition" in raw or "ekspedition" in raw:
+        chosen = "eastman_70s"
     elif "golden" in raw or "sunset" in raw or "solnedgang" in raw or "amber" in raw:
         chosen = "golden_hour"
     elif "comic" in raw or "spider" in raw or "tegneserie" in raw:
@@ -202,26 +224,53 @@ def _copy_exif_upright(src_path: str, dst_path: Path) -> tuple[int, int]:
         return up.size
 
 
-def _motion_keyframes(W: int, H: int, total_dur_ms: int, energy_tier: str, idx: int) -> list[dict[str, Any]]:
+def _motion_keyframes(
+    W: int,
+    H: int,
+    total_dur_ms: int,
+    energy_tier: str,
+    idx: int,
+    *,
+    anchor_x: float = 0.5,
+    anchor_y: float = 0.5,
+    scale_start: float | None = None,
+    scale_end: float | None = None,
+    pan_x: float | None = None,
+    pan_y: float | None = None,
+) -> list[dict[str, Any]]:
     """Generate continuous linear motion keyframes across full handle-padded duration (zero frozen handles)."""
-    cx, cy = W / 2.0, H / 2.0
+    ax = max(0.25, min(0.75, float(anchor_x)))
+    ay = max(0.25, min(0.75, float(anchor_y)))
     if energy_tier == "peak":
-        s0, s1 = (1.12, 1.24) if idx % 2 == 0 else (1.22, 1.12)
-        dx = 22.0 if idx % 2 == 0 else -22.0
-        dy = -10.0 if idx % 3 == 0 else 10.0
+        def_s0, def_s1 = (1.15, 1.25) if idx % 2 == 0 else (1.24, 1.15)
+        def_dx = 20.0 if idx % 2 == 0 else -20.0
+        def_dy = -8.0 if idx % 3 == 0 else 8.0
     elif energy_tier == "rising":
-        s0, s1 = 1.12, 1.22
-        dx = 16.0 if idx % 2 == 0 else -16.0
-        dy = -6.0
+        def_s0, def_s1 = 1.15, 1.23
+        def_dx = 14.0 if idx % 2 == 0 else -14.0
+        def_dy = -6.0
     else:
-        s0, s1 = 1.12, 1.18
-        dx = 8.0 if idx % 2 == 0 else -8.0
-        dy = -4.0
+        def_s0, def_s1 = 1.15, 1.21
+        def_dx = 8.0 if idx % 2 == 0 else -8.0
+        def_dy = -4.0
+
+    s0 = max(1.15, float(scale_start)) if scale_start is not None else def_s0
+    s1 = max(1.15, float(scale_end)) if scale_end is not None else def_s1
+    dx = float(pan_x) if pan_x is not None else def_dx
+    dy = float(pan_y) if pan_y is not None else def_dy
+
+    # Asymmetric framing offset kept safely inside overscan margin so cover-fit never exposes borders
+    min_s = min(s0, s1)
+    max_off_x = max(0.0, (W * (min_s - 1.0)) * 0.42 - abs(dx) * 0.5 - 12.0)
+    max_off_y = max(0.0, (H * (min_s - 1.0)) * 0.42 - abs(dy) * 0.5 - 12.0)
+    off_x = max(-max_off_x, min(max_off_x, (0.5 - ax) * W * 0.35))
+    off_y = max(-max_off_y, min(max_off_y, (0.5 - ay) * H * 0.35))
+    cx, cy = W / 2.0 + off_x, H / 2.0 + off_y
 
     # Linear ease across [0, total_dur_ms] guarantees measurable motion throughout pre- and post-handles.
     return [
-        {"t": 0, "x": round(cx - dx * 0.5, 2), "y": round(cy - dy * 0.5, 2), "scale": s0, "ease": "linear"},
-        {"t": int(total_dur_ms), "x": round(cx + dx * 0.5, 2), "y": round(cy + dy * 0.5, 2), "scale": s1, "ease": "linear"},
+        {"t": 0, "x": round(cx - dx * 0.5, 2), "y": round(cy - dy * 0.5, 2), "scale": round(s0, 4), "ease": "linear"},
+        {"t": int(total_dur_ms), "x": round(cx + dx * 0.5, 2), "y": round(cy + dy * 0.5, 2), "scale": round(s1, 4), "ease": "linear"},
     ]
 
 
@@ -283,6 +332,17 @@ def build_reel_clips(
                 "energy_tier": str(sp.get("energy_tier") or "rising"),
                 "beat_start_sec": float(sp.get("beat_start_sec") or 0.0),
                 "beat_end_sec": float(sp.get("beat_end_sec") or 0.0),
+                "anchor_x": float(sp.get("anchor_x", 0.5)),
+                "anchor_y": float(sp.get("anchor_y", 0.5)),
+                "scale_start": sp.get("scale_start"),
+                "scale_end": sp.get("scale_end"),
+                "pan_x": sp.get("pan_x"),
+                "pan_y": sp.get("pan_y"),
+                "enable_depth": sp.get("enable_depth"),
+                "enable_depth_dof": sp.get("enable_depth_dof"),
+                "focus_depth": sp.get("focus_depth"),
+                "max_shift_px": sp.get("max_shift_px"),
+                "fit_center": sp.get("fit_center"),
             })
     elif bmap and bmap.get("segments"):
         for i, bseg in enumerate(bmap["segments"]):
@@ -345,12 +405,21 @@ def build_reel_clips(
             "type": "image",
             "file": img_name,
             "fit": "cover",
+            "fitCenter": spec.get("fit_center") or [0.5, 0.5],
             "parallax": 1.0,
             "visible": True,
             "opacity": 1.0,
             "inMs": 0,
             "outMs": total_ms,
-            "keyframes": _motion_keyframes(W, H, total_ms, tier, idx),
+            "keyframes": _motion_keyframes(
+                W, H, total_ms, tier, idx,
+                anchor_x=float(spec.get("anchor_x", 0.5)),
+                anchor_y=float(spec.get("anchor_y", 0.5)),
+                scale_start=spec.get("scale_start"),
+                scale_end=spec.get("scale_end"),
+                pan_x=spec.get("pan_x"),
+                pan_y=spec.get("pan_y"),
+            ),
         }
 
         fx: dict[str, Any] = {
@@ -360,12 +429,16 @@ def build_reel_clips(
             hh = copy.deepcopy(theme_cfg["handheld"])
             hh["rotDeg"] = 0.0
             if tier == "peak":
-                hh["ampPx"] = round(float(hh.get("ampPx", 2.5)) * 1.4, 2)
+                hh["ampPx"] = round(float(hh.get("ampPx", 2.5)) * 1.35, 2)
             fx["handheld"] = hh
         if theme_cfg.get("ambient"):
             fx["ambient"] = copy.deepcopy(theme_cfg["ambient"])
 
-        if enable_neural_depth:
+        use_depth_for_clip = enable_neural_depth if spec.get("enable_depth") is None else bool(spec.get("enable_depth"))
+        theme_dof_cfg = theme_cfg.get("depthDof")
+        default_dof = True if theme_dof_cfg is None else bool(theme_dof_cfg.get("enabled", True))
+        use_dof_for_clip = default_dof if spec.get("enable_depth_dof") is None else bool(spec.get("enable_depth_dof"))
+        if use_depth_for_clip:
             d_rel = "reel_depth.png"
             d_abs = str(assets_dir / d_rel)
             try:
@@ -374,9 +447,14 @@ def build_reel_clips(
                     dp = copy.deepcopy(theme_cfg.get("depthParallax") or {"shiftX": 0.85, "shiftY": 0.22, "focusDepth": 0.58, "maxShiftPx": 22.0})
                     if idx % 2 == 1:
                         dp["shiftX"] = -abs(float(dp.get("shiftX", 0.85)))
+                    if spec.get("focus_depth") is not None:
+                        dp["focusDepth"] = float(spec["focus_depth"])
+                    if spec.get("max_shift_px") is not None:
+                        dp["maxShiftPx"] = float(spec["max_shift_px"])
                     base_layer["depthMap"] = d_rel
                     base_layer["depthParallax"] = dp
-                    fx["depthDof"] = {"depthMap": d_rel, "focusDepth": dp.get("focusDepth", 0.58), "blurRadius": 4.5, "focusBand": 0.20}
+                    if use_dof_for_clip:
+                        fx["depthDof"] = {"depthMap": d_rel, "focusDepth": dp.get("focusDepth", 0.58), "blurRadius": 4.5, "focusBand": 0.20}
             except Exception:
                 pass
 

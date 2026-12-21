@@ -585,6 +585,9 @@ def build_beat_map(
     target_bpm: float | None = None,
     auto_anchor: bool = True,
     fps: int = 30,
+    pacing: str = "auto",
+    min_peak_clip_sec: float | None = None,
+    allowed_transitions: list[str] | None = None,
     out_path: Path | str | None = None,
     export_excerpt_path: Path | str | None = None,
 ) -> dict:
@@ -761,6 +764,13 @@ def build_beat_map(
         raw_lm = later[0] if later else min(1.4, max(0.5, excerpt_dur * 0.4))
     landmark_sec = _q(raw_lm)
 
+    allowed_trans_set = set(allowed_transitions) if allowed_transitions else None
+
+    def _pick_trans(cand: str) -> str:
+        if allowed_trans_set is None or cand in allowed_trans_set:
+            return cand
+        return "cut"
+
     def _style_for_tier(tier: str, is_lm: bool, seg_idx: int) -> dict:
         if is_lm:
             return {
@@ -772,8 +782,9 @@ def build_beat_map(
                 "recommended_motion": "punch_in",
             }
         if tier == "peak":
+            raw_t = "flash_white" if seg_idx % 4 == 0 else ("zoom_in" if seg_idx % 3 == 0 else "cut")
             return {
-                "recommended_transition": "flash_white" if seg_idx % 4 == 0 else ("zoom_in" if seg_idx % 3 == 0 else "cut"),
+                "recommended_transition": _pick_trans(raw_t),
                 "recommended_zoom_start": 1.0 if seg_idx % 2 == 0 else 1.18,
                 "recommended_zoom_end": 1.22 if seg_idx % 2 == 0 else 1.0,
                 "recommended_zoom_ease": "punch_in" if seg_idx % 2 == 0 else "punch_out",
@@ -781,16 +792,18 @@ def build_beat_map(
                 "recommended_motion": "beat_punch",
             }
         if tier == "rising":
+            raw_t = "smooth_left" if seg_idx % 3 == 0 else "cut"
             return {
-                "recommended_transition": "smooth_left" if seg_idx % 3 == 0 else "cut",
+                "recommended_transition": _pick_trans(raw_t),
                 "recommended_zoom_start": 1.0,
                 "recommended_zoom_end": 1.14,
                 "recommended_zoom_ease": "ease_out",
                 "recommended_speed_ramp": "ramp_out",
                 "recommended_motion": "dynamic_push",
             }
+        raw_t = "dissolve" if seg_idx > 0 else "cut"
         return {
-            "recommended_transition": "dissolve" if seg_idx > 0 else "cut",
+            "recommended_transition": _pick_trans(raw_t),
             "recommended_zoom_start": 1.0,
             "recommended_zoom_end": 1.07,
             "recommended_zoom_ease": "ease_in_out",
@@ -812,14 +825,36 @@ def build_beat_map(
         cur_t = landmark_sec
         seg_idx = 1
         beat_period = 60.0 / max(40.0, beat_info["bpm"])
+        pacing_norm = str(pacing or "auto").strip().lower()
+        min_peak_s = float(min_peak_clip_sec) if min_peak_clip_sec is not None else None
         while cur_t < excerpt_dur - 0.15:
             sec = _section_at(cur_t)
             tier = sec["energy_tier"]
-            step_beats = 4 if tier == "low" else (2 if tier == "rising" else (1 if beat_period >= 0.38 else 2))
+            if pacing_norm == "slow":
+                step_beats = 4
+            elif pacing_norm == "2_beats":
+                step_beats = 4 if tier == "low" else 2
+            elif pacing_norm == "1_beat":
+                step_beats = 4 if tier == "low" else (2 if tier == "rising" else 1)
+            else:
+                if tier == "low":
+                    step_beats = 4
+                elif tier == "rising":
+                    step_beats = 2
+                else:
+                    if min_peak_s is not None and min_peak_s > 0.0:
+                        step_beats = max(1, int(math.ceil((min_peak_s - 1e-6) / max(0.05, beat_period))))
+                    else:
+                        step_beats = 1 if beat_period >= 0.38 else 2
             future_beats = [b for b in beats_sec if b > cur_t + 0.08]
             if len(future_beats) >= step_beats:
                 cand_end = future_beats[step_beats - 1]
-                if tier == "low":
+                if tier == "peak" and min_peak_s is not None and cand_end - cur_t < min_peak_s - 0.03:
+                    bi = step_beats
+                    while cand_end - cur_t < min_peak_s - 0.03 and bi < len(future_beats):
+                        cand_end = future_beats[bi]
+                        bi += 1
+                elif tier == "low":
                     bi = step_beats
                     while cand_end - cur_t < 2.0 and bi < len(future_beats):
                         cand_end = future_beats[bi]

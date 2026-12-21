@@ -658,6 +658,8 @@ def resolve_song_guide(
     start_sec: float | str | None = None,
     end_sec: float | str | None = None,
     max_duration_sec: float = 30.0,
+    pacing: str = "auto",
+    min_peak_clip_sec: float | None = None,
     build_map: bool = False,
     out_beat_map_path: Path | str | None = None,
     fps: int = 30,
@@ -776,6 +778,8 @@ def resolve_song_guide(
             target_bpm=None,
             auto_anchor=(req_start is None),
             fps=fps,
+            pacing=pacing,
+            min_peak_clip_sec=min_peak_clip_sec,
             out_path=out_beat_map_path,
         )
         result["selected_window"] = {"start_sec": win_s, "end_sec": win_e, "start_tc": format_sync_tc(win_s), "end_tc": format_sync_tc(win_e)}

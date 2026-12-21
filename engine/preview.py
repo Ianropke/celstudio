@@ -39,7 +39,7 @@ def _film_grade_requires_cpu(fg_cfg) -> bool:
     preset = str(fg_cfg.get("preset", "")).lower()
     if preset in SPLIT_TONE_PRESETS:
         return True
-    for k in ("shadowTint", "highlightTint", "tint", "bloom", "brightness", "forceCpuGrade"):
+    for k in ("shadowTint", "highlightTint", "tint", "bloom", "brightness", "shadowLift", "forceCpuGrade"):
         val = fg_cfg.get(k)
         if val is not None and val is not False and val != 0 and val != 0.0:
             if k == "brightness" and abs(float(val) - 1.0) <= 0.005:
@@ -219,42 +219,31 @@ def _paste(canvas, sprite, m, alpha=1.0, pivot=(0.5, 0.5), occlusion_mask=None, 
     cw, ch = canvas.size
     mode = (blend_mode or "normal").strip().lower()
 
-    # Axis-aligned fast-path (no rotation, positive scale, no occlusion mask -> bypass AFFINE)
+    # Axis-aligned sub-pixel fast-path (no rotation, positive scale, full-coverage -> exact float box, zero 1px jitter)
     if abs(b) < 1e-4 and abs(c) < 1e-4 and a > 0.01 and d > 0.01 and occlusion_mask is None:
         dw = iw * a
         dh = ih * d
-        dx0 = max(0, int(math.floor(tx)))
-        dy0 = max(0, int(math.floor(ty)))
-        dx1 = min(cw, int(math.ceil(tx + dw)))
-        dy1 = min(ch, int(math.ceil(ty + dh)))
-        if dx1 <= dx0 or dy1 <= dy0:
-            return
-        sx0 = max(0, int(math.floor((dx0 - tx) / a)))
-        sy0 = max(0, int(math.floor((dy0 - ty) / d)))
-        sx1 = min(iw, int(math.ceil((dx1 - tx) / a)))
-        sy1 = min(ih, int(math.ceil((dy1 - ty) / d)))
-        if sx1 <= sx0 or sy1 <= sy0:
-            return
-        sub_dx0 = int(round(tx + sx0 * a))
-        sub_dy0 = int(round(ty + sy0 * d))
-        sub_dx1 = int(round(tx + sx1 * a))
-        sub_dy1 = int(round(ty + sy1 * d))
-        rw, rh = max(1, sub_dx1 - sub_dx0), max(1, sub_dy1 - sub_dy0)
-        sub = sprite.crop((sx0, sy0, sx1, sy1)).resize((rw, rh), Image.Resampling.BILINEAR)
-        if alpha < 1.0:
-            sub.putalpha(sub.getchannel("A").point(lambda v: int(v * alpha)))
-        cx0, cy0 = max(0, sub_dx0), max(0, sub_dy0)
-        cx1, cy1 = min(cw, sub_dx1), min(ch, sub_dy1)
+        cx0 = max(0, int(math.floor(tx)))
+        cy0 = max(0, int(math.floor(ty)))
+        cx1 = min(cw, int(math.ceil(tx + dw)))
+        cy1 = min(ch, int(math.ceil(ty + dh)))
         if cx1 <= cx0 or cy1 <= cy0:
             return
-        if cx0 != sub_dx0 or cy0 != sub_dy0 or cx1 != sub_dx1 or cy1 != sub_dy1:
-            sub = sub.crop((cx0 - sub_dx0, cy0 - sub_dy0, cx1 - sub_dx0, cy1 - sub_dy0))
-        if mode == "normal":
-            canvas.alpha_composite(sub, (cx0, cy0))
-        else:
-            patch = blend_rgba(canvas.crop((cx0, cy0, cx1, cy1)), sub, mode=mode)
-            canvas.paste(patch, (cx0, cy0))
-        return
+        u0 = (cx0 - tx) / a
+        v0 = (cy0 - ty) / d
+        u1 = (cx1 - tx) / a
+        v1 = (cy1 - ty) / d
+        # Only use box-resize fast-path when destination rect maps cleanly inside sprite bounds
+        if u0 >= 0.0 and v0 >= 0.0 and u1 <= float(iw) and v1 <= float(ih):
+            sub = sprite.resize((cx1 - cx0, cy1 - cy0), resample=Image.Resampling.BILINEAR, box=(u0, v0, u1, v1))
+            if alpha < 1.0:
+                sub.putalpha(sub.getchannel("A").point(lambda v: int(v * alpha)))
+            if mode == "normal":
+                canvas.alpha_composite(sub, (cx0, cy0))
+            else:
+                patch = blend_rgba(canvas.crop((cx0, cy0, cx1, cy1)), sub, mode=mode)
+                canvas.paste(patch, (cx0, cy0))
+            return
 
     inv = _invert(full)
     if inv is None:
@@ -800,11 +789,16 @@ class SceneRenderer:
                 im = self._img(fp, spiderverse_filter=use_sv_filter)
                 if im is not None:
                     if layer.get("fit") == "cover" and im.size != (W, H):
-                        fit_key = (fp, bool(use_sv_filter), "cover", W, H)
+                        fc_raw = layer.get("fitCenter")
+                        if isinstance(fc_raw, (list, tuple)) and len(fc_raw) >= 2:
+                            fc = (max(0.0, min(1.0, float(fc_raw[0]))), max(0.0, min(1.0, float(fc_raw[1]))))
+                        else:
+                            fc = (0.5, 0.5)
+                        fit_key = (fp, bool(use_sv_filter), "cover", W, H, round(fc[0], 3), round(fc[1], 3))
                         if fit_key not in self._img_cache:
-                            self._img_cache[fit_key] = ImageOps.fit(im, (W, H), method=Image.Resampling.BILINEAR)
+                            self._img_cache[fit_key] = ImageOps.fit(im, (W, H), method=Image.Resampling.LANCZOS, centering=fc)
                         im = self._img_cache[fit_key]
-                        fp = f"{fp}#cover{W}x{H}"
+                        fp = f"{fp}#cover{W}x{H}_{fc[0]:.2f}_{fc[1]:.2f}"
                     dp_cfg = layer.get("depthParallax")
                     if dp_cfg and layer.get("depthMap") and use_camera:
                         dp_path = _resolve_asset_path(self.root, sc["id"], layer["depthMap"])
