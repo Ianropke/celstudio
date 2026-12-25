@@ -1,0 +1,16 @@
+{
+  "direction-schema-and-safe-zone-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "write_file|edit_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./.agents/skills/kreativ-indsparker/scripts/validate_direction_hook.py",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}
