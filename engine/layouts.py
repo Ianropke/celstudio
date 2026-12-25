@@ -620,16 +620,78 @@ def _make_typography_layers(
     return out
 
 
-def _panel_rects_for_layout(layout_type: str, W: int, H: int, gutter: int = 12) -> tuple[list[list[int]], list[list[int]]]:
+def evaluate_parallax_safety(
+    motion_cfg: dict[str, Any] | None,
+    *,
+    has_subject_planes: bool = False,
+    depth_parallax_cfg: dict[str, Any] | None = None,
+    scene_tags: list[str] | None = None,
+    W: int = 1080,
+) -> dict[str, Any]:
+    """Return 2.5D parallax safety metadata & warnings for shots with separated FG/BG planes.
+
+    Recommended behind-cutout envelope: 10-20% lateral shift with 10-15% overscan crop margin;
+    emits explicit warning on sharp perspective grids / architectural corridors.
+    """
+    mc = motion_cfg or {}
+    warnings: list[str] = []
+    pan_x = abs(float(mc.get("pan_x") or 0.0))
+    shift_pct = round((pan_x / max(1.0, float(W))) * 100.0, 2)
+    s0 = float(mc.get("scale_start") or 1.10)
+    s1 = float(mc.get("scale_end") or 1.15)
+    min_scale = min(s0, s1)
+    crop_margin_pct = round(max(0.0, (min_scale - 1.0) * 100.0), 2)
+
+    if has_subject_planes:
+        if shift_pct > 20.0:
+            warnings.append(
+                f"2.5D-parallax forskydning ({shift_pct:.1f}%) overstiger anbefalet 10–20% bag fritlagt FG "
+                "(risiko for synlig baggrunds-søm)."
+            )
+        if crop_margin_pct < 10.0:
+            warnings.append(
+                f"Crop-margin ({crop_margin_pct:.1f}%) under anbefalet 10–15% overscan bag fritlagt FG "
+                "(risiko for sorte kanter ved 2.5D-parallax)."
+            )
+        tags_low = {str(t).strip().lower() for t in (scene_tags or [])}
+        if tags_low & {"perspective_grid", "architecture", "corridor", "tiles", "lines", "bridge"}:
+            warnings.append(
+                "Skarpt perspektivgitter detekteret bag fritlagt FG: hold 2.5D-parallax <= 12% for at undgå synlig bøjning."
+            )
+
+    return {
+        "hasSubjectPlanes": bool(has_subject_planes),
+        "shiftPct": shift_pct,
+        "cropMarginPct": crop_margin_pct,
+        "recommendedShiftPct": [10, 20],
+        "recommendedCropMarginPct": [10, 15],
+        "warnings": warnings,
+    }
+
+
+def _panel_rects_for_layout(
+    layout_type: str,
+    W: int,
+    H: int,
+    gutter: int = 12,
+    *,
+    orientation: str = "stacked",
+    safe_zone_inset: bool = False,
+) -> tuple[list[list[int]], list[list[int]]]:
     """Return (panel_rects, gutter_lines) for multi-panel layouts."""
-    if layout_type == "split_2h":
+    eff_type = layout_type
+    if layout_type == "split_2v" and str(orientation or "stacked").strip().lower() == "side_by_side":
+        eff_type = "split_2h"
+    if eff_type == "split_2h":
         mx = W // 2
         g2 = gutter // 2
         return [[0, 0, mx - g2, H], [mx + g2, 0, W, H]], [[mx, 0, mx, H]]
-    if layout_type == "split_2v":
-        my = H // 2
+    if eff_type == "split_2v":
+        y_top = int(round(H * 0.148)) if safe_zone_inset else 0
+        y_bot = int(round(H * 0.781)) if safe_zone_inset else H
+        my = (y_top + y_bot) // 2
         g2 = gutter // 2
-        return [[0, 0, W, my - g2], [0, my + g2, W, H]], [[0, my, W, my]]
+        return [[0, y_top, W, my - g2], [0, my + g2, W, y_bot]], [[0, my, W, my]]
     if layout_type == "split_3":
         h3 = H // 3
         g2 = gutter // 2
@@ -674,7 +736,17 @@ def compile_shot_layers(
     stepped_fps = shot_spec.get("stepped_fps")
     fg_mats = list(shot_spec.get("fg_materials") or [])
     bg_mats = list(shot_spec.get("bg_materials") or [])
-    glob_mats = list(shot_spec.get("global_materials") or [])
+    raw_glob_mats = list(shot_spec.get("global_materials") or [])
+    glob_mats: list[dict[str, Any]] = []
+    # Route layer-targeted material ops (v11.0): fg_only -> fg_mats, inpainted_bg_only -> bg_mats
+    for op_cfg in raw_glob_mats:
+        tl = str((op_cfg or {}).get("target_layer") or "all").strip().lower()
+        if tl == "fg_only":
+            fg_mats.append(copy.deepcopy(op_cfg))
+        elif tl == "inpainted_bg_only":
+            bg_mats.append(copy.deepcopy(op_cfg))
+        else:
+            glob_mats.append(copy.deepcopy(op_cfg))
     triggers = list(shot_spec.get("beat_triggers") or [])
     typography = list(shot_spec.get("typography") or [])
     motion_cfg = dict(shot_spec.get("motion") or {})
@@ -709,6 +781,25 @@ def compile_shot_layers(
     if triggers:
         fx["beatTriggers"] = copy.deepcopy(triggers)
         fx["beatEventsMs"] = events_ms
+
+    # 2.5D parallax safety metadata & 9:16 split_2v orientation warning
+    fx["parallaxSafety"] = evaluate_parallax_safety(
+        motion_cfg,
+        has_subject_planes=bool(shot_spec.get("needs_subject_planes")),
+        scene_tags=shot_spec.get("scene_tags") or layout.get("scene_tags"),
+        W=W,
+    )
+    if ltype in ("split_2v", "split_2h") and H > W:
+        orient = str(layout.get("orientation") or ("side_by_side" if ltype == "split_2h" else "stacked")).strip().lower()
+        if orient == "side_by_side":
+            fx["layoutSafety"] = {
+                "orientation": "side_by_side",
+                "warnings": [
+                    "50/50 lodret split i 9:16 kan klippe motiver ved midterlinjen og kollidere med højre 130 px IG-knapkolonne; anbefal orientation='stacked'."
+                ],
+            }
+        else:
+            fx["layoutSafety"] = {"orientation": "stacked", "warnings": []}
 
     # --- Case 1: Pure Interlude Typography Card ---
     if ltype == "interlude_card":
@@ -912,7 +1003,14 @@ def compile_shot_layers(
     # --- Case 4: Multi-panel Split Screens (split_2h, split_2v, split_3, grid_2x2) ---
     if ltype in ("split_2h", "split_2v", "split_3", "grid_2x2"):
         gutter = int(layout.get("gutter_px", 12))
-        rects, g_lines = _panel_rects_for_layout(ltype, W, H, gutter=gutter)
+        rects, g_lines = _panel_rects_for_layout(
+            ltype,
+            W,
+            H,
+            gutter=gutter,
+            orientation=str(layout.get("orientation") or "stacked"),
+            safe_zone_inset=bool(layout.get("safe_zone_inset", False)),
+        )
         panel_mats_list = layout.get("panel_materials") or []
         for p_i, rect in enumerate(rects):
             src_img = abs_images[p_i % len(abs_images)]

@@ -13,6 +13,10 @@ from pathlib import Path
 from typing import Any
 
 DIRECTION_VERSION = "1.0"
+DIRECTION_VERSION_V2 = "2.0"
+SUPPORTED_DIRECTION_VERSIONS = {"1.0", "1.1", "2.0"}
+SUPPORTED_TARGET_LAYERS = {"all", "fg_only", "inpainted_bg_only"}
+SUPPORTED_LYRIC_MODES = {"kinetic_line", "word_pop", "karaoke_fill"}
 
 SUPPORTED_ASPECTS = {"9:16", "4:5", "1:1", "16:9"}
 
@@ -111,6 +115,15 @@ def _validate_material_stack(stack: Any, ctx_label: str, errors: list[str]) -> l
         else:
             norm = copy.deepcopy(op_cfg)
             norm["op"] = op
+            tl = norm.get("target_layer")
+            if tl is not None:
+                tl_s = str(tl).strip().lower()
+                if tl_s not in SUPPORTED_TARGET_LAYERS:
+                    errors.append(
+                        f"{ctx_label}[{i}].target_layer ukendt: '{tl_s}' (brug en af {sorted(SUPPORTED_TARGET_LAYERS)})."
+                    )
+                else:
+                    norm["target_layer"] = tl_s
             out.append(norm)
     return out
 
@@ -170,8 +183,238 @@ def _validate_frame_echo(echo_cfg: Any, ctx_label: str, errors: list[str]) -> di
     return norm
 
 
+def _validate_lyrics_cfg(lyrics_cfg: Any, errors: list[str]) -> dict[str, Any] | None:
+    if lyrics_cfg is None:
+        return None
+    if not isinstance(lyrics_cfg, dict):
+        errors.append("'lyrics' skal være et objekt.")
+        return None
+    norm = copy.deepcopy(lyrics_cfg)
+    mode = str(norm.get("mode") or "kinetic_line").strip().lower()
+    if mode not in SUPPORTED_LYRIC_MODES:
+        errors.append(f"lyrics.mode ukendt: '{mode}' (brug en af {sorted(SUPPORTED_LYRIC_MODES)}).")
+    zb = str(norm.get("z_band") or "over_subject").strip().lower()
+    if zb not in SUPPORTED_Z_BANDS:
+        errors.append(f"lyrics.z_band ukendt: '{zb}'.")
+    rs = int(norm.get("render_scale", 2))
+    if rs not in (1, 2):
+        errors.append(f"lyrics.render_scale ({rs}) skal være 1 eller 2.")
+    norm["mode"] = mode
+    norm["z_band"] = zb
+    norm["render_scale"] = rs
+    return norm
+
+
+def upgrade_direction_to_v2(direction: dict[str, Any]) -> dict[str, Any]:
+    """Convert a v1.0/v1.1 array-based direction dict to v2.0 EASE (events map + event_order)."""
+    doc = copy.deepcopy(direction)
+    if isinstance(doc.get("events"), dict) and isinstance(doc.get("event_order"), list):
+        doc["direction_version"] = DIRECTION_VERSION_V2
+        return doc
+    events: dict[str, dict[str, Any]] = {}
+    event_order: list[str] = []
+    for i, sh in enumerate(doc.get("shots") or []):
+        if not isinstance(sh, dict):
+            continue
+        eid = str(sh.get("id") or f"s{i + 1:02d}").strip()
+        while eid in events:
+            eid = f"{eid}_{i + 1}"
+        ev = copy.deepcopy(sh)
+        ev["id"] = eid
+        events[eid] = ev
+        event_order.append(eid)
+    doc["direction_version"] = DIRECTION_VERSION_V2
+    doc["events"] = events
+    doc["event_order"] = event_order
+    doc.pop("shots", None)
+    return doc
+
+
+def downgrade_direction_to_v1_shots(direction: dict[str, Any]) -> list[dict[str, Any]]:
+    """Extract ordered shot dicts from either v2.0 EASE (events + event_order) or v1.0/v1.1 shots."""
+    if isinstance(direction.get("events"), dict) and isinstance(direction.get("event_order"), list):
+        evs = direction["events"]
+        out: list[dict[str, Any]] = []
+        for eid in direction["event_order"]:
+            if eid in evs and isinstance(evs[eid], dict):
+                item = copy.deepcopy(evs[eid])
+                item.setdefault("id", eid)
+                out.append(item)
+        return out
+    return [copy.deepcopy(s) for s in (direction.get("shots") or []) if isinstance(s, dict)]
+
+
+def _unescape_ptr_token(tok: str) -> str:
+    return tok.replace("~1", "/").replace("~0", "~")
+
+
+def _parse_json_pointer(ptr: str) -> list[str]:
+    if ptr == "":
+        return []
+    if not ptr.startswith("/"):
+        raise ValueError(f"Ugyldig RFC 6901 JSON Pointer (skal starte med '/'): {ptr!r}")
+    return [_unescape_ptr_token(t) for t in ptr.split("/")[1:]]
+
+
+def _resolve_parent(doc: Any, tokens: list[str]) -> tuple[Any, str]:
+    cur = doc
+    for tok in tokens[:-1]:
+        if isinstance(cur, dict):
+            if tok not in cur:
+                raise KeyError(f"JSON Pointer-sti findes ikke: nøgle '{tok}' mangler.")
+            cur = cur[tok]
+        elif isinstance(cur, list):
+            idx = int(tok)
+            cur = cur[idx]
+        else:
+            raise TypeError(f"Kan ikke traversere gennem {type(cur).__name__} ved '{tok}'.")
+    return cur, tokens[-1]
+
+
+def _ptr_get(doc: Any, ptr: str) -> Any:
+    cur = doc
+    for tok in _parse_json_pointer(ptr):
+        if isinstance(cur, dict):
+            cur = cur[tok]
+        elif isinstance(cur, list):
+            cur = cur[int(tok)]
+        else:
+            raise TypeError(f"Kan ikke læse '{tok}' i {type(cur).__name__}.")
+    return cur
+
+
+def _ptr_add(doc: Any, ptr: str, val: Any) -> Any:
+    tokens = _parse_json_pointer(ptr)
+    if not tokens:
+        return copy.deepcopy(val)
+    parent, key = _resolve_parent(doc, tokens)
+    if isinstance(parent, dict):
+        parent[key] = copy.deepcopy(val)
+    elif isinstance(parent, list):
+        if key == "-":
+            parent.append(copy.deepcopy(val))
+        else:
+            idx = int(key)
+            if idx < 0 or idx > len(parent):
+                raise IndexError(f"Liste-indeks ude af område ved add: {idx}")
+            parent.insert(idx, copy.deepcopy(val))
+    else:
+        raise TypeError(f"Kan ikke udføre 'add' på {type(parent).__name__}.")
+    return doc
+
+
+def _ptr_remove(doc: Any, ptr: str) -> tuple[Any, Any]:
+    tokens = _parse_json_pointer(ptr)
+    if not tokens:
+        raise ValueError("Kan ikke fjerne hele rod-dokumentet.")
+    parent, key = _resolve_parent(doc, tokens)
+    if isinstance(parent, dict):
+        if key not in parent:
+            raise KeyError(f"Nøgle '{key}' findes ikke ved remove ({ptr}).")
+        old = parent.pop(key)
+    elif isinstance(parent, list):
+        idx = int(key)
+        old = parent.pop(idx)
+    else:
+        raise TypeError(f"Kan ikke udføre 'remove' på {type(parent).__name__}.")
+    return doc, old
+
+
+def _ptr_replace(doc: Any, ptr: str, val: Any) -> Any:
+    tokens = _parse_json_pointer(ptr)
+    if not tokens:
+        return copy.deepcopy(val)
+    parent, key = _resolve_parent(doc, tokens)
+    if isinstance(parent, dict):
+        if key not in parent:
+            raise KeyError(f"Nøgle '{key}' findes ikke ved replace ({ptr}).")
+        parent[key] = copy.deepcopy(val)
+    elif isinstance(parent, list):
+        idx = int(key)
+        parent[idx] = copy.deepcopy(val)
+    else:
+        raise TypeError(f"Kan ikke udføre 'replace' på {type(parent).__name__}.")
+    return doc
+
+
+def apply_direction_patch(
+    direction_or_path: dict[str, Any] | str | Path,
+    patch_ops: list[dict[str, Any]],
+    *,
+    dry_run: bool = False,
+    validate: bool = True,
+) -> dict[str, Any]:
+    """Apply an RFC 6902 JSON Patch sequence to a direction.json document (v1.0 or v2.0 EASE).
+
+    Supports: add, remove, replace, move, copy, test. Validates the resulting document via
+    `validate_direction` when `validate=True`. Never mutates the input dict or file on dry_run=True.
+    """
+    src_path: Path | None = None
+    if isinstance(direction_or_path, (str, Path)):
+        src_path = Path(direction_or_path)
+        if not src_path.exists():
+            raise FileNotFoundError(f"direction.json ikke fundet: {src_path}")
+        doc = json.loads(src_path.read_text(encoding="utf-8"))
+    elif isinstance(direction_or_path, dict):
+        doc = copy.deepcopy(direction_or_path)
+    else:
+        raise TypeError("direction_or_path skal være dict eller filsti.")
+
+    if not isinstance(patch_ops, list):
+        raise TypeError("patch_ops skal være en liste af RFC 6902 operationer.")
+
+    summary: list[str] = []
+    for i, op_obj in enumerate(patch_ops):
+        if not isinstance(op_obj, dict):
+            raise ValueError(f"Patch[{i}] skal være et objekt.")
+        op = str(op_obj.get("op") or "").strip().lower()
+        path = str(op_obj.get("path") or "")
+        if op == "add":
+            if "value" not in op_obj:
+                raise ValueError(f"Patch[{i}] 'add' mangler 'value'.")
+            doc = _ptr_add(doc, path, op_obj["value"])
+        elif op == "remove":
+            doc, _ = _ptr_remove(doc, path)
+        elif op == "replace":
+            if "value" not in op_obj:
+                raise ValueError(f"Patch[{i}] 'replace' mangler 'value'.")
+            doc = _ptr_replace(doc, path, op_obj["value"])
+        elif op == "move":
+            frm = str(op_obj.get("from") or "")
+            doc, moved = _ptr_remove(doc, frm)
+            doc = _ptr_add(doc, path, moved)
+        elif op == "copy":
+            frm = str(op_obj.get("from") or "")
+            copied = copy.deepcopy(_ptr_get(doc, frm))
+            doc = _ptr_add(doc, path, copied)
+        elif op == "test":
+            if "value" not in op_obj:
+                raise ValueError(f"Patch[{i}] 'test' mangler 'value'.")
+            actual = _ptr_get(doc, path)
+            if actual != op_obj["value"]:
+                raise ValueError(f"Patch[{i}] 'test' fejlede på '{path}': forventede {op_obj['value']!r}, fik {actual!r}.")
+        else:
+            raise ValueError(f"Patch[{i}] har ukendt RFC 6902 op '{op}'.")
+        summary.append(f"{op} {path}")
+
+    validated = validate_direction(doc) if validate else doc
+    if not dry_run and src_path is not None:
+        tmp = src_path.with_name(f"{src_path.name}.patch.tmp")
+        tmp.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        tmp.replace(src_path)
+
+    return {
+        "ok": True,
+        "dryRun": bool(dry_run),
+        "appliedOps": len(patch_ops),
+        "diffSummary": summary,
+        "rawDocument": doc,
+        "direction": validated,
+    }
+
+
 def validate_direction(direction_or_path: dict[str, Any] | str | Path) -> dict[str, Any]:
-    """Load, normalize, and validate a MusicVideoDirection (direction.json v1.0) document."""
+    """Load, normalize, and validate a MusicVideoDirection (direction.json v1.0 / v1.1 / v2.0 EASE) document."""
     if isinstance(direction_or_path, (str, Path)):
         p = Path(direction_or_path)
         if not p.exists():
@@ -184,8 +427,10 @@ def validate_direction(direction_or_path: dict[str, Any] | str | Path) -> dict[s
 
     errors: list[str] = []
     version = str(raw.get("direction_version") or DIRECTION_VERSION)
-    if version != DIRECTION_VERSION:
-        errors.append(f"Ikke-understøttet direction_version '{version}' (forventet '{DIRECTION_VERSION}').")
+    if version not in SUPPORTED_DIRECTION_VERSIONS:
+        errors.append(
+            f"Ikke-understøttet direction_version '{version}' (understøtter {sorted(SUPPORTED_DIRECTION_VERSIONS)})."
+        )
 
     aspect = str(raw.get("aspect") or "9:16")
     if aspect not in SUPPORTED_ASPECTS:
@@ -252,8 +497,49 @@ def validate_direction(direction_or_path: dict[str, Any] | str | Path) -> dict[s
             norm_a["frame_echo"] = _validate_frame_echo(norm_a["frame_echo"], f"acts[{i}].frame_echo", errors)
         acts.append(norm_a)
 
+    is_ease_v2 = (version == DIRECTION_VERSION_V2) or (
+        isinstance(raw.get("events"), dict) and raw.get("event_order") is not None
+    )
+    raw_shots_list: list[dict[str, Any]]
+    events_out: dict[str, dict[str, Any]] | None = None
+    event_order_out: list[str] | None = None
+
+    if is_ease_v2:
+        raw_events = raw.get("events")
+        raw_order = raw.get("event_order")
+        if not isinstance(raw_events, dict):
+            errors.append("direction v2.0 EASE kræver 'events' som et objekt ({event_id: shot}).")
+            raw_events = {}
+        if raw_order is None:
+            raw_order = list(raw_events.keys())
+        if not isinstance(raw_order, list):
+            errors.append("direction v2.0 EASE kræver 'event_order' som en liste af event-ID'er.")
+            raw_order = []
+        seen_eids: set[str] = set()
+        raw_shots_list = []
+        event_order_out = []
+        for oi, eid in enumerate(raw_order):
+            eid_s = str(eid).strip()
+            if not eid_s:
+                errors.append(f"event_order[{oi}] er tom.")
+                continue
+            if eid_s in seen_eids:
+                errors.append(f"Duplikeret event_id '{eid_s}' i event_order.")
+                continue
+            if eid_s not in raw_events or not isinstance(raw_events[eid_s], dict):
+                errors.append(f"event_order[{oi}] refererer til ukendt event '{eid_s}' i events.")
+                continue
+            seen_eids.add(eid_s)
+            event_order_out.append(eid_s)
+            sh_copy = copy.deepcopy(raw_events[eid_s])
+            sh_copy["id"] = eid_s
+            raw_shots_list.append(sh_copy)
+        events_out = {}
+    else:
+        raw_shots_list = _ensure_list_of_dicts(raw.get("shots"), "shots", errors)
+
     shots: list[dict[str, Any]] = []
-    for i, sh in enumerate(_ensure_list_of_dicts(raw.get("shots"), "shots", errors)):
+    for i, sh in enumerate(raw_shots_list):
         norm_s = copy.deepcopy(sh)
         if norm_s.get("act_id") and act_ids and str(norm_s["act_id"]) not in act_ids:
             errors.append(f"shots[{i}] refererer til ukendt act_id '{norm_s['act_id']}'.")
@@ -283,12 +569,16 @@ def validate_direction(direction_or_path: dict[str, Any] | str | Path) -> dict[s
         if norm_s.get("frame_echo") is not None:
             norm_s["frame_echo"] = _validate_frame_echo(norm_s["frame_echo"], f"shots[{i}].frame_echo", errors)
         shots.append(norm_s)
+        if events_out is not None and norm_s.get("id"):
+            events_out[str(norm_s["id"])] = norm_s
+
+    lyrics_norm = _validate_lyrics_cfg(raw.get("lyrics"), errors)
 
     if errors:
         raise ValueError("Ugyldig MusicVideoDirection:\n - " + "\n - ".join(errors))
 
-    return {
-        "direction_version": DIRECTION_VERSION,
+    out_doc: dict[str, Any] = {
+        "direction_version": version,
         "film_id": str(raw.get("film_id") or "music_video").strip(),
         "title": str(raw.get("title") or "").strip(),
         "aspect": aspect,
@@ -301,6 +591,12 @@ def validate_direction(direction_or_path: dict[str, Any] | str | Path) -> dict[s
         "shots": shots,
         "global_overlays": _ensure_list_of_dicts(raw.get("global_overlays"), "global_overlays", []),
     }
+    if events_out is not None and event_order_out is not None:
+        out_doc["events"] = events_out
+        out_doc["event_order"] = event_order_out
+    if lyrics_norm is not None:
+        out_doc["lyrics"] = lyrics_norm
+    return out_doc
 
 
 def _match_act_for_segment(
@@ -423,6 +719,7 @@ def resolve_shot_plan(
             "needs_subject_planes": bool(
                 fg_mats
                 or bg_mats
+                or any(str(m.get("target_layer") or "all") in ("fg_only", "inpainted_bg_only") for m in glob_mats)
                 or layout.get("breakout")
                 or layout.get("type") == "cutout_world"
                 or any(str(t.get("z_band") or "") == "under_subject" for t in typography)

@@ -739,8 +739,14 @@ def apply_pixel_sort(
     axis: str = "x",
     strength: float = 1.0,
     reverse: bool = False,
+    edge_randomness_pct: float = 0.0,
+    seed: int = 17,
 ) -> Image.Image:
-    """Vectorized pure-NumPy masked contiguous-run luminance pixel-sorting (zero Python pixel loops)."""
+    """Vectorized pure-NumPy masked contiguous-run luminance pixel-sorting (zero Python pixel loops).
+
+    `edge_randomness_pct` (0..100, default 0) organically jitters per-row/column sort-run boundaries
+    so bright/dark edges break up instead of producing flat barcode artifacts.
+    """
     st = max(0.0, min(1.0, float(strength)))
     if st <= 0.01:
         return im
@@ -750,7 +756,6 @@ def apply_pixel_sort(
     work = np.transpose(arr, (1, 0, 2)) if ax == "y" else arr
     h, w, _ = work.shape
 
-    # Normalized luminance in [0, 1]
     luma = (
         0.299 * work[:, :, 0].astype(np.float32)
         + 0.587 * work[:, :, 1].astype(np.float32)
@@ -758,7 +763,19 @@ def apply_pixel_sort(
     ) / 255.0
     lo = max(0.0, min(1.0, float(threshold_low)))
     hi = max(lo + 0.01, min(1.0, float(threshold_high)))
-    mask = (luma >= lo) & (luma <= hi)
+    er = max(0.0, min(100.0, float(edge_randomness_pct)))
+    if er > 0.1:
+        rng = np.random.default_rng(int(seed) & 0xFFFFFFFF)
+        amp = (er / 100.0) * 0.18
+        lo_row = np.clip(lo + rng.uniform(-amp, amp, size=(h, 1)).astype(np.float32), 0.0, 0.98)
+        hi_row = np.clip(hi + rng.uniform(-amp, amp, size=(h, 1)).astype(np.float32), lo_row + 0.02, 1.0)
+        mask = (luma >= lo_row) & (luma <= hi_row)
+        # Deterministic organic run-breaks proportional to edge_randomness_pct
+        break_prob = (er / 100.0) * 0.035
+        breaks = rng.random((h, w)) < break_prob
+        mask = mask & (~breaks)
+    else:
+        mask = (luma >= lo) & (luma <= hi)
     if not np.any(mask):
         return rgba
 
@@ -969,13 +986,24 @@ def apply_material_stack(
     t_ms: float = 0.0,
     seed: int = 17,
     beat_ctx: dict[str, Any] | None = None,
+    layer_role: str | None = None,
 ) -> Image.Image:
-    """Apply an ordered list of composable material operators to an image (alpha-preserving)."""
+    """Apply an ordered list of composable material operators to an image (alpha-preserving).
+
+    When `layer_role` is 'fg' or 'bg', ops with an incompatible `target_layer` ('fg_only' or
+    'inpainted_bg_only') are skipped automatically.
+    """
     if not stack:
         return im
     cur = im.convert("RGBA")
+    role_norm = str(layer_role or "").strip().lower()
     for idx, op_cfg in enumerate(stack):
         if not isinstance(op_cfg, dict) or op_cfg.get("enabled", True) is False:
+            continue
+        tl = str(op_cfg.get("target_layer") or "all").strip().lower()
+        if role_norm == "fg" and tl == "inpainted_bg_only":
+            continue
+        if role_norm == "bg" and tl == "fg_only":
             continue
         op = str(op_cfg.get("op") or "photo").strip().lower()
         op_seed = int(op_cfg.get("seed", seed + idx * 13))
@@ -1135,6 +1163,8 @@ def apply_material_stack(
                 axis=str(op_cfg.get("axis", "x")),
                 strength=float(op_cfg.get("strength", 1.0)),
                 reverse=bool(op_cfg.get("reverse", False)),
+                edge_randomness_pct=float(op_cfg.get("edge_randomness_pct", 0.0)),
+                seed=op_seed,
             )
         elif op == "hsv_color_key":
             cur = apply_hsv_color_key(
