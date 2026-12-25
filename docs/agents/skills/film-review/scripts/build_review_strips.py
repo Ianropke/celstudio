@@ -6,7 +6,8 @@ Outputs inside --out-dir:
   - 02_transition_strips.png     (5-col rows: PRE-CLEAR -300ms | START | MID | END | POST +350ms)
   - 03_mobile_360px_strip.png    (2-col grid at exact 360 px native cell width)
   - 04_scene_aliveness_strips.png (5-col rows per scene >= 1.8 s: 4 intra-scene frames | motion heatmap)
-  - probe_summary.json           (ffprobe metadata, volumedetect, transitions, scene_aliveness stats)
+  - 05_physics_continuity_strip.png (per-scene optical flow map, flow sparkline, LAB temp bar & light compass)
+  - probe_summary.json           (ffprobe metadata, volumedetect, transitions, scene_aliveness, scene_physics)
 """
 
 from __future__ import annotations
@@ -29,6 +30,13 @@ try:
     import numpy as np  # type: ignore
 except ImportError:
     np = None  # Pure-Python fallback handled below if needed
+
+try:
+    import cv2  # type: ignore
+    CV2_AVAILABLE = True
+except ImportError:
+    cv2 = None  # type: ignore
+    CV2_AVAILABLE = False
 
 
 def _bin(name: str) -> str:
@@ -479,19 +487,12 @@ def _compute_motion_heatmap_and_stats(
     }
 
 
-def build_scene_aliveness_strips(
-    video_path: Path,
-    tmp_dir: Path,
-    out_path: Path,
+def _build_scene_segments(
     transitions: list[dict[str, Any]],
     duration_s: float,
-    *,
-    exclude_top_pct: float = 0.14,
-    exclude_bottom_pct: float = 0.0,
-    cell_w: int = 280,
     max_scenes: int = 10,
-) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Extract 4 intra-scene timestamps + temporal std motion heatmap for every scene >= 1.8 s."""
+) -> list[tuple[str, float, float]]:
+    """Return trimmed intra-scene intervals (label, start_s, end_s) for scenes >= 1.8 s."""
     segments: list[tuple[str, float, float]] = []
     if transitions:
         starts = [0.0] + [float(tr["t_start_s"]) for tr in transitions]
@@ -502,7 +503,7 @@ def build_scene_aliveness_strips(
             pad_out = 0.45 if i < len(starts) - 1 else 0.25
             sa = min(b, a + pad_in)
             sb = max(sa, b - pad_out)
-            if sb - sa >= 1.4:
+            if (b - a) >= 1.8 and (sb - sa) >= 0.8:
                 sid = (
                     transitions[i - 1].get("scene_id")
                     if (i > 0 and transitions[i - 1].get("scene_id"))
@@ -510,7 +511,6 @@ def build_scene_aliveness_strips(
                 )
                 segments.append((str(sid), sa, sb))
     else:
-        # Single-shot or undetected slow dissolve: inspect 3 equal segments across the film
         chunk = max(1.8, duration_s / 3.0)
         cur = 0.25
         idx = 1
@@ -525,6 +525,23 @@ def build_scene_aliveness_strips(
     if len(segments) > max_scenes:
         pick = sorted({0, len(segments) - 1, *[int(round(i * (len(segments) - 1) / (max_scenes - 1))) for i in range(max_scenes)]})
         segments = [segments[i] for i in pick]
+    return segments
+
+
+def build_scene_aliveness_strips(
+    video_path: Path,
+    tmp_dir: Path,
+    out_path: Path,
+    transitions: list[dict[str, Any]],
+    duration_s: float,
+    *,
+    exclude_top_pct: float = 0.14,
+    exclude_bottom_pct: float = 0.0,
+    cell_w: int = 280,
+    max_scenes: int = 10,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Extract 4 intra-scene timestamps + temporal std motion heatmap for every scene >= 1.8 s."""
+    segments = _build_scene_segments(transitions, duration_s, max_scenes=max_scenes)
 
     pad = 8
     label_h = 24
@@ -591,6 +608,611 @@ def build_scene_aliveness_strips(
     return meta, stats_list
 
 
+def _extract_dense_scene_frames(
+    video_path: Path,
+    tmp_dir: Path,
+    prefix: str,
+    start_s: float,
+    end_s: float,
+    target_w: int = 320,
+    fps: float = 6.0,
+    max_frames: int = 36,
+) -> list[Image.Image]:
+    """Extract a dense sequence of downscaled frames inside [start_s, end_s] via one ffmpeg call."""
+    dur = max(0.25, end_s - start_s)
+    eff_fps = min(fps, max(2.0, max_frames / dur))
+    seq_dir = tmp_dir / f"dense_{prefix}"
+    seq_dir.mkdir(parents=True, exist_ok=True)
+    pattern = seq_dir / "f_%03d.png"
+    cmd = [
+        FFMPEG, "-y", "-v", "error",
+        "-ss", f"{max(0.0, start_s):.3f}",
+        "-t", f"{dur:.3f}",
+        "-i", str(video_path),
+        "-vf", f"fps={eff_fps:.3f},scale={target_w}:-2",
+        "-frames:v", str(max_frames),
+        str(pattern),
+    ]
+    subprocess.run(cmd, capture_output=True, text=True, timeout=45)
+    files = sorted(seq_dir.glob("f_*.png"))
+    return [Image.open(fp).convert("RGB") for fp in files]
+
+
+def _rgb_to_cie_lab(rgb_arr: Any) -> Any:
+    """Convert uint8 RGB image (H, W, 3) to float32 CIE LAB (L: 0..100, a/b: -128..127)."""
+    if CV2_AVAILABLE and cv2 is not None:
+        lab_u8 = cv2.cvtColor(rgb_arr, cv2.COLOR_RGB2LAB).astype(np.float32)
+        lab_u8[..., 0] *= 100.0 / 255.0
+        lab_u8[..., 1] -= 128.0
+        lab_u8[..., 2] -= 128.0
+        return lab_u8
+
+    # Pure-NumPy sRGB (D65) -> XYZ -> CIE LAB fallback
+    srgb = rgb_arr.astype(np.float32) / 255.0
+    lin = np.where(srgb <= 0.04045, srgb / 12.92, ((srgb + 0.055) / 1.055) ** 2.4)
+    x = lin[..., 0] * 0.4124564 + lin[..., 1] * 0.3575761 + lin[..., 2] * 0.1804375
+    y = lin[..., 0] * 0.2126729 + lin[..., 1] * 0.7151522 + lin[..., 2] * 0.0721750
+    z = lin[..., 0] * 0.0193339 + lin[..., 1] * 0.1191920 + lin[..., 2] * 0.9503041
+    xn, yn, zn = x / 0.95047, y / 1.00000, z / 1.08883
+    delta = 6.0 / 29.0
+    delta3 = delta ** 3
+
+    def _f(t: Any) -> Any:
+        return np.where(t > delta3, np.cbrt(t), t / (3.0 * delta * delta) + 4.0 / 29.0)
+
+    fx, fy, fz = _f(xn), _f(yn), _f(zn)
+    l_ch = 116.0 * fy - 16.0
+    a_ch = 500.0 * (fx - fy)
+    b_ch = 200.0 * (fy - fz)
+    return np.stack([l_ch, a_ch, b_ch], axis=-1).astype(np.float32)
+
+
+def _lab_to_rgb_tuple(l_val: float, a_val: float, b_val: float) -> tuple[int, int, int]:
+    """Convert a single CIE LAB color (L: 0..100, a/b: -128..127) to clamped sRGB tuple."""
+    fy = (l_val + 16.0) / 116.0
+    fx = a_val / 500.0 + fy
+    fz = fy - b_val / 200.0
+    delta = 6.0 / 29.0
+
+    def _finv(t: float) -> float:
+        return t ** 3 if t > delta else 3.0 * delta * delta * (t - 4.0 / 29.0)
+
+    x = 0.95047 * _finv(fx)
+    y = 1.00000 * _finv(fy)
+    z = 1.08883 * _finv(fz)
+    r_lin = 3.2404542 * x - 1.5371385 * y - 0.4985314 * z
+    g_lin = -0.9692660 * x + 1.8760108 * y + 0.0415560 * z
+    b_lin = 0.0556434 * x - 0.2040259 * y + 1.0572252 * z
+
+    def _enc(c: float) -> int:
+        c = max(0.0, min(1.0, c))
+        s = 12.92 * c if c <= 0.0031308 else 1.055 * (c ** (1.0 / 2.4)) - 0.055
+        return int(round(max(0.0, min(1.0, s)) * 255.0))
+
+    return (_enc(r_lin), _enc(g_lin), _enc(b_lin))
+
+
+def _angular_diff_deg(a: float, b: float) -> float:
+    d = abs(a - b) % 360.0
+    return d if d <= 180.0 else 360.0 - d
+
+
+def _render_flow_hsv_rgb(flow: Any, max_scale: float | None = None) -> Image.Image:
+    """Render 2D optical flow (H, W, 2) as color-coded RGB image (angle->hue, mag->value)."""
+    mag = np.sqrt(flow[..., 0] ** 2 + flow[..., 1] ** 2)
+    ang = np.arctan2(-flow[..., 1], flow[..., 0])  # CCW from +x
+    p95 = float(np.percentile(mag, 95)) if mag.size else 1.0
+    scale = max(1.5, max_scale if max_scale is not None else p95)
+    val = np.clip(mag / scale, 0.0, 1.0)
+    if CV2_AVAILABLE and cv2 is not None:
+        hsv = np.zeros((flow.shape[0], flow.shape[1], 3), dtype=np.uint8)
+        hsv[..., 0] = (((ang + math.pi) / (2.0 * math.pi)) * 179.0).astype(np.uint8)
+        hsv[..., 1] = np.clip(np.where(mag > 0.08, 220, 40), 0, 255).astype(np.uint8)
+        hsv[..., 2] = (val * 255.0).astype(np.uint8)
+        return Image.fromarray(cv2.cvtColor(hsv, cv2.COLOR_HSV2RGB), mode="RGB")
+
+    # Fallback (should rarely execute because flow requires cv2)
+    g = (val * 255.0).astype(np.uint8)
+    return Image.fromarray(np.stack([g, g, g], axis=-1), mode="RGB")
+
+
+def analyze_scene_frames_physics(
+    rgb_frames: list[Any],
+    *,
+    exclude_top_pct: float = 0.14,
+    exclude_bottom_pct: float = 0.0,
+) -> tuple[dict[str, Any], Image.Image | None, list[float]]:
+    """Compute optical-flow and CIE LAB lighting/continuity probes on downscaled RGB frames.
+
+    Returns (metrics_dict, flow_viz_pil_or_none, per_pair_mean_mag_series).
+    Works gracefully without OpenCV (sets cv2_available=False and skips only optical flow).
+    """
+    if not rgb_frames:
+        return {"cv2_available": CV2_AVAILABLE, "sample_count": 0}, None, []
+
+    if np is None:
+        # Ultra-minimal Pillow-only fallback when neither numpy nor cv2 exist
+        from PIL import ImageStat
+        mid_im = rgb_frames[len(rgb_frames) // 2]
+        if isinstance(mid_im, Image.Image):
+            gray = mid_im.convert("L")
+            mean_l = float(ImageStat.Stat(gray).mean[0]) * (100.0 / 255.0)
+        else:
+            mean_l = 0.0
+        return {
+            "cv2_available": False,
+            "numpy_available": False,
+            "sample_count": len(rgb_frames),
+            "flow_mean_mag": None,
+            "flow_std_mag": None,
+            "flow_temporal_cv": None,
+            "robot_metronome_flag": False,
+            "loop_reset_spike_ratio": None,
+            "loop_reset_flag": False,
+            "pinned_overlay_flag": False,
+            "pinned_zone_pct": None,
+            "cam_global_p75_mag": None,
+            "lab_l_median": round(mean_l, 2),
+            "lab_a_median": None,
+            "lab_b_median": None,
+            "light_dir_deg": None,
+            "light_dir_strength": None,
+            "luma_p90_p10": None,
+        }, None, []
+
+    arrays = [
+        np.asarray(fr.convert("RGB"), dtype=np.uint8) if isinstance(fr, Image.Image) else np.asarray(fr, dtype=np.uint8)
+        for fr in rgb_frames
+    ]
+    h, w = arrays[0].shape[:2]
+    y0 = max(0, min(h - 1, int(round(h * max(0.0, min(0.45, exclude_top_pct))))))
+    y1 = max(y0 + 1, min(h, int(round(h * (1.0 - max(0.0, min(0.45, exclude_bottom_pct)))))))
+
+    # --- CIE LAB Lighting & Color Temperature (always runs, cv2 or pure NumPy) ---
+    sample_idx = sorted({0, len(arrays) // 2, len(arrays) - 1})
+    lab_l_list: list[float] = []
+    lab_a_list: list[float] = []
+    lab_b_list: list[float] = []
+    p90_p10_list: list[float] = []
+    vx_acc, vy_acc, gmag_acc = 0.0, 0.0, 0.0
+
+    for idx in sample_idx:
+        lab = _rgb_to_cie_lab(arrays[idx])
+        roi_lab = lab[y0:y1, :, :]
+        l_roi = roi_lab[..., 0]
+        lab_l_list.append(float(np.median(l_roi)))
+        lab_a_list.append(float(np.median(roi_lab[..., 1])))
+        lab_b_list.append(float(np.median(roi_lab[..., 2])))
+        p90_p10_list.append(float(np.percentile(l_roi, 90) - np.percentile(l_roi, 10)))
+
+        # Coarse luminance gradient (smooth via box/gaussian to ignore micro-texture)
+        if CV2_AVAILABLE and cv2 is not None:
+            l_smooth = cv2.GaussianBlur(l_roi, (0, 0), sigmaX=max(2.0, w / 28.0))
+        else:
+            # Simple separable box-downscale via Pillow resize for smooth macro-gradient
+            l_u8 = np.clip(l_roi * 2.55, 0, 255).astype(np.uint8)
+            sw, sh = max(8, w // 16), max(8, (y1 - y0) // 16)
+            l_small = np.asarray(Image.fromarray(l_u8, mode="L").resize((sw, sh), Image.Resampling.BILINEAR), dtype=np.float32) / 2.55
+            l_smooth = l_small
+        gy, gx = np.gradient(l_smooth)
+        vx_acc += float(np.mean(gx))
+        vy_acc += float(np.mean(-gy))  # +y is up (90 deg = top light)
+        gmag_acc += float(np.mean(np.hypot(gx, gy)))
+
+    vx_mean = vx_acc / len(sample_idx)
+    vy_mean = vy_acc / len(sample_idx)
+    gmag_mean = gmag_acc / len(sample_idx)
+    light_dir_deg = (math.degrees(math.atan2(vy_mean, vx_mean)) + 360.0) % 360.0 if gmag_mean > 1e-4 else 0.0
+    light_dir_strength = float(min(1.0, math.hypot(vx_mean, vy_mean) / max(gmag_mean, 1e-6)))
+
+    metrics: dict[str, Any] = {
+        "cv2_available": CV2_AVAILABLE,
+        "sample_count": len(arrays),
+        "exclude_top_pct": exclude_top_pct,
+        "exclude_bottom_pct": exclude_bottom_pct,
+        "lab_l_median": round(float(np.median(lab_l_list)), 2),
+        "lab_a_median": round(float(np.median(lab_a_list)), 2),
+        "lab_b_median": round(float(np.median(lab_b_list)), 2),
+        "light_dir_deg": round(light_dir_deg, 1),
+        "light_dir_strength": round(light_dir_strength, 3),
+        "luma_p90_p10": round(float(np.median(p90_p10_list)), 2),
+    }
+
+    # --- Optical Flow Probe (OpenCV Farneback; gracefully skipped if cv2 missing) ---
+    if not (CV2_AVAILABLE and cv2 is not None) or len(arrays) < 2:
+        metrics.update({
+            "flow_mean_mag": None,
+            "flow_std_mag": None,
+            "flow_temporal_cv": None,
+            "robot_metronome_flag": False,
+            "loop_reset_spike_ratio": None,
+            "loop_reset_flag": False,
+            "pinned_overlay_flag": False,
+            "pinned_zone_pct": None,
+            "cam_global_p75_mag": None,
+        })
+        return metrics, None, []
+
+    grays = [cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY) for arr in arrays]
+    pair_means: list[float] = []
+    pair_stds: list[float] = []
+    pair_p75s: list[float] = []
+    vec_jumps: list[float] = []
+    cam_motion_mags: list[Any] = []
+    prev_roi_flow: Any = None
+    best_flow: Any = None
+    best_mag = -1.0
+
+    for i in range(1, len(grays)):
+        flow = cv2.calcOpticalFlowFarneback(
+            grays[i - 1],
+            grays[i],
+            None,
+            pyr_scale=0.5,
+            levels=3,
+            winsize=15,
+            iterations=3,
+            poly_n=5,
+            poly_sigma=1.2,
+            flags=0,
+        )
+        roi_flow = flow[y0:y1, :, :]
+        mag = np.sqrt(roi_flow[..., 0] ** 2 + roi_flow[..., 1] ** 2)
+        m_val = float(np.mean(mag))
+        s_val = float(np.std(mag))
+        p75_val = float(np.percentile(mag, 75))
+        pair_means.append(m_val)
+        pair_stds.append(s_val)
+        pair_p75s.append(p75_val)
+
+        if m_val > best_mag:
+            best_mag = m_val
+            best_flow = flow
+
+        if prev_roi_flow is not None:
+            diff = roi_flow - prev_roi_flow
+            vec_jump = float(np.mean(np.sqrt(diff[..., 0] ** 2 + diff[..., 1] ** 2)))
+            vec_jumps.append(vec_jump)
+        prev_roi_flow = roi_flow
+
+        if p75_val >= 1.0:
+            cam_motion_mags.append(mag)
+
+    flow_mean_mag = float(np.mean(pair_means))
+    flow_std_mag = float(np.mean(pair_stds))
+    flow_temporal_std = float(np.std(pair_means))
+    flow_temporal_cv = (flow_temporal_std / flow_mean_mag) if flow_mean_mag >= 0.05 else None
+    robot_metronome_flag = bool(
+        len(pair_means) >= 5
+        and flow_mean_mag >= 0.35
+        and flow_temporal_cv is not None
+        and flow_temporal_cv < 0.08
+    )
+
+    median_mag = float(np.median(pair_means))
+    baseline = max(median_mag, 0.15)
+    max_pair_mag = float(np.max(pair_means))
+    max_vec_jump = float(np.max(vec_jumps)) if vec_jumps else 0.0
+    mag_spike_ratio = max_pair_mag / baseline
+    vec_spike_ratio = max_vec_jump / baseline
+    loop_reset_spike_ratio = max(mag_spike_ratio, vec_spike_ratio)
+    loop_reset_flag = bool(
+        loop_reset_spike_ratio >= 3.0 and (max_pair_mag >= 0.8 or max_vec_jump >= 1.2)
+    )
+
+    cam_global_p75 = float(np.median(pair_p75s)) if pair_p75s else 0.0
+    pinned_zone_pct = 0.0
+    pinned_overlay_flag = False
+    if len(cam_motion_mags) >= 2:
+        med_mag_map = np.median(np.stack(cam_motion_mags, axis=0), axis=0)
+        static_mask = (med_mag_map < 0.22).astype(np.uint8)
+        roi_area = max(1, static_mask.shape[0] * static_mask.shape[1])
+        num_labels, _labels, stats, _centroids = cv2.connectedComponentsWithStats(static_mask, connectivity=8)
+        max_area = 0
+        for lbl in range(1, num_labels):
+            area = int(stats[lbl, cv2.CC_STAT_AREA])
+            if area > max_area:
+                max_area = area
+        pinned_zone_pct = (max_area / roi_area) * 100.0
+        pinned_overlay_flag = bool(pinned_zone_pct >= 6.0)
+
+    metrics.update({
+        "flow_mean_mag": round(flow_mean_mag, 3),
+        "flow_std_mag": round(flow_std_mag, 3),
+        "flow_temporal_cv": round(flow_temporal_cv, 4) if flow_temporal_cv is not None else None,
+        "robot_metronome_flag": robot_metronome_flag,
+        "loop_reset_spike_ratio": round(loop_reset_spike_ratio, 3),
+        "loop_reset_flag": loop_reset_flag,
+        "pinned_overlay_flag": pinned_overlay_flag,
+        "pinned_zone_pct": round(pinned_zone_pct, 2),
+        "cam_global_p75_mag": round(cam_global_p75, 3),
+        "flow_pairs": len(pair_means),
+    })
+
+    viz = _render_flow_hsv_rgb(best_flow) if best_flow is not None else None
+    return metrics, viz, [round(v, 4) for v in pair_means]
+
+
+def compute_cross_scene_lighting_deltas(
+    scene_stats: list[dict[str, Any]],
+    *,
+    delta_l_thr: float = 18.0,
+    delta_b_thr: float = 12.0,
+    delta_dir_thr: float = 75.0,
+    min_dir_strength: float = 0.15,
+) -> list[dict[str, Any]]:
+    """Annotate adjacent-scene CIE LAB lighting & temperature deltas in place (returns list)."""
+    for i, st in enumerate(scene_stats):
+        if i == 0:
+            st["delta_l"] = None
+            st["delta_b_temp"] = None
+            st["delta_light_dir_deg"] = None
+            st["cross_scene_lighting_jump_flag"] = False
+            continue
+        prev = scene_stats[i - 1]
+        dl = (
+            st["lab_l_median"] - prev["lab_l_median"]
+            if st.get("lab_l_median") is not None and prev.get("lab_l_median") is not None
+            else None
+        )
+        db = (
+            st["lab_b_median"] - prev["lab_b_median"]
+            if st.get("lab_b_median") is not None and prev.get("lab_b_median") is not None
+            else None
+        )
+        ddir = (
+            _angular_diff_deg(st["light_dir_deg"], prev["light_dir_deg"])
+            if st.get("light_dir_deg") is not None and prev.get("light_dir_deg") is not None
+            else None
+        )
+        s_cur = float(st.get("light_dir_strength") or 0.0)
+        s_prev = float(prev.get("light_dir_strength") or 0.0)
+        jump = bool(
+            (dl is not None and abs(dl) >= delta_l_thr)
+            or (db is not None and abs(db) >= delta_b_thr)
+            or (ddir is not None and ddir >= delta_dir_thr and min(s_cur, s_prev) >= min_dir_strength)
+        )
+        st["delta_l"] = round(dl, 2) if dl is not None else None
+        st["delta_b_temp"] = round(db, 2) if db is not None else None
+        st["delta_light_dir_deg"] = round(ddir, 1) if ddir is not None else None
+        st["cross_scene_lighting_jump_flag"] = jump
+    return scene_stats
+
+
+def _draw_sparkline(
+    draw: ImageDraw.ImageDraw,
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+    values: list[float],
+    font: Any,
+    spike_flag: bool,
+    metronome_flag: bool,
+) -> None:
+    draw.rectangle((x, y, x + w, y + h), fill=(18, 20, 27), outline=(52, 60, 74))
+    if not values:
+        draw.text((x + 8, y + h // 2 - 6), "Flow sparkline unavailable (no cv2)", font=font, fill=(170, 175, 190))
+        return
+    vmin = 0.0
+    vmax = max(1.0, max(values) * 1.15)
+    pad_x, pad_top, pad_bot = 10, 22, 18
+    pw = max(1, w - 2 * pad_x)
+    ph = max(1, h - pad_top - pad_bot)
+    # Reference median line
+    med = sorted(values)[len(values) // 2]
+    my = y + pad_top + ph - int((med - vmin) / (vmax - vmin) * ph)
+    draw.line((x + pad_x, my, x + w - pad_x, my), fill=(68, 80, 98), width=1)
+    pts: list[tuple[int, int]] = []
+    for i, v in enumerate(values):
+        px = x + pad_x + int(round(i * pw / max(1, len(values) - 1)))
+        py = y + pad_top + ph - int(round((v - vmin) / (vmax - vmin) * ph))
+        pts.append((px, py))
+    line_col = (255, 95, 85) if spike_flag else ((255, 195, 70) if metronome_flag else (95, 225, 185))
+    if len(pts) >= 2:
+        draw.line(pts, fill=line_col, width=2)
+    for px, py in pts:
+        draw.ellipse((px - 2, py - 2, px + 2, py + 2), fill=line_col)
+    draw.text((x + 8, y + 4), f"FLOW MAG (peak={max(values):.2f} med={med:.2f} px/f)", font=font, fill=(215, 225, 240))
+    draw.text((x + 8, y + h - 15), f"0..{vmax:.1f} px/f across {len(values)} pairs", font=font, fill=(140, 150, 170))
+
+
+def _draw_lab_panel(
+    draw: ImageDraw.ImageDraw,
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+    cur: dict[str, Any],
+    prev: dict[str, Any] | None,
+    font: Any,
+    font_sm: Any,
+) -> None:
+    draw.rectangle((x, y, x + w, y + h), fill=(20, 22, 29), outline=(52, 60, 74))
+    l_val = cur.get("lab_l_median")
+    a_val = cur.get("lab_a_median")
+    b_val = cur.get("lab_b_median")
+    # Draw LAB color-temperature bar (prev -> current)
+    bar_x, bar_y, bar_w, bar_h = x + 10, y + 24, w - 20, 34
+    if l_val is not None and a_val is not None and b_val is not None:
+        rgb_cur = _lab_to_rgb_tuple(l_val, a_val, b_val)
+        if prev is not None and prev.get("lab_l_median") is not None and prev.get("lab_a_median") is not None and prev.get("lab_b_median") is not None:
+            rgb_prev = _lab_to_rgb_tuple(prev["lab_l_median"], prev["lab_a_median"], prev["lab_b_median"])
+            for i in range(bar_w):
+                t = i / max(1, bar_w - 1)
+                c = tuple(int(round(rgb_prev[k] * (1 - t) + rgb_cur[k] * t)) for k in range(3))
+                draw.line((bar_x + i, bar_y, bar_x + i, bar_y + bar_h), fill=c)
+        else:
+            draw.rectangle((bar_x, bar_y, bar_x + bar_w, bar_y + bar_h), fill=rgb_cur)
+        draw.rectangle((bar_x, bar_y, bar_x + bar_w, bar_y + bar_h), outline=(190, 200, 215))
+    draw.text((x + 10, y + 6), "CIE LAB TEMP BAR (prev -> cur)", font=font_sm, fill=(215, 225, 240))
+
+    # Light direction compass
+    cx, cy, rad = x + w - 48, y + h - 52, 28
+    draw.ellipse((cx - rad, cy - rad, cx + rad, cy + rad), outline=(120, 135, 160), width=1, fill=(28, 32, 42))
+    ang_deg = cur.get("light_dir_deg")
+    strength = float(cur.get("light_dir_strength") or 0.0)
+    if ang_deg is not None:
+        rad_a = math.radians(ang_deg)
+        elen = rad * max(0.28, min(0.95, strength * 1.4))
+        ex = cx + int(round(math.cos(rad_a) * elen))
+        ey = cy - int(round(math.sin(rad_a) * elen))
+        draw.line((cx, cy, ex, ey), fill=(255, 215, 95), width=3)
+        draw.ellipse((ex - 3, ey - 3, ex + 3, ey + 3), fill=(255, 235, 145))
+        draw.text((cx - 18, cy + rad + 4), f"{ang_deg:.0f}deg", font=font_sm, fill=(255, 220, 120))
+
+    # Compact numeric readout
+    dt_txt = f"{cur['delta_b_temp']:+.1f}" if cur.get("delta_b_temp") is not None else "n/a"
+    dl_txt = f"{cur['delta_l']:+.1f}" if cur.get("delta_l") is not None else "n/a"
+    dd_txt = f"{cur['delta_light_dir_deg']:.0f}deg" if cur.get("delta_light_dir_deg") is not None else "n/a"
+    cv_txt = f"{cur['flow_temporal_cv']:.2f}" if cur.get("flow_temporal_cv") is not None else "n/a"
+    sp_txt = f"{cur['loop_reset_spike_ratio']:.2f}x" if cur.get("loop_reset_spike_ratio") is not None else "n/a"
+    pn_txt = f"{cur['pinned_zone_pct']:.1f}%" if cur.get("pinned_zone_pct") is not None else "n/a"
+    lines = [
+        f"L*={l_val if l_val is not None else 'n/a'}  b*={b_val if b_val is not None else 'n/a'}",
+        f"p90-10={cur.get('luma_p90_p10', 'n/a')}  dL={dl_txt}",
+        f"dTemp={dt_txt}  dDir={dd_txt}",
+        f"CV={cv_txt}  SPIKE={sp_txt}",
+        f"PINNED={pn_txt}{'!' if cur.get('pinned_overlay_flag') else ''}",
+    ]
+    ty = bar_y + bar_h + 10
+    for ln in lines:
+        draw.text((x + 10, ty), ln, font=font, fill=(235, 240, 248))
+        ty += 18
+
+
+def build_physics_continuity_strip(
+    video_path: Path,
+    tmp_dir: Path,
+    out_path: Path,
+    transitions: list[dict[str, Any]],
+    duration_s: float,
+    *,
+    exclude_top_pct: float = 0.14,
+    exclude_bottom_pct: float = 0.0,
+    cell_w: int = 240,
+    max_scenes: int = 10,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Generate 05_physics_continuity_strip.png and per-scene physics/continuity stats."""
+    segments = _build_scene_segments(transitions, duration_s, max_scenes=max_scenes)
+    pad = 8
+    label_h = 24
+    banner_h = 34
+    f = _font(12)
+    f_sm = _font(11)
+    f_title = _font(13)
+
+    per_scene_data: list[tuple[str, float, float, Image.Image, Image.Image | None, dict[str, Any], list[float]]] = []
+    stats_list: list[dict[str, Any]] = []
+
+    for ri, (label, sa, sb) in enumerate(segments):
+        dense = _extract_dense_scene_frames(video_path, tmp_dir, f"ph_{ri}", sa, sb, target_w=320, fps=6.0, max_frames=36)
+        if not dense:
+            dense = [_extract_frame(video_path, (sa + sb) * 0.5, tmp_dir, f"ph_fb_{ri}", duration_s)]
+        metrics, flow_viz, pair_series = analyze_scene_frames_physics(
+            dense, exclude_top_pct=exclude_top_pct, exclude_bottom_pct=exclude_bottom_pct
+        )
+        stat_entry: dict[str, Any] = {
+            "label": label,
+            "t_start_s": round(sa, 3),
+            "t_end_s": round(sb, 3),
+            **metrics,
+        }
+        stats_list.append(stat_entry)
+        mid_frame = dense[len(dense) // 2]
+        per_scene_data.append((label, sa, sb, mid_frame, flow_viz, stat_entry, pair_series))
+
+    compute_cross_scene_lighting_deltas(stats_list)
+
+    probe_im = _fit_width(per_scene_data[0][3], cell_w)
+    cell_h = max(180, probe_im.size[1])
+    spark_w = 270
+    lab_w = 260
+    sheet_w = pad + cell_w + pad + cell_w + pad + spark_w + pad + lab_w + pad
+    row_h = banner_h + label_h + cell_h + pad
+    sheet_h = pad + len(per_scene_data) * row_h
+    sheet = Image.new("RGB", (sheet_w, sheet_h), (12, 13, 17))
+    draw = ImageDraw.Draw(sheet)
+
+    for ri, (label, sa, sb, mid_frame, flow_viz, st, pair_series) in enumerate(per_scene_data):
+        ry = pad + ri * row_h
+        flags: list[str] = []
+        if st.get("robot_metronome_flag"):
+            flags.append("ROBOT_METRONOME")
+        if st.get("loop_reset_flag"):
+            flags.append("LOOP_RESET")
+        if st.get("pinned_overlay_flag"):
+            flags.append("PINNED_OVERLAY")
+        if st.get("cross_scene_lighting_jump_flag"):
+            flags.append("LIGHT_JUMP")
+        if not st.get("cv2_available", True):
+            flags.append("NO_CV2")
+
+        cv_s = f"{st['flow_temporal_cv']:.2f}" if st.get("flow_temporal_cv") is not None else "n/a"
+        sp_s = f"{st['loop_reset_spike_ratio']:.2f}x" if st.get("loop_reset_spike_ratio") is not None else "n/a"
+        pn_s = f"{st['pinned_zone_pct']:.1f}%" if st.get("pinned_zone_pct") is not None else "n/a"
+        dt_s = f"{st['delta_b_temp']:+.1f}" if st.get("delta_b_temp") is not None else "-"
+        flag_str = f" · FLAGS: {', '.join(flags)}" if flags else " · OK"
+        title = f"{label} · {_fmt_time(sa)}-{_fmt_time(sb)} · CV={cv_s} SPIKE={sp_s} PINNED={pn_s} dTemp={dt_s}{flag_str}"
+        has_alert = any(fl != "NO_CV2" for fl in flags)
+        banner_bg = (74, 34, 30) if has_alert else (30, 42, 56)
+        draw.rectangle((pad, ry, sheet_w - pad, ry + banner_h - 4), fill=banner_bg)
+        draw.text((pad + 8, ry + 8), title, font=f_title, fill=(246, 248, 252))
+
+        y0_cell = ry + banner_h
+        # Col 1: mid-scene frame with subtle ROI guide lines
+        x1 = pad
+        im_fit = _fit_width(mid_frame, cell_w)
+        if im_fit.size[1] > cell_h:
+            im_fit = im_fit.resize((cell_w, cell_h), Image.Resampling.LANCZOS)
+        _draw_label_bar(draw, x1, y0_cell, cell_w, f"MID FRAME · {_fmt_time((sa + sb) * 0.5)}", f)
+        sheet.paste(im_fit, (x1, y0_cell + label_h))
+        if exclude_top_pct > 0:
+            ry_top = y0_cell + label_h + int(round(im_fit.size[1] * exclude_top_pct))
+            draw.line((x1, ry_top, x1 + cell_w, ry_top), fill=(255, 220, 90), width=1)
+        if exclude_bottom_pct > 0:
+            ry_bot = y0_cell + label_h + int(round(im_fit.size[1] * (1.0 - exclude_bottom_pct)))
+            draw.line((x1, ry_bot, x1 + cell_w, ry_bot), fill=(255, 220, 90), width=1)
+
+        # Col 2: HSV optical flow visualization
+        x2 = x1 + cell_w + pad
+        _draw_label_bar(draw, x2, y0_cell, cell_w, "OPTICAL FLOW (HSV)", f, fg=(150, 235, 255))
+        if flow_viz is not None:
+            fv_fit = _fit_width(flow_viz, cell_w)
+            if fv_fit.size[1] > cell_h:
+                fv_fit = fv_fit.resize((cell_w, cell_h), Image.Resampling.LANCZOS)
+            sheet.paste(fv_fit, (x2, y0_cell + label_h))
+        else:
+            draw.rectangle((x2, y0_cell + label_h, x2 + cell_w, y0_cell + label_h + cell_h), fill=(22, 24, 30))
+            draw.text((x2 + 12, y0_cell + label_h + cell_h // 2 - 6), "OpenCV unavailable", font=f, fill=(180, 185, 200))
+
+        # Col 3: Temporal flow magnitude sparkline
+        x3 = x2 + cell_w + pad
+        _draw_label_bar(draw, x3, y0_cell, spark_w, "TEMPORAL FLOW CV & SPIKES", f, fg=(170, 245, 205))
+        _draw_sparkline(
+            draw, x3, y0_cell + label_h, spark_w, cell_h, pair_series, f_sm,
+            bool(st.get("loop_reset_flag")), bool(st.get("robot_metronome_flag")),
+        )
+
+        # Col 4: CIE LAB temp swatch bar & compass
+        x4 = x3 + spark_w + pad
+        _draw_label_bar(draw, x4, y0_cell, lab_w, "LAB TEMP & LIGHT DIR", f, fg=(255, 215, 130))
+        prev_st = stats_list[ri - 1] if ri > 0 else None
+        _draw_lab_panel(draw, x4, y0_cell + label_h, lab_w, cell_h, st, prev_st, f, f_sm)
+
+    sheet.save(out_path, "PNG", optimize=True)
+    meta = {
+        "path": str(out_path),
+        "scenes": len(per_scene_data),
+        "cv2_available": CV2_AVAILABLE,
+        "exclude_top_pct": exclude_top_pct,
+        "exclude_bottom_pct": exclude_bottom_pct,
+        "width": sheet_w,
+        "height": sheet_h,
+    }
+    return meta, stats_list
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Build mute-first review strips for film-critic VQQA.")
     parser.add_argument("--input", required=True, help="Path to MP4/MOV video file")
@@ -599,6 +1221,7 @@ def main() -> int:
     parser.add_argument("--cuts", default=None, help="Optional comma-separated cut timestamps in seconds (e.g. 7.0,14.0)")
     parser.add_argument("--motion-samples", type=int, default=12, help="Frames in 01_motion_strip.png (default 12)")
     parser.add_argument("--skip-aliveness", action="store_true", help="Skip 04_scene_aliveness_strips.png generation")
+    parser.add_argument("--skip-physics-probes", action="store_true", help="Skip 05_physics_continuity_strip.png and scene_physics probes")
     parser.add_argument("--exclude-top-pct", type=float, default=0.14, help="Top caption fraction excluded from motion stats (default 0.14)")
     parser.add_argument("--exclude-bottom-pct", type=float, default=0.0, help="Bottom subtitle fraction excluded from motion stats (default 0.0)")
     args = parser.parse_args()
@@ -665,17 +1288,37 @@ def main() -> int:
                 exclude_top_pct=args.exclude_top_pct,
                 exclude_bottom_pct=args.exclude_bottom_pct,
             )
+        physics_meta = None
+        physics_stats: list[dict[str, Any]] = []
+        if not args.skip_physics_probes:
+            physics_meta, physics_stats = build_physics_continuity_strip(
+                video_path,
+                tmp_dir,
+                out_dir / "05_physics_continuity_strip.png",
+                transitions,
+                duration_s,
+                exclude_top_pct=args.exclude_top_pct,
+                exclude_bottom_pct=args.exclude_bottom_pct,
+            )
 
     summary = {
         "probe": probe,
         "film_json_used": str(film_json_path) if film_json_path else None,
         "transitions": transitions,
         "scene_aliveness": aliveness_stats,
+        "scene_physics": physics_stats,
+        "physics_meta": {
+            "cv2_available": CV2_AVAILABLE,
+            "skipped": bool(args.skip_physics_probes),
+            "exclude_top_pct": args.exclude_top_pct,
+            "exclude_bottom_pct": args.exclude_bottom_pct,
+        },
         "outputs": {
             "motion_strip": motion_meta,
             "transition_strips": trans_meta,
             "mobile_360px_strip": mobile_meta,
             "scene_aliveness_strips": aliveness_meta,
+            "physics_continuity_strip": physics_meta,
         },
     }
     summary_path = out_dir / "probe_summary.json"

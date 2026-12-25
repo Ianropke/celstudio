@@ -1,0 +1,162 @@
+{
+  "schema_version": "1.0",
+  "source": "WMO Beaufort wind force scale (0-12), curated visual cues for animation & film review",
+  "levels": [
+    {
+      "level": 0,
+      "name_en": "Calm",
+      "name_da": "Stille",
+      "wind_ms": [0.0, 0.2],
+      "foliage_trees": "No leaf movement; branches completely still",
+      "water": "Mirror-like surface, crisp inverted reflections",
+      "clothing": "Hangs straight down under gravity, zero flutter",
+      "hair": "Completely still against head/shoulders",
+      "smoke_steam": "Rises vertically in a steady slender column",
+      "dust_particles": "Suspended drifting lazily or settling downward"
+    },
+    {
+      "level": 1,
+      "name_en": "Light air",
+      "name_da": "Svag luftning",
+      "wind_ms": [0.3, 1.5],
+      "foliage_trees": "Rare tiny quiver on individual exposed leaf tips",
+      "water": "Scale-like capillary ripples without foam crests; reflections slightly softened",
+      "clothing": "Occasional micro-shift on ultra-light scarves or thin hem edges",
+      "hair": "Single loose wisps drift gently across cheek",
+      "smoke_steam": "Direction shown by slow diagonal drift of smoke/steam",
+      "dust_particles": "Slow coherent horizontal drift in sunlit shafts"
+    },
+    {
+      "level": 2,
+      "name_en": "Light breeze",
+      "name_da": "Svag vind",
+      "wind_ms": [1.6, 3.3],
+      "foliage_trees": "Leaves rustle softly and turn intermittently; twigs occasionally nod",
+      "water": "Small glassy wavelets; crests do not break; reflections rippled into bands",
+      "clothing": "Loose cuffs, coat tails, and light scarves sway gently off vertical",
+      "hair": "Strands lift and settle asynchronously; bangs part lightly",
+      "smoke_steam": "Plumes bend ~25-45 deg downwind and broaden",
+      "dust_particles": "Fine pollen/lint glides steadily downwind with slow turbulence"
+    },
+    {
+      "level": 3,
+      "name_en": "Gentle breeze",
+      "name_da": "Let vind",
+      "wind_ms": [3.4, 5.4],
+      "foliage_trees": "Leaves and small twigs in constant motion; light flags extend partially",
+      "water": "Large wavelets, scattered glassy crests breaking; occasional whitecap",
+      "clothing": "Light jackets ripple on leeward side; straps and lanyards gently oscillate",
+      "hair": "Forehead/side strands stream steadily downwind with organic variation",
+      "smoke_steam": "Smoke drifts strongly (~45-65 deg) and breaks into trailing wisps",
+      "dust_particles": "Dry leaves skid occasionally along pavement; dust drifts fast"
+    },
+    {
+      "level": 4,
+      "name_en": "Moderate breeze",
+      "name_da": "Jævn vind",
+      "wind_ms": [5.5, 7.9],
+      "foliage_trees": "Small branches sway continuously; canopy masses heave with lag between boughs",
+      "water": "Small waves becoming longer; fairly frequent white horses (whitecaps)",
+      "clothing": "Coats and skirts billow and snap softly behind body; scarves trail horizontally",
+      "hair": "Long hair streams consistently downwind with whip-back gusts",
+      "smoke_steam": "Steam/exhaust sheared rapidly flat downwind, dispersing within 1-3 m",
+      "dust_particles": "Raises dust, loose paper, and swirling dry leaves across streets"
+    },
+    {
+      "level": 5,
+      "name_en": "Fresh breeze",
+      "name_da": "Frisk vind",
+      "wind_ms": [8.0, 10.7],
+      "foliage_trees": "Small leafy trees sway visibly; trunks start subtle damped flex",
+      "water": "Moderate waves with pronounced length; many whitecaps and light spray",
+      "clothing": "Heavy coats pressed tight on windward side, flapping briskly on leeward side",
+      "hair": "Hair pulled firmly downwind; constant rapid flutter requiring characters to tuck/shield",
+      "smoke_steam": "Flat horizontal streaks breaking rapidly into turbulent eddies",
+      "dust_particles": "Airborne grit, rolling debris, leaves lifted to waist/head height"
+    },
+    {
+      "level": 6,
+      "name_en": "Strong breeze",
+      "name_da": "Hård vind",
+      "wind_ms": [10.8, 13.8],
+      "foliage_trees": "Large branches in motion; noticeable whistling through cables and rigging",
+      "water": "Large waves forming; extensive white foam crests and occasional wind spray",
+      "clothing": "Umbrellas strain/invert; outer layers snap rhythmically against body",
+      "hair": "All loose hair whipped horizontally across face/shoulders",
+      "smoke_steam": "Immediately shredded into thin streaking mist downwind",
+      "dust_particles": "Small twigs break; dust plumes and fast low-altitude spray"
+    },
+    {
+      "level": 7,
+      "name_en": "Near gale",
+      "name_da": "Stiv kuling",
+      "wind_ms": [13.9, 17.1],
+      "foliage_trees": "Whole trees in continuous sway; walking against wind visibly requires forward lean",
+      "water": "Sea heaps up; white foam blown in streaks aligned with wind direction",
+      "clothing": "Fabric tautly plastered to windward silhouette with high-frequency leeward flutter",
+      "hair": "Pinned straight back/sideways with stinging whip motion",
+      "smoke_steam": "Indistinct instant horizontal dispersal",
+      "dust_particles": "Dense streaking grit/rain slanted strongly (>35 deg)"
+    },
+    {
+      "level": 8,
+      "name_en": "Gale",
+      "name_da": "Hård kuling",
+      "wind_ms": [17.2, 20.7],
+      "foliage_trees": "Twigs snap off trees; heavy canopy whipping out of phase",
+      "water": "Moderately high waves with spindrift edges and dense foam streaks",
+      "clothing": "Violent flapping; people lean strongly forward and brace hats/collars",
+      "hair": "Continuous high-frequency streaming; loose hoods blow off",
+      "smoke_steam": "Zero coherent plume; instant turbulent shear",
+      "dust_particles": "Twigs, leaves, and heavy horizontal spray streaks"
+    },
+    {
+      "level": 9,
+      "name_en": "Strong gale",
+      "name_da": "Stormende kuling",
+      "wind_ms": [20.8, 24.4],
+      "foliage_trees": "Light structural flexing on branches/signs; street banners whip violently",
+      "water": "High waves; dense foam streaks; spray reduces low-level visibility",
+      "clothing": "Clothing snaps like sails; walking severely impeded",
+      "hair": "Blurred horizontal whip; eyes squinted against wind",
+      "smoke_steam": "Instant shear into invisible turbulence",
+      "dust_particles": "Airborne debris, slates/loose objects, heavy blinding mist"
+    },
+    {
+      "level": 10,
+      "name_en": "Storm",
+      "name_da": "Storm",
+      "wind_ms": [24.5, 28.4],
+      "foliage_trees": "Trees uprooted or major limbs broken; violent low-frequency swaying",
+      "water": "Very high waves with long overhanging crests; white foaming surface",
+      "clothing": "Severe tugging; outdoor movement hazardous",
+      "hair": "Completely flattened downwind",
+      "smoke_steam": "Instant dissipation",
+      "dust_particles": "Heavy flying debris and dense salt/rain sheets"
+    },
+    {
+      "level": 11,
+      "name_en": "Violent storm",
+      "name_da": "Stærk storm",
+      "wind_ms": [28.5, 32.6],
+      "foliage_trees": "Widespread uprooting and severe structural limb shear",
+      "water": "Exceptionally high waves; air filled with foam patches and blinding spray",
+      "clothing": "Extreme aerodynamic drag",
+      "hair": "Completely flattened with violent vibration",
+      "smoke_steam": "Instant dissipation",
+      "dust_particles": "Near-zero horizontal visibility from spray and debris"
+    },
+    {
+      "level": 12,
+      "name_en": "Hurricane force",
+      "name_da": "Orkan",
+      "wind_ms": [32.7, 45.0],
+      "foliage_trees": "Extreme devastation; canopies stripped and trees snapped",
+      "water": "Sea completely white with driving spray; visibility severely impaired",
+      "clothing": "Catastrophic wind load; humans cannot stand upright unbraced",
+      "hair": "Pinned straight with extreme blur",
+      "smoke_steam": "Instant dissipation",
+      "dust_particles": "Thick horizontal wall of rain, foam, and flying debris"
+    }
+  ]
+}

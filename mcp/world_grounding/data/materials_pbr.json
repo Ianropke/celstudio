@@ -1,0 +1,162 @@
+{
+  "schema_version": "1.0",
+  "source": "Curated PhysicallyBased-style PBR optical reference ranges for film lighting & review",
+  "materials": [
+    {
+      "id": "dry_asphalt",
+      "name_en": "Dry asphalt",
+      "name_da": "Tør asfalt",
+      "aliases": ["asphalt", "tarmac", "road", "vej", "asfalt", "tør asfalt", "dry road"],
+      "albedo_linear": [0.05, 0.14],
+      "roughness": [0.75, 0.92],
+      "ior": 1.50,
+      "metallic": 0.0,
+      "specular_behavior": "Broad matte diffuse scatter; subtle grazing-angle sheen from aggregate stones",
+      "common_ai_errors": ["Mirror-like reflections on dry daytime road", "Pure #000000 black crushing tire contact shadows"]
+    },
+    {
+      "id": "wet_asphalt",
+      "name_en": "Wet asphalt",
+      "name_da": "Våd asfalt",
+      "aliases": ["wet road", "våd vej", "våd asfalt", "regnvåd asfalt", "rainy street", "puddle road"],
+      "albedo_linear": [0.02, 0.07],
+      "roughness": [0.05, 0.35],
+      "ior": 1.33,
+      "metallic": 0.0,
+      "specular_behavior": "Noticeably darker diffuse albedo than dry asphalt; sharp Fresnel mirror reflections in puddles (IOR 1.33) transitioning to stretched vertical specular streaks on damp micro-texture",
+      "common_ai_errors": ["Reflections brighter than light source", "Dry light-gray albedo with mirror overlay", "Reflections misaligned vertically below lamps/cars"]
+    },
+    {
+      "id": "concrete",
+      "name_en": "Concrete",
+      "name_da": "Beton",
+      "aliases": ["beton", "cement", "sidewalk", "fortov", "pavement", "platform", "perron"],
+      "albedo_linear": [0.22, 0.45],
+      "roughness": [0.72, 0.94],
+      "ior": 1.50,
+      "metallic": 0.0,
+      "specular_behavior": "Matte diffuse scatter with porous micro-variation, subtle bounce light, and darkening near ground-moisture seams",
+      "common_ai_errors": ["Sterile uniform plastic gray without joint lines, grime gradient, or aggregate breakup", "Floating feet without tight ambient-occlusion contact shadow"]
+    },
+    {
+      "id": "glass",
+      "name_en": "Architectural glass",
+      "name_da": "Glas",
+      "aliases": ["glas", "window", "vindue", "pane", "facade glass", "windshield"],
+      "albedo_linear": [0.02, 0.08],
+      "roughness": [0.01, 0.06],
+      "ior": 1.52,
+      "metallic": 0.0,
+      "specular_behavior": "Strong Fresnel reflection (~4% head-on, approaching 100% at grazing angles); transmitted interior darker during bright day, brighter/warm at night",
+      "common_ai_errors": ["Reflections staying constant strength head-on and grazing", "Static frozen reflections during camera pan", "Pasted yellow glow rectangles ignoring window frame mullions"]
+    },
+    {
+      "id": "water",
+      "name_en": "Clear water",
+      "name_da": "Vand",
+      "aliases": ["vand", "sea", "hav", "river", "lake", "sø", "puddle", "vandpyt", "rainwater"],
+      "albedo_linear": [0.01, 0.06],
+      "roughness": [0.02, 0.12],
+      "ior": 1.333,
+      "metallic": 0.0,
+      "specular_behavior": "Fresnel mirror at grazing angles revealing sky/horizon; transparent downward revealing attenuated substrate; ripples distort reflections strictly along wave normals",
+      "common_ai_errors": ["Completely flat painted reflections over visible waves", "Bright opaque cyan tint in dark overcast/Nordic lighting", "Reflections ignoring camera elevation"]
+    },
+    {
+      "id": "brushed_metal",
+      "name_en": "Brushed metal",
+      "name_da": "Børstet metal",
+      "aliases": ["børstet metal", "brushed steel", "aluminum", "aluminium", "rustfrit stål", "steel railing", "gelænder"],
+      "albedo_linear": [0.55, 0.78],
+      "roughness": [0.22, 0.42],
+      "ior": 2.4,
+      "metallic": 1.0,
+      "specular_behavior": "Anisotropic elongated specular highlights aligned perpendicular to brushing grain; tinted by metal base color, minimal diffuse component",
+      "common_ai_errors": ["Pure white chalky diffuse lighting on bare metal", "Zero environment bounce color"]
+    },
+    {
+      "id": "polished_metal",
+      "name_en": "Polished metal",
+      "name_da": "Poleret metal",
+      "aliases": ["poleret metal", "chrome", "krom", "mirror metal", "blankt metal", "polished steel"],
+      "albedo_linear": [0.65, 0.95],
+      "roughness": [0.02, 0.10],
+      "ior": 2.5,
+      "metallic": 1.0,
+      "specular_behavior": "Crisp high-energy mirror reflection of surrounding environment; Fresnel reflectance close to 1.0 at all angles",
+      "common_ai_errors": ["Reflecting generic studio blobs unrelated to the scene sky/buildings", "Frozen specular pattern while object or camera moves"]
+    },
+    {
+      "id": "skin",
+      "name_en": "Human skin",
+      "name_da": "Hud",
+      "aliases": ["hud", "face", "ansigt", "hand", "hånd", "human skin"],
+      "albedo_linear": [0.12, 0.58],
+      "roughness": [0.32, 0.58],
+      "ior": 1.40,
+      "metallic": 0.0,
+      "specular_behavior": "Soft diffuse with warm reddish subsurface scattering (SSS) at backlit ears, nose bridge, and shadow terminators; subtle oily specular on forehead/nose/cheeks",
+      "common_ai_errors": ["Waxy uniform low-roughness plastic sheen", "Hard gray shadow terminator missing warm SSS bleed", "Zero specular roll-off matching scene key light"]
+    },
+    {
+      "id": "snow",
+      "name_en": "Fresh snow",
+      "name_da": "Sne",
+      "aliases": ["sne", "fresh snow", "ice snow", "vinter"],
+      "albedo_linear": [0.75, 0.92],
+      "roughness": [0.45, 0.78],
+      "ior": 1.31,
+      "metallic": 0.0,
+      "specular_behavior": "High-albedo diffuse with strong cool-blue sky bounce in shadows (opposite warm sunlight), subtle subsurface glow, and sparse glinting micro-crystals",
+      "common_ai_errors": ["Neutral gray or yellow shadows outdoors under blue sky", "Blown-out flat white losing all contour relief"]
+    },
+    {
+      "id": "wood",
+      "name_en": "Natural wood",
+      "name_da": "Træ",
+      "aliases": ["træ", "timber", "plank", "bark", "wood floor", "gulv", "bord"],
+      "albedo_linear": [0.10, 0.42],
+      "roughness": [0.55, 0.85],
+      "ior": 1.50,
+      "metallic": 0.0,
+      "specular_behavior": "Warm matte-to-satin grain-aligned roughness variation; varnished wood drops roughness to 0.15-0.30 with crisp coat specular",
+      "common_ai_errors": ["Repeating tiled grain patterns across separate planks", "Mirror floor reflections on unfinished matte timber"]
+    },
+    {
+      "id": "wool",
+      "name_en": "Wool fabric",
+      "name_da": "Uld",
+      "aliases": ["uld", "coat", "frakke", "sweater", "strik", "heavy fabric"],
+      "albedo_linear": [0.05, 0.45],
+      "roughness": [0.85, 0.98],
+      "ior": 1.52,
+      "metallic": 0.0,
+      "specular_behavior": "Ultra-matte interior with soft grazing-angle fiber sheen (retroreflective velvet/fuzz rim light under backlight)",
+      "common_ai_errors": ["Plastic specular highlights across curved shoulders", "Stiff cardboard folds moving uniformly with zero weight"]
+    },
+    {
+      "id": "cotton",
+      "name_en": "Cotton fabric",
+      "name_da": "Bomuld",
+      "aliases": ["bomuld", "shirt", "skjorte", "t-shirt", "canvas", "lærred", "denim"],
+      "albedo_linear": [0.06, 0.72],
+      "roughness": [0.78, 0.95],
+      "ior": 1.50,
+      "metallic": 0.0,
+      "specular_behavior": "Matte diffuse with gentle grazing fiber sheen; crisp creases that fold naturally with inertia and gravity",
+      "common_ai_errors": ["Glossy vinyl shine on casual shirt/hoodie", "Zero secondary lag on sleeves/hems"]
+    },
+    {
+      "id": "silk",
+      "name_en": "Silk fabric",
+      "name_da": "Silke",
+      "aliases": ["silke", "satin", "scarf", "tørklæde", "sheer"],
+      "albedo_linear": [0.12, 0.78],
+      "roughness": [0.18, 0.38],
+      "ior": 1.55,
+      "metallic": 0.0,
+      "specular_behavior": "Strong anisotropic dual-lobe sheen following weave direction; fluid lightweight drape with fast ripple response to airflow",
+      "common_ai_errors": ["Heavy matte wool-like stiffness", "Static flat highlight not sliding along folds during movement"]
+    }
+  ]
+}

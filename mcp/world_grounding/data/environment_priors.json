@@ -1,0 +1,133 @@
+{
+  "schema_version": "1.0",
+  "source": "Curated 5-environment × time/season real-world liveliness priors & common synthetic artifacts",
+  "scene_types": {
+    "urban_transit": {
+      "label_da": "By & transit (gader, perron, metro, cykler)",
+      "aliases": ["city", "urban", "transit", "metro", "street", "by", "station", "perron"],
+      "expected_signals": {
+        "base": [
+          "Continuous A-to-B flow of commuters/cyclists/vehicles respecting lanes and tracks",
+          "Subtle reflections on glass, polished metal rails, and wet/damp ground",
+          "Distant atmospheric depth haze softening skyline silhouettes",
+          "Indicator signals, departure displays, or distant headlights producing localized light bounce"
+        ],
+        "day": ["Distinct cast shadows matching solar elevation", "Sharp sky/facade bounce light on concrete and asphalt"],
+        "golden_hour": ["Long warm directional shadows (~2900-4000K)", "Cool blue sky fill in shadowed streets", "Rim glow on hair, rails, and bicycles"],
+        "blue_hour": ["Cool ambient sky (~7500-11000K) contrasting warm sodium/LED streetlamps (~2700-3500K)", "Glowing interior transit windows with mullions"],
+        "night": ["Dark shadow floors with crisp pools of practical street/station lamps", "Headlight cones and vertical wet-asphalt reflection streaks"],
+        "winter": ["Visible breath vapor plumes in cold air (< 5°C)", "Overcast/low-elevation sun with long soft shadows", "Winter coats, scarves, low foliage motion on bare branches"],
+        "spring_summer": ["Leaves rustling in breeze", "Lighter fabrics, sharper overhead shadows around midday"],
+        "autumn": ["Damp pavements, drifting fallen leaves, richer low-angle warm light"]
+      },
+      "typical_synthetic_errors": [
+        "Frozen diorama crowd/cyclists stuck in place while camera pans",
+        "Paths/bike lanes terminating illogically into railings, walls, or water",
+        "Pasted glowing dots/squares representing windows or lights detached from architecture",
+        "Uniform gray daytime lighting with mirror-like night-time puddles",
+        "Unnaturally synchronized blinking traffic lights or identical metronome swaying"
+      ]
+    },
+    "nature_travel": {
+      "label_da": "Natur & rejse (skov, kyst, bjerge, vej)",
+      "aliases": ["nature", "travel", "forest", "coast", "beach", "mountain", "natur", "rejse", "skov", "kyst"],
+      "expected_signals": {
+        "base": [
+          "Wind-driven secondary motion in foliage, grass, reeds, or cloth",
+          "Water ripples/waves matching Beaufort wind level and shoreline refraction",
+          "Slow drifting cloud layers or subtle aerial haze progression",
+          "Occasional organic wildlife (birds, insects) or distant hikers/boats"
+        ],
+        "day": ["Dappled canopy shadows moving slightly with wind", "Blue sky bounce lifting shadow areas"],
+        "golden_hour": ["Raking warm light catching grass tips, waves, and haze", "Pronounced long shadows across terrain"],
+        "blue_hour": ["Hushed desaturated terrain with luminous cool horizon gradient", "Stillness increases naturally (Ma fits well)"],
+        "night": ["Star/moon ambient luminance; crisp silhouette separation against sky", "Minimal color saturation in low-light foliage"],
+        "winter": ["Low-contrast cool snow shadows, bare rigid branches, crisp breath steam"],
+        "spring_summer": ["Rich green transpiration haze, lively insects/birds, high sun contrast"],
+        "autumn": ["Falling leaves following turbulent air arcs, damp glossy stones/soil"]
+      },
+      "typical_synthetic_errors": [
+        "Completely rigid frozen trees/grass during visibly windy sky or water",
+        "Demanding urban elements (cyclists/traffic) where none belong",
+        "Flat mirror reflections on visibly wavy water",
+        "Looping waves or drifting clouds with abrupt backward jump/pop seams",
+        "Protagonist lit from wrong direction compared to sun/brightest sky edge"
+      ]
+    },
+    "indoor_work_home": {
+      "label_da": "Indendørs (kontor, hjem, café, værksted)",
+      "aliases": ["indoor", "office", "home", "cafe", "studio", "indendørs", "kontor", "hjem"],
+      "expected_signals": {
+        "base": [
+          "Subtle air-current movement in curtains, hanging plants, or paper corners",
+          "Light-source motivated window shadows and soft interior wall bounce",
+          "Live micro-activity: coffee steam, monitor refresh/cursor, dust motes in sunbeam",
+          "Coherent color-temperature split between cool window daylight and warm interior practicals"
+        ],
+        "day": ["Strong directional daylight wedge from window; warm fill only near desk lamps"],
+        "golden_hour": ["Warm low-angle light bars stretching deep across floor/walls"],
+        "blue_hour": ["Cool blue exterior glass contrasting cozy warm tungsten interior lamps (~2700-3200K)"],
+        "night": ["Dark exterior glass acting as partial mirror; practical lamps dominate exposure"],
+        "winter": ["Condensation near cold glass edges; shorter low-angle daylight"],
+        "spring_summer": ["Bright exterior bounce, open window draft gently moving curtains"],
+        "autumn": ["Soft overcast window diffusion, cozy interior practical emphasis"]
+      },
+      "typical_synthetic_errors": [
+        "Static PNG portrait with uniform breathing-scale bobbing instead of subtle acting/blinks",
+        "Outdoor daylight shadow direction contradicting visible window placement",
+        "Frozen steam rising from hot coffee cup or floating disconnected from rim",
+        "Overly flat uniform ceiling fill erasing foreground/midground depth"
+      ]
+    },
+    "stage_music_live": {
+      "label_da": "Scene, musik & live (koncert, lys, publikum)",
+      "aliases": ["stage", "music", "concert", "live", "scene", "musik", "koncert"],
+      "expected_signals": {
+        "base": [
+          "Volumetric haze/smoke reacting smoothly to airflow and catching beam cones",
+          "Motivated sweeping stage beams with realistic specular glare on instruments/metal/skin",
+          "Organic desynchronized crowd sway and hair/fabric follow-through",
+          "Energy progression aligned to musical structure (build vs. quiet breakdown Ma)"
+        ],
+        "day": ["Outdoor festival overcast/sun mix with reduced beam contrast vs. dusk"],
+        "golden_hour": ["Low sun backlighting dust and stage smoke with warm rim flares"],
+        "blue_hour": ["Deep indigo sky making colored LED rigs and haze pop vibrantly"],
+        "night": ["High dynamic range; dramatic rim silhouettes and rapid light-color temperature bounce"],
+        "winter": ["Indoor venue condensation/haze hangs denser; cold breath outdoors"],
+        "spring_summer": ["Lighter fabrics, energetic crowd motion"],
+        "autumn": ["Moody atmospheric haze, crisp outdoor dusk rigs"]
+      },
+      "typical_synthetic_errors": [
+        "Identical robotic crowd bobbing synced on exact pixel phase",
+        "Beam cones pasted as hard-edged flat triangles with no haze falloff or occlusion behind performers",
+        "Zero specular bounce on face/instruments when bright lights flash behind/beside subject",
+        "Unmotivated strobe cuts losing eye-trace continuity"
+      ]
+    },
+    "3d_diagram_hybrid": {
+      "label_da": "3D / diagram / hybrid (infografik over real-world)",
+      "aliases": ["diagram", "3d", "hybrid", "graphic", "infographic", "grafik", "skema"],
+      "expected_signals": {
+        "base": [
+          "Intentional camera-locked anchoring to underlying 3D/world plane during pan/zoom/parallax",
+          "Consistent Gestalt shape grammar, stroke weight, and semantic color code across cuts",
+          "Matched lens grain, subtle atmospheric haze, and exposure integration with live/painted plate",
+          "Calm eased arrival/exit transitions with clean pre-transition opacity:0 fade-out"
+        ],
+        "day": ["Clean contrast legibility; avoid blown-out white overlays fighting bright sky"],
+        "golden_hour": ["Subtle warm edge tint matching ambient plate without muddying semantic colors"],
+        "blue_hour": ["Crisp low-glare luminance — avoid garish radioactive glow haloes"],
+        "night": ["Restrained self-illumination seated inside real perspective depth with subtle local bounce"],
+        "winter": ["High-legibility contrast over cool desaturated plates"],
+        "spring_summer": ["Clear figure-ground separation against busy foliage"],
+        "autumn": ["Coherent grade matching warm/earthy midtones"]
+      },
+      "typical_synthetic_errors": [
+        "Pinned screen-space overlay drifting across a panning/zooming live plate",
+        "Shape morphing (square/rounded-rect IT module becoming circle) without explicit conceptual transformation",
+        "Ultra-sharp sterile vector graphic pasted flat over grainy soft plate with zero depth integration",
+        "Caption/callout lingering past transition start timestamp"
+      ]
+    }
+  }
+}

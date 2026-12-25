@@ -35,10 +35,12 @@ Review any finished or in-progress film **without builder bias** by extracting d
     - `02_transition_strips.png` (5-column per cut: `PRE-CLEAR -300ms`, `START 0%`, `MID 50%`, `END 100%`, `POST +350ms`)
     - `03_mobile_360px_strip.png` (exact **360 px** native mobile-width cells for caption legibility, tangents & mute ABT check)
     - `04_scene_aliveness_strips.png` (5-column per scene `≥ 1.8 s`: 4 intra-scene timestamps + **amplified pixel-std motion heatmap**, measuring world motion outside top/bottom caption bands)
-    - `probe_summary.json` (resolution, fps, duration, codec, color space, audio/volumedetect, detected transitions, **per-scene `scene_aliveness` motion stats**)
-  - Optional aliveness flags:
+    - `05_physics_continuity_strip.png` (4-column per scene `≥ 1.8 s`: mid-frame w/ ROI guides, HSV **optical flow** visualization, temporal flow **sparkline** for `CV`/spikes, and **CIE LAB color-temp bar + light compass** with `ΔTemp`/`ΔL`/`ΔDir`)
+    - `probe_summary.json` (resolution, fps, duration, codec, color space, audio/volumedetect, detected transitions, **per-scene `scene_aliveness` motion stats**, and **per-scene `scene_physics` optical-flow & LAB lighting continuity stats** + `physics_meta`)
+  - Optional aliveness & physics flags:
     - `--skip-aliveness` (skip `04_scene_aliveness_strips.png` on ultra-quick smoke checks)
-    - `--exclude-top-pct 0.14` (default `0.14` excludes top caption band from numeric motion %; set `0.0` for caption-free films)
+    - `--skip-physics-probes` (skip `05_physics_continuity_strip.png` and `scene_physics` Farnebäck/LAB probes)
+    - `--exclude-top-pct 0.14` (default `0.14` excludes top caption band from numeric motion/flow %; set `0.0` for caption-free films)
     - `--exclude-bottom-pct 0.0` (default `0.0`; set e.g. `0.14` if bottom burned-in subtitles sit in frame)
 - **Still Plates Only** (Gate 1 pre-animation check):
   Collect the exact image file paths (plus `storyboard.json` if present). Skip video extraction.
@@ -53,8 +55,9 @@ Invoke `invoke_subagent` with:
 - `TypeName`: `"film-critic"`
 - `Role`: `"Independent Film Critic"`
 - `Prompt`: State which gate is audited (`Gate 1`, `Gate 1.5`, or `Gate 3 / Finished Film`), provide the **absolute paths** to:
-  - `01_motion_strip.png`, `02_transition_strips.png`, `03_mobile_360px_strip.png`, `04_scene_aliveness_strips.png`, `probe_summary.json` (for video), **OR** the still image paths (for Gate 1),
-  - Explicitly ask `film-critic` to verify **universal 6-dimension world aliveness & physical believability** matched to each scene's real-world setting/weather/time-of-day: context-appropriate activity, micro-physics & secondary motion, optical/light/reflection/shadow/lens causality, physical anchoring & camera-lock (zero floating/misaligned FX), temporal naturalness (no robotic metronome or loop pops), and proper respect for intentional stillness (*Ma* exception).
+  - `01_motion_strip.png`, `02_transition_strips.png`, `03_mobile_360px_strip.png`, `04_scene_aliveness_strips.png`, `05_physics_continuity_strip.png`, `probe_summary.json` (for video), **OR** the still image paths (for Gate 1),
+  - Explicitly ask `film-critic` to inspect **`05_physics_continuity_strip.png`** alongside **`04_scene_aliveness_strips.png`** and cross-check **`scene_physics`** flags (`robot_metronome_flag`, `loop_reset_flag`, `pinned_overlay_flag`, `cross_scene_lighting_jump_flag`) in `probe_summary.json`, verifying **universal 6-dimension world aliveness & physical believability** matched to each scene's real-world setting/weather/time-of-day: context-appropriate activity, micro-physics & secondary motion, optical/light/reflection/shadow/lens causality, physical anchoring & camera-lock (zero floating/misaligned FX), temporal naturalness (no robotic metronome or loop pops), and proper respect for intentional stillness (*Ma* exception).
+  - When uncertain about solar angle/Kelvin, wind response, material PBR reflections, or realistic speeds/cadences, run the local **`world-grounding` MCP** tools (`get_lighting_and_sky`, `get_wind_and_motion_cues`, `get_material_optical_priors`, `get_kinematic_bounds`, `get_environment_checklist`) beforehand and include those objective baseline JSON excerpts for `film-critic` (without leaking creative intent or prompts).
   - `storyboard.json` if present (otherwise note that ABT/shape grammar must be judged strictly from the visible frames).
   - Do **NOT** leak creation prompts, intentions, or claims that technical QA passed — let `film-critic` judge only the rendered pixels.
 

@@ -1,0 +1,82 @@
+{
+  "schema_version": "1.0",
+  "source": "Testable physical invariants taxonomy inspired by VideoPhy, PhyGenBench, and IntPhys",
+  "note": "Baseline reference for physical plausibility — intentional 2.5D stylization and deliberate Ma stillness are NOT defects.",
+  "categories": [
+    {
+      "id": "rigid_bodies",
+      "inspiration": "VideoPhy / PhyGenBench",
+      "title_da": "Stive legemer, kontakt & kollision",
+      "invariants": [
+        "Solid objects never pass through walls, railings, people, vehicles, or ground planes.",
+        "Moving wheels/feet match ground translation speed without moonwalking or skating.",
+        "Accelerated or stopped rigid bodies exhibit inertia (smooth ramp-up/deceleration, recoil, follow-through)."
+      ],
+      "check_questions": [
+        "Do feet, tires, or base planes stay planted with zero slipping during contact?",
+        "Does any moving silhouette clip or interpenetrate a fixed structural edge?",
+        "Does momentum carry forward naturally into stops, turns, or impacts?"
+      ]
+    },
+    {
+      "id": "fluids_smoke",
+      "inspiration": "VideoPhy / PhyGenBench",
+      "title_da": "Væsker, røg, damp & partikler",
+      "invariants": [
+        "Smoke, steam, and breath plumes originate from a real emitter (cup, vent, mouth) and disperse downwind matching local Beaufort level.",
+        "Water waves propagate smoothly without instantaneous popping or backward loop reversal.",
+        "Splashes, rain, and dust follow gravity arcs tilted coherently by wind direction."
+      ],
+      "check_questions": [
+        "Does every plume drift in the same wind direction as nearby hair, flags, or leaves?",
+        "Do wave ripples and particles avoid abrupt loop-reset jumps?",
+        "Does rain/dust density respond realistically to backlight and atmospheric depth?"
+      ]
+    },
+    {
+      "id": "optics_reflection",
+      "inspiration": "PhyGenBench",
+      "title_da": "Optik, lysretning, skygger & refleksion",
+      "invariants": [
+        "Hero, props, and background share one coherent primary light direction, elevation, and color temperature (unless motivated secondary practical lights exist).",
+        "Cast shadow length aligns roughly with solar/source elevation (1 / tan(elevation)).",
+        "Reflections on glass, metal, and water obey Fresnel viewing angle and deform coherently with surface normals and camera movement."
+      ],
+      "check_questions": [
+        "Do shadow directions agree across protagonist, poles, vehicles, and buildings?",
+        "Are reflections properly aligned directly below/opposite their light emitters and distorted by waves?",
+        "Are there pasted flat glow circles or window dots that contradict scene lighting?"
+      ]
+    },
+    {
+      "id": "object_permanence",
+      "inspiration": "IntPhys",
+      "title_da": "Objekt-permanens & kontinuitet",
+      "invariants": [
+        "Objects/actors occluded behind a foreground pillar, train, or figure re-emerge with consistent identity, scale, speed, and shape.",
+        "Static props, architectural seams, and background elements do not spontaneously appear, vanish, morph, or swap across frames.",
+        "Recurring conceptual shapes retain consistent Gestalt family across cuts unless explicitly transforming."
+      ],
+      "check_questions": [
+        "After occlusion or camera pan, does the same object reappear at the physically expected position?",
+        "Do any distant figures, bags, bicycles, or signs pop in/out mid-shot?",
+        "Is the scene transition free of abrupt teleportation or reversed motion pops?"
+      ]
+    },
+    {
+      "id": "gravity_anchoring",
+      "inspiration": "IntPhys / VideoPhy",
+      "title_da": "Tyngdekraft, forankring & kamera-lås",
+      "invariants": [
+        "Unsupported objects fall downward under gravity; supported objects sit flush with contact shadows.",
+        "World-space props, lights, reflections, steam, and diegetic graphics stay geometrically locked during camera pans, tilts, zooms, and parallax.",
+        "No screen-space pinned elements drift visibly against a moving background plane unless clearly styled as HUD/captions."
+      ],
+      "check_questions": [
+        "Does every grounded object touch its plane with a tight contact shadow (never floating)?",
+        "Over a camera pan/zoom, does optical flow confirm added FX/graphics move with their host plane rather than staying pinned at 0 px/f?",
+        "Do hanging objects (straps, cables, curtains, hair) settle vertically with wind deflection?"
+      ]
+    }
+  ]
+}
