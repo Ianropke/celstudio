@@ -20,7 +20,7 @@ Du er en kompromisløs art director og sparringspartner for instruktøren. Din o
 
 ## Black-box CLI-hjælpere (altid i stedet for rå ad-hoc scripts)
 
-- Fotomappe → nummereret kontaktark + fuld-ramme-kandidater: `python3 .agents/skills/kreativ-indsparker/scripts/build_contact_sheet.py --help`
+- Fotomappe → nummereret kontaktark + fuld-ramme-kandidater: `/Users/ianropke/CelStudio/.venv/bin/python .agents/skills/kreativ-indsparker/scripts/build_contact_sheet.py --help`
 - Lyd/rytme/tekst → kompakt briefing: `python3 .agents/skills/kreativ-indsparker/scripts/summarize_beatmap.py --help`
 - Kirurgisk EASE v2.0 + RFC 6902 patching: `python3 .agents/skills/kreativ-indsparker/scripts/apply_patch.py --help`
 

@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/Users/ianropke/CelStudio/.venv/bin/python
 """Byg et nummereret kontaktark over en fotomappe til makro-farvebue/rytme og fuld-ramme-kandidater."""
 
 from __future__ import annotations
