@@ -724,6 +724,10 @@ def analyze_scene_frames_physics(
     exclude_top_pct: float = 0.14,
     exclude_bottom_pct: float = 0.0,
     segment_source: str = "ffmpeg_scene_detect",
+    scene_duration_s: float | None = None,
+    texture_grad_thr: float = 18.0,
+    entry_settle_s: float = 1.4,
+    entry_min_scene_s: float = 4.5,
 ) -> tuple[dict[str, Any], Image.Image | None, list[float]]:
     """Compute optical-flow and CIE LAB lighting/continuity probes on downscaled RGB frames.
 
@@ -833,8 +837,12 @@ def analyze_scene_frames_physics(
             "residual_flow_temporal_cv": None,
             "robot_metronome_flag": False,
             "loop_reset_spike_ratio": None,
+            "loop_reset_t_rel_s": None,
+            "loop_reset_in_entry_window": False,
+            "entry_margin_applied": False,
             "loop_reset_flag": False,
             "loop_reset_advisory": False,
+            "textured_px_pct": None,
             "pinned_overlay_flag": False,
             "pinned_zone_pct": None,
             "cam_global_p75_mag": None,
@@ -848,8 +856,9 @@ def analyze_scene_frames_physics(
     pair_res_means: list[float] = []
     pair_res_p95s: list[float] = []
     pair_coherences: list[float] = []
-    vec_jumps: list[float] = []
+    vec_jumps: list[float] = [0.0]  # aligned 1:1 with pair_means (0.0 for pair 0)
     cam_motion_mags: list[Any] = []
+    cam_motion_grads: list[Any] = []
     prev_roi_flow: Any = None
     best_flow: Any = None
     best_mag = -1.0
@@ -930,6 +939,10 @@ def analyze_scene_frames_physics(
 
         if p75_val >= 1.0:
             cam_motion_mags.append(mag)
+            gray_roi = grays[i - 1][y0:y1, :]
+            gx = cv2.Sobel(gray_roi, cv2.CV_32F, 1, 0, ksize=3)
+            gy = cv2.Sobel(gray_roi, cv2.CV_32F, 0, 1, ksize=3)
+            cam_motion_grads.append(np.sqrt(gx * gx + gy * gy))
 
     flow_mean_mag = float(np.mean(pair_means))
     flow_std_mag = float(np.mean(pair_stds))
@@ -954,36 +967,79 @@ def analyze_scene_frames_physics(
         and res_temporal_cv < 0.12
     )
 
+    # Loop-reset spike detection (ROI-scoped, with entry settle margin for scenes >= 4.5 s)
+    eff_dur_s = float(scene_duration_s) if scene_duration_s is not None else (len(arrays) / 6.0)
+    entry_margin_applied = bool(eff_dur_s >= entry_min_scene_s)
+    n_pairs = len(pair_means)
+    pair_t_rels = [((idx + 0.5) / max(1, n_pairs)) * eff_dur_s for idx in range(n_pairs)]
+
     median_mag = float(np.median(pair_means))
     baseline = max(median_mag, 0.15)
-    max_pair_mag = float(np.max(pair_means))
-    max_vec_jump = float(np.max(vec_jumps)) if vec_jumps else 0.0
-    mag_spike_ratio = max_pair_mag / baseline
-    vec_spike_ratio = max_vec_jump / baseline
-    loop_reset_spike_ratio = max(mag_spike_ratio, vec_spike_ratio)
+    pair_ratios = [max(pair_means[k] / baseline, vec_jumps[k] / baseline) for k in range(n_pairs)]
+    peak_idx = int(np.argmax(pair_ratios)) if pair_ratios else 0
+    loop_reset_spike_ratio = float(pair_ratios[peak_idx]) if pair_ratios else 0.0
+    loop_reset_t_rel_s = round(pair_t_rels[peak_idx], 2) if pair_t_rels else None
+    max_pair_mag = float(pair_means[peak_idx]) if pair_means else 0.0
+    max_vec_jump = float(vec_jumps[peak_idx]) if vec_jumps else 0.0
     raw_loop_reset_trigger = bool(
         loop_reset_spike_ratio >= 3.0 and (max_pair_mag >= 0.8 or max_vec_jump >= 1.2)
     )
+    loop_reset_in_entry_window = bool(
+        entry_margin_applied and loop_reset_t_rel_s is not None and loop_reset_t_rel_s <= entry_settle_s
+    )
+
+    # Settled post-entry trigger (ignores one-shot entry animation/zoom landing in first 1.4 s)
+    if entry_margin_applied:
+        settled_indices = [k for k, tr in enumerate(pair_t_rels) if tr > entry_settle_s]
+        if settled_indices:
+            s_peak_idx = max(settled_indices, key=lambda k: pair_ratios[k])
+            s_ratio = float(pair_ratios[s_peak_idx])
+            s_mag = float(pair_means[s_peak_idx])
+            s_vec = float(vec_jumps[s_peak_idx])
+            settled_trigger = bool(s_ratio >= 3.0 and (s_mag >= 0.8 or s_vec >= 1.2))
+        else:
+            settled_trigger = False
+    else:
+        settled_trigger = raw_loop_reset_trigger
+
     if segment_source == "fallback_unsegmented":
         loop_reset_flag = False
         loop_reset_advisory = raw_loop_reset_trigger
     else:
-        loop_reset_flag = raw_loop_reset_trigger
-        loop_reset_advisory = False
+        loop_reset_flag = settled_trigger
+        loop_reset_advisory = bool(raw_loop_reset_trigger and not settled_trigger)
 
+    # Texture-masked pinned_overlay_flag (excludes flat dark 3D void & featureless sky)
     cam_global_p75 = float(np.median(pair_p75s)) if pair_p75s else 0.0
+    if cam_motion_grads:
+        med_grad_map = np.median(np.stack(cam_motion_grads, axis=0), axis=0)
+    else:
+        mid_roi = grays[len(grays) // 2][y0:y1, :]
+        gx = cv2.Sobel(mid_roi, cv2.CV_32F, 1, 0, ksize=3)
+        gy = cv2.Sobel(mid_roi, cv2.CV_32F, 0, 1, ksize=3)
+        med_grad_map = np.sqrt(gx * gx + gy * gy)
+
+    textured_mask = med_grad_map >= texture_grad_thr
+    roi_area = max(1, textured_mask.shape[0] * textured_mask.shape[1])
+    textured_area = int(textured_mask.sum())
+    textured_px_pct = (textured_area / roi_area) * 100.0
+
     pinned_zone_pct = 0.0
     pinned_overlay_flag = False
-    if len(cam_motion_mags) >= 2:
+    if len(cam_motion_mags) >= 2 and textured_px_pct >= 5.0 and textured_area > 0:
         med_mag_map = np.median(np.stack(cam_motion_mags, axis=0), axis=0)
         static_mask = (med_mag_map < 0.22).astype(np.uint8)
-        roi_area = max(1, static_mask.shape[0] * static_mask.shape[1])
-        num_labels, _labels, stats, _centroids = cv2.connectedComponentsWithStats(static_mask, connectivity=8)
+        num_labels, labels, stats, _centroids = cv2.connectedComponentsWithStats(static_mask, connectivity=8)
         max_area = 0
         for lbl in range(1, num_labels):
             area = int(stats[lbl, cv2.CC_STAT_AREA])
-            if area > max_area:
-                max_area = area
+            if area < 120:
+                continue
+            comp_tex = int(textured_mask[labels == lbl].sum())
+            # Reject textureless regions (black 3D void, flat sky) even if flow is ~0
+            if comp_tex >= 40 and (comp_tex / area) >= 0.015:
+                if area > max_area:
+                    max_area = area
         pinned_zone_pct = (max_area / roi_area) * 100.0
         pinned_overlay_flag = bool(pinned_zone_pct >= 6.0)
 
@@ -997,12 +1053,16 @@ def analyze_scene_frames_physics(
         "residual_flow_temporal_cv": round(res_temporal_cv, 4) if res_temporal_cv is not None else None,
         "robot_metronome_flag": robot_metronome_flag,
         "loop_reset_spike_ratio": round(loop_reset_spike_ratio, 3),
+        "loop_reset_t_rel_s": loop_reset_t_rel_s,
+        "loop_reset_in_entry_window": loop_reset_in_entry_window,
+        "entry_margin_applied": entry_margin_applied,
         "loop_reset_flag": loop_reset_flag,
         "loop_reset_advisory": loop_reset_advisory,
+        "textured_px_pct": round(textured_px_pct, 2),
         "pinned_overlay_flag": pinned_overlay_flag,
         "pinned_zone_pct": round(pinned_zone_pct, 2),
         "cam_global_p75_mag": round(cam_global_p75, 3),
-        "flow_pairs": len(pair_means),
+        "flow_pairs": n_pairs,
     })
 
     viz = _render_flow_hsv_rgb(best_flow) if best_flow is not None else None
@@ -1236,18 +1296,21 @@ def _draw_lab_panel(
     pn_txt = f"{cur['pinned_zone_pct']:.1f}%" if cur.get("pinned_zone_pct") is not None else "n/a"
     rcv_txt = f"{cur['residual_flow_temporal_cv']:.2f}" if cur.get("residual_flow_temporal_cv") is not None else "n/a"
     coh_txt = f"{cur['global_flow_coherence']:.2f}" if cur.get("global_flow_coherence") is not None else "n/a"
+    trel_txt = f"@{cur['loop_reset_t_rel_s']:.1f}s" if cur.get("loop_reset_t_rel_s") is not None else ""
+    tex_txt = f"{cur['textured_px_pct']:.0f}%" if cur.get("textured_px_pct") is not None else "n/a"
     lines = [
         f"L*={l_val if l_val is not None else 'n/a'}  b*={b_val if b_val is not None else 'n/a'}",
         f"p90-10={cur.get('luma_p90_p10', 'n/a')}  dL={dl_txt}",
         f"dTemp={dt_txt}  dDir={dd_txt}",
         f"CV={cv_txt}  rCV={rcv_txt}",
-        f"SPK={sp_txt}{'*' if cur.get('loop_reset_advisory') else ''}  PIN={pn_txt}{'!' if cur.get('pinned_overlay_flag') else ''}",
+        f"SPK={sp_txt}{trel_txt}{'*' if cur.get('loop_reset_advisory') else ''}",
+        f"PIN={pn_txt}{'!' if cur.get('pinned_overlay_flag') else ''} (tex={tex_txt})",
         f"CAM={'DOM' if cur.get('camera_motion_dominant') else 'LOC'} ({coh_txt})",
     ]
-    ty = bar_y + bar_h + 7
+    ty = bar_y + bar_h + 6
     for ln in lines:
         draw.text((x + 10, ty), ln, font=font_sm, fill=(235, 240, 248))
-        ty += 15
+        ty += 13
 
 
 def build_physics_continuity_strip(
@@ -1284,6 +1347,7 @@ def build_physics_continuity_strip(
             exclude_top_pct=exclude_top_pct,
             exclude_bottom_pct=exclude_bottom_pct,
             segment_source=segment_source,
+            scene_duration_s=max(0.25, sb - sa),
         )
         stat_entry: dict[str, Any] = {
             "label": label,
@@ -1315,7 +1379,7 @@ def build_physics_continuity_strip(
         if st.get("loop_reset_flag"):
             flags.append("LOOP_RESET")
         elif st.get("loop_reset_advisory"):
-            flags.append("SPIKE_ADVISORY(unseg)")
+            flags.append("SPIKE_ADVISORY(entry)" if st.get("loop_reset_in_entry_window") else "SPIKE_ADVISORY(unseg)")
         if st.get("pinned_overlay_flag"):
             flags.append("PINNED_OVERLAY")
         if st.get("cross_scene_lighting_jump_flag"):
