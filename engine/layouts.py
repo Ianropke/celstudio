@@ -575,11 +575,18 @@ def _make_rgba_cutout_layers(
     H: int,
     total_ms: int,
     stepped_fps: float | None = None,
+    *,
+    z_band_filter: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Build direct transparent RGBA cutout layers (e.g. from Gemini nano-banana-3) inside universal_ig_2026 safe zone."""
+    """Build direct transparent RGBA cutout layers (Gemini nano-banana-3 or Blender 5.3 RGBA) inside universal_ig_2026."""
     out: list[dict[str, Any]] = []
     for i, cspec in enumerate(cutout_specs):
         if not isinstance(cspec, dict):
+            continue
+        zb = str(cspec.get("z_band") or "midground").strip().lower()
+        if z_band_filter == "under_subject" and zb != "under_subject":
+            continue
+        if z_band_filter == "over_subject" and zb == "under_subject":
             continue
         raw_p = str(cspec.get("path") or cspec.get("file") or "").strip()
         if not raw_p:
@@ -587,9 +594,29 @@ def _make_rgba_cutout_layers(
         abs_p = raw_p if os.path.isabs(raw_p) else os.path.join(str(root), raw_p)
         if not os.path.isfile(abs_p):
             continue
-        dst = assets_dir / f"rgba_cutout_{i:02d}.png"
+        dst = assets_dir / f"rgba_cutout_{zb}_{i:02d}.png"
         with Image.open(abs_p) as im:
             ImageOps.exif_transpose(im).convert("RGBA").save(dst, format="PNG")
+        full_canvas = bool(cspec.get("full_canvas", False))
+        if full_canvas:
+            out.append({
+                "id": str(cspec.get("id") or f"rgba_plane_{i:02d}"),
+                "type": "image",
+                "file": dst.name,
+                "fit": "cover",
+                "parallax": max(0.92, min(1.22, float(cspec.get("parallax", 1.0)))),
+                "zBand": zb,
+                "inMs": int(cspec.get("in_ms", 0)),
+                "outMs": int(cspec.get("out_ms", total_ms)),
+                "steppedFps": cspec.get("stepped_fps", stepped_fps),
+                "visible": True,
+                "opacity": max(0.0, min(1.0, float(cspec.get("opacity", 1.0)))),
+                "keyframes": [
+                    {"t": 0, "x": W / 2.0, "y": H / 2.0, "scale": 1.0, "rot": 0.0, "ease": "linear"},
+                    {"t": int(total_ms), "x": W / 2.0, "y": H / 2.0, "scale": 1.0, "rot": 0.0, "ease": "linear"},
+                ],
+            })
+            continue
         # Clamp default anchor inside universal_ig_2026 safe zone (x in [0.18..0.78], y in [0.24..0.70])
         rx = max(0.16, min(0.80, float(cspec.get("x_ratio", 0.46 if i % 2 == 0 else 0.54))))
         ry = max(0.22, min(0.72, float(cspec.get("y_ratio", 0.46))))
@@ -604,7 +631,7 @@ def _make_rgba_cutout_layers(
             "fit": "contain",
             "fitSize": [int(round(W * scale_r)), int(round(H * scale_r * 0.65))],
             "parallax": parallax,
-            "zBand": str(cspec.get("z_band") or "midground"),
+            "zBand": zb,
             "inMs": int(cspec.get("in_ms", 0)),
             "outMs": int(cspec.get("out_ms", total_ms)),
             "steppedFps": cspec.get("stepped_fps", stepped_fps),
@@ -893,12 +920,23 @@ def compile_shot_layers(
         )
 
     def _add_under_typo():
+        rgba_specs = list(shot_spec.get("rgba_cutouts") or layout.get("rgba_cutouts") or [])
+        if rgba_specs:
+            layers.extend(
+                _make_rgba_cutout_layers(
+                    rgba_specs, assets_dir, root, W, H, total_ms, stepped_fps, z_band_filter="under_subject"
+                )
+            )
         layers.extend(_make_typography_layers(typography, "under_subject", W, H, total_ms, stepped_fps))
 
     def _add_over_typo():
         rgba_specs = list(shot_spec.get("rgba_cutouts") or layout.get("rgba_cutouts") or [])
         if rgba_specs:
-            layers.extend(_make_rgba_cutout_layers(rgba_specs, assets_dir, root, W, H, total_ms, stepped_fps))
+            layers.extend(
+                _make_rgba_cutout_layers(
+                    rgba_specs, assets_dir, root, W, H, total_ms, stepped_fps, z_band_filter="over_subject"
+                )
+            )
         layers.extend(_make_typography_layers(typography, "over_subject", W, H, total_ms, stepped_fps))
         layers.extend(_make_typography_layers(typography, "hud", W, H, total_ms, stepped_fps))
 

@@ -33,6 +33,7 @@ from engine.agent_tools import (
 from engine.analysis import apply_timing_preset, compute_gap_scores
 from engine.audio_mix import configure_film_audio_ducking
 from engine.beats import analyze_music_sections, build_beat_map
+from engine.blender_bridge import render_blender_clip as run_render_blender_clip
 from engine.blueprints import build_film_from_blueprint, list_blueprints
 from engine.hero_transform import resolve_hero_transforms, transform_hero_image
 from engine.lyrics import align_lyrics as run_align_lyrics
@@ -1781,6 +1782,33 @@ def tool_align_lyrics(args: dict) -> dict:
     return _ok_text(json.dumps(res, ensure_ascii=False, indent=2))
 
 
+def tool_render_blender_clip(args: dict) -> dict:
+    tpl = args.get("template")
+    if not tpl:
+        raise ValueError("template er påkrævet (cel_3d_typography, style_atome_stage, splat_camera_pass eller scriptsti).")
+    res = run_render_blender_clip(
+        tpl,
+        params=args.get("params") if isinstance(args.get("params"), dict) else None,
+        width=int(args.get("width", 1080)),
+        height=int(args.get("height", 1920)),
+        fps=int(args.get("fps", 30)),
+        duration_sec=float(args.get("durationSec", 2.0)),
+        transparent_rgba=args.get("transparentRgba"),
+        beat_map=args.get("beatMap"),
+        beat_map_path=args.get("beatMapPath"),
+        lyrics_map=args.get("lyricsMap"),
+        lyrics_map_path=args.get("lyricsMapPath"),
+        start_sec=float(args.get("startSec", 0.0)),
+        root=ROOT,
+        cache_dir=args.get("cacheDir"),
+        out_path=args.get("outPath"),
+        encode_video=bool(args.get("encodeVideo", True)),
+        keep_rgba_frames=args.get("keepRgbaFrames"),
+        max_batch_frames=int(args.get("maxBatchFrames", 60)),
+    )
+    return _ok_text(json.dumps(res, ensure_ascii=False, indent=2))
+
+
 TOOLS = [
     ("list_project", "Vis oversigt over alle karakterer, handlinger, scener og film i CelStudio.",
      {"type": "object", "properties": {}}, tool_list_project),
@@ -2159,6 +2187,25 @@ TOOLS = [
          "language": {"type": "string", "default": "en"},
          "outPath": {"type": "string"},
          "cacheDir": {"type": "string"}}}, tool_align_lyrics),
+    ("render_blender_clip", "Render deterministiske 3D-klip eller native RGBA-lag headless via lokal Blender 5.3 (EEVEE cel-shading, Grease Pencil, 3D-typografi, Gaussian Splats) med 60-frame batching og SHA-256 cache.",
+     {"type": "object", "required": ["template"], "properties": {
+         "template": {"type": "string"},
+         "params": {"type": "object"},
+         "width": {"type": "integer", "default": 1080},
+         "height": {"type": "integer", "default": 1920},
+         "fps": {"type": "integer", "default": 30},
+         "durationSec": {"type": "number", "default": 2.0},
+         "transparentRgba": {"type": "boolean"},
+         "beatMap": {"type": "object"},
+         "beatMapPath": {"type": "string"},
+         "lyricsMap": {"type": "object"},
+         "lyricsMapPath": {"type": "string"},
+         "startSec": {"type": "number", "default": 0.0},
+         "outPath": {"type": "string"},
+         "cacheDir": {"type": "string"},
+         "encodeVideo": {"type": "boolean", "default": True},
+         "keepRgbaFrames": {"type": "boolean"},
+         "maxBatchFrames": {"type": "integer", "default": 60}}}, tool_render_blender_clip),
 ]
 
 TOOL_MAP = {name: fn for name, _, _, fn in TOOLS}
