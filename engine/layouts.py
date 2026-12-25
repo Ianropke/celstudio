@@ -594,6 +594,7 @@ def _make_typography_layers(
                 "inMs": in_ms,
                 "outMs": out_ms,
                 "steppedFps": tspec.get("stepped_fps", stepped_fps),
+                "renderScale": int(tspec.get("render_scale", tspec.get("renderScale", 1)) or 1),
                 "visible": True,
             })
         else:
@@ -615,6 +616,7 @@ def _make_typography_layers(
                 "inMs": in_ms,
                 "outMs": out_ms,
                 "steppedFps": tspec.get("stepped_fps", stepped_fps),
+                "renderScale": int(tspec.get("render_scale", tspec.get("renderScale", 1)) or 1),
                 "visible": True,
             })
     return out

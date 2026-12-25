@@ -1007,6 +1007,7 @@ class SceneRenderer:
                     require_non_empty=False,
                     beat_map=beat_map_ctx,
                     timeline_offset_ms=shot_beat_offset_ms + in_ms_l,
+                    render_scale=int(layer.get("renderScale", layer.get("render_scale", 1)) or 1),
                 )
                 if abs(k - 1.0) > 0.01:
                     ov = ov.resize(canvas.size, Image.Resampling.LANCZOS)
@@ -1975,6 +1976,7 @@ def render_film_mp4(
                 base_dirs=[os.path.join(root, "scenes", sid_w), root],
                 aspect=str(sc_w.get("aspect") or ""),
                 require_non_empty=bool(lyr.get("requireNonEmpty", True)),
+                render_scale=int(lyr.get("renderScale", lyr.get("render_scale", 1)) or 1),
             )
 
     # Multi-track audio mixdown (music + film/scene SFX + J/L-cut scene stems)

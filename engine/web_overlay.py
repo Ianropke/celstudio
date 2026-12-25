@@ -195,6 +195,88 @@ def _eval_overlay_beat_context(beat_map: dict[str, Any], t_sec: float, hit_windo
     }
 
 
+def discover_offline_fonts(library_root: str | Path | None = None) -> list[dict[str, str]]:
+    """Discover local .ttf/.otf/.woff2 fonts in ~/StudioLibrary/fonts/ for offline @font-face injection."""
+    roots: list[Path] = []
+    if library_root is not None:
+        roots.append(Path(library_root).expanduser().resolve() / "fonts")
+    roots.append(Path.home() / "StudioLibrary" / "fonts")
+    seen: set[str] = set()
+    fonts: list[dict[str, str]] = []
+    for fdir in roots:
+        if not fdir.is_dir():
+            continue
+        for fp in sorted(fdir.iterdir()):
+            if not fp.is_file() or fp.suffix.lower() not in (".ttf", ".otf", ".woff2"):
+                continue
+            key = str(fp.resolve())
+            if key in seen:
+                continue
+            seen.add(key)
+            ext = fp.suffix.lower()
+            fmt = "woff2" if ext == ".woff2" else ("opentype" if ext == ".otf" else "truetype")
+            fonts.append({
+                "family": fp.stem,
+                "path": key,
+                "uri": fp.resolve().as_uri(),
+                "format": fmt,
+            })
+    return fonts
+
+
+def run_subtractive_overlay_qa(
+    im_rgba: Image.Image,
+    *,
+    role: str = "lyrics",
+    safe_zone_profile: str = "universal_ig_2026",
+) -> dict[str, Any]:
+    """Lightweight subtractive PNG QA check: non-empty alpha, universal_ig_2026 clipping & contrast/scrim."""
+    im = im_rgba.convert("RGBA")
+    W, H = im.size
+    arr = np.asarray(im, dtype=np.uint8)
+    alpha = arr[:, :, 3]
+    st = analyze_rgba_image(im)
+    issues: list[dict[str, Any]] = []
+
+    if not st["nonEmpty"]:
+        issues.append({"severity": "error", "code": "empty_overlay_alpha", "message": "Overlay PNG har 0 synlige pixels (tom alpha)."})
+        return {"ok": False, "stats": st, "issues": issues}
+
+    bb = st["alphaBbox"]
+    x0, y0, x1, y1 = bb[0] / float(W), bb[1] / float(H), bb[2] / float(W), bb[3] / float(H)
+    if safe_zone_profile == "universal_ig_2026" and H > W:
+        if x0 < 0.052 or x1 > 0.884:
+            issues.append({
+                "severity": "warning",
+                "code": "universal_ig_2026_x_clip",
+                "message": f"Overlay ({role}) bbox x=[{x0:.3f}, {x1:.3f}] ligger uden for universal_ig_2026 [0.056, 0.880].",
+            })
+        if y0 < 0.144 or y1 > 0.785:
+            issues.append({
+                "severity": "warning",
+                "code": "universal_ig_2026_y_clip",
+                "message": f"Overlay ({role}) bbox y=[{y0:.3f}, {y1:.3f}] ligger uden for universal_ig_2026 [0.148, 0.781].",
+            })
+
+    vis = arr[alpha > 32]
+    luma = 0.299 * vis[:, 0].astype(np.float32) + 0.587 * vis[:, 1].astype(np.float32) + 0.114 * vis[:, 2].astype(np.float32)
+    p10, p90 = float(np.percentile(luma, 10)), float(np.percentile(luma, 90))
+    contrast_span = round(p90 - p10, 1)
+    has_dark_scrim = bool((luma < 55.0).mean() >= 0.15)
+    if contrast_span < 40.0 and not has_dark_scrim:
+        issues.append({
+            "severity": "warning",
+            "code": "low_overlay_contrast",
+            "message": f"Overlay ({role}) har lav intern kontrast ({contrast_span:.1f}) og ingen mørk scrim-baggrund.",
+        })
+
+    return {
+        "ok": not any(i["severity"] == "error" for i in issues),
+        "stats": {**st, "bboxNorm": [round(x0, 4), round(y0, 4), round(x1, 4), round(y1, 4)], "contrastSpan": contrast_span, "hasDarkScrim": has_dark_scrim},
+        "issues": issues,
+    }
+
+
 def compute_overlay_cache_key(
     html_path: Path,
     props: dict[str, Any] | None,
@@ -205,6 +287,7 @@ def compute_overlay_cache_key(
     aspect: str = "",
     beat_map: dict[str, Any] | None = None,
     timeline_offset_ms: float = 0.0,
+    render_scale: int = 1,
 ) -> str:
     """Compute SHA-256 content-addressed cache key for a deterministic web overlay render."""
     h = hashlib.sha256()
@@ -237,6 +320,8 @@ def compute_overlay_cache_key(
             "snares": beat_map.get("snare_hits_sec"),
             "bands": beat_map.get("band_energy_curve"),
         }
+    if int(render_scale or 1) != 1:
+        meta["renderScale"] = int(render_scale)
     h.update(b"\x00")
     h.update(_canonical_json(meta).encode("utf-8"))
     return h.hexdigest()
@@ -484,10 +569,11 @@ _VIRTUAL_CLOCK_JS = r"""
 class _CDPSession:
     """Manages one warm headless Chrome process and single tab for frame-accurate RGBA capture."""
 
-    def __init__(self, width: int, height: int, timeout: float = 30.0):
+    def __init__(self, width: int, height: int, timeout: float = 30.0, render_scale: int = 1):
         self.width = int(width)
         self.height = int(height)
         self.timeout = float(timeout)
+        self.render_scale = max(1, min(2, int(render_scale or 1)))
         self._tmp_dir: str | None = None
         self._proc: subprocess.Popen[str] | None = None
         self._pgid: int | None = None
@@ -495,6 +581,7 @@ class _CDPSession:
         self._next_id = 1
         self.blocked_urls: list[str] = []
         self.js_exceptions: list[str] = []
+        self.loaded_fonts: list[str] = []
         self._loaded = False
 
     def __enter__(self) -> "_CDPSession":
@@ -577,7 +664,7 @@ class _CDPSession:
                 {
                     "width": self.width,
                     "height": self.height,
-                    "deviceScaleFactor": 1,
+                    "deviceScaleFactor": self.render_scale,
                     "mobile": False,
                 },
             )
@@ -702,7 +789,7 @@ class _CDPSession:
                 self._handle_event(msg)
         raise TimeoutError(f"CDP timeout waiting for {method}.")
 
-    def load_template(self, html_path: Path) -> None:
+    def load_template(self, html_path: Path, library_root: str | Path | None = None) -> None:
         self._loaded = False
         self.js_exceptions.clear()
         self.call("Page.navigate", {"url": Path(html_path).resolve().as_uri()})
@@ -716,12 +803,22 @@ class _CDPSession:
         if not self._loaded:
             raise TimeoutError(f"Timed out loading overlay template: {html_path}")
 
+        # Inject offline @font-face declarations for ~/StudioLibrary/fonts/ (zero external HTTP calls)
+        local_fonts = discover_offline_fonts(library_root=library_root)
+        font_css = "\n".join(
+            f"@font-face {{ font-family: {json.dumps(f['family'])}; src: url({json.dumps(f['uri'])}) format({json.dumps(f['format'])}); font-display: block; }}"
+            for f in local_fonts
+        )
+        self.loaded_fonts = [f["family"] for f in local_fonts]
+
         # Await local font readiness and validate frame hook existence.
         chk = self.call(
             "Runtime.evaluate",
             {
                 "expression": (
                     "(async () => {"
+                    f"  const css = {json.dumps(font_css)};"
+                    "  if (css) { const st = document.createElement('style'); st.textContent = css; document.head.appendChild(st); }"
                     "  if (document.fonts && document.fonts.ready) { await document.fonts.ready; }"
                     "  const fn = window.__STUDIO_RENDER_FRAME__ || window.__CEL_RENDER_FRAME__;"
                     "  return typeof fn === 'function';"
@@ -803,10 +900,12 @@ def render_web_overlay_sequence(
     max_cache_bytes: int = 512 * 1024 * 1024,
     beat_map: dict[str, Any] | None = None,
     timeline_offset_ms: float = 0.0,
+    render_scale: int = 1,
 ) -> dict[str, Any]:
     """Render deterministic RGBA PNG frames for a web overlay with content-addressed caching."""
     html_path = resolve_overlay_template(template_ref, base_dirs=base_dirs, library_root=library_root)
     W, H = max(2, int(width)), max(2, int(height))
+    r_scale = max(1, min(2, int(render_scale or 1)))
     fps_i = max(1, int(round(float(fps or 30))))
     dur_ms = max(1.0, float(duration_ms or 1000.0))
     eff_aspect = _infer_aspect(W, H, aspect)
@@ -829,6 +928,7 @@ def render_web_overlay_sequence(
         aspect=eff_aspect,
         beat_map=beat_map,
         timeline_offset_ms=timeline_offset_ms,
+        render_scale=r_scale,
     )
     root_cache = Path(cache_dir).expanduser().resolve() if cache_dir else Path(tempfile.gettempdir()) / "studio_overlay_cache"
     entry_dir = root_cache / cache_key[:24]
@@ -848,11 +948,13 @@ def render_web_overlay_sequence(
     cache_hit = len(missing) == 0
 
     blocked_urls: list[str] = list(manifest.get("blockedNetworkUrls") or [])
+    loaded_fonts: list[str] = list(manifest.get("loadedFonts") or [])
     if not cache_hit:
         entry_dir.mkdir(parents=True, exist_ok=True)
         with heavy_compute_guard(operation="web_overlay_render", library_root=library_root):
-            with _CDPSession(W, H) as sess:
-                sess.load_template(html_path)
+            with _CDPSession(W, H, render_scale=r_scale) as sess:
+                sess.load_template(html_path, library_root=library_root)
+                loaded_fonts = list(sess.loaded_fonts)
                 for idx in missing:
                     t_ms = (idx / float(fps_i)) * 1000.0
                     progress = (idx / float(total_frames - 1)) if total_frames > 1 else 1.0
@@ -895,6 +997,8 @@ def render_web_overlay_sequence(
             "aspect": eff_aspect,
             "totalFrames": total_frames,
             "blockedNetworkUrls": blocked_urls,
+            "loadedFonts": loaded_fonts,
+            "renderScale": r_scale,
             "frameStats": frame_stats,
         }
         _atomic_write_json(manifest_path, manifest)
@@ -955,6 +1059,8 @@ def render_web_overlay_sequence(
         "alphaBbox": union_bbox,
         "alphaCoverage": round(max_cov, 5),
         "blockedNetworkUrls": blocked_urls,
+        "loadedFonts": loaded_fonts,
+        "renderScale": r_scale,
     }
 
 
@@ -973,6 +1079,7 @@ def render_web_overlay_frame(
     require_non_empty: bool = False,
     beat_map: dict[str, Any] | None = None,
     timeline_offset_ms: float = 0.0,
+    render_scale: int = 1,
 ) -> tuple[Image.Image, dict[str, Any]]:
     """Render (or fetch from cache) a single deterministic RGBA frame for time `t_ms`."""
     fps_i = max(1, int(round(float(fps or 30))))
@@ -994,6 +1101,7 @@ def render_web_overlay_frame(
         require_non_empty=require_non_empty,
         beat_map=beat_map,
         timeline_offset_ms=timeline_offset_ms,
+        render_scale=render_scale,
     )
     with Image.open(res["framePaths"][0]) as im:
         return im.convert("RGBA").copy(), res

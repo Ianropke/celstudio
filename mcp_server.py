@@ -35,6 +35,7 @@ from engine.audio_mix import configure_film_audio_ducking
 from engine.beats import analyze_music_sections, build_beat_map
 from engine.blueprints import build_film_from_blueprint, list_blueprints
 from engine.hero_transform import resolve_hero_transforms, transform_hero_image
+from engine.lyrics import align_lyrics as run_align_lyrics
 from engine.reel_clips import THEME_PRESETS, build_music_video_clips, build_reel_clips
 from engine.song_resolver import parse_timecode_or_sec, resolve_song_guide
 from engine.bridge import complete_bridge_span, ingest_bridge_span
@@ -1763,6 +1764,23 @@ def tool_comic_export(args: dict) -> dict:
 
 
 # ---------- MCP værktøjs-katalog (55 tools) ----------
+def tool_align_lyrics(args: dict) -> dict:
+    audio_path = args.get("audioPath")
+    if not audio_path:
+        raise ValueError("audioPath er påkrævet.")
+    res = run_align_lyrics(
+        audio_path,
+        lyrics_text=args.get("lyricsText"),
+        lyrics_file=args.get("lyricsFile"),
+        model_name=str(args.get("modelName") or "base"),
+        language=str(args.get("language") or "en"),
+        cache_dir=args.get("cacheDir"),
+        root=ROOT,
+        out_path=args.get("outPath"),
+    )
+    return _ok_text(json.dumps(res, ensure_ascii=False, indent=2))
+
+
 TOOLS = [
     ("list_project", "Vis oversigt over alle karakterer, handlinger, scener og film i CelStudio.",
      {"type": "object", "properties": {}}, tool_list_project),
@@ -2132,6 +2150,15 @@ TOOLS = [
          "silentTailMs": {"type": "integer"}, "hwAccel": {"type": "boolean"},
          "allowFpsOverride": {"type": "boolean"}, "maxCacheMb": {"type": "integer"},
          "libraryRoot": {"type": "string"}}}, tool_comic_export),
+    ("align_lyrics", "Lokal ord- og linje-synkronisering af sangtekster via stable-ts[mlx] (forced alignment eller auto-transskription) i isoleret subproces med disk-cache.",
+     {"type": "object", "required": ["audioPath"], "properties": {
+         "audioPath": {"type": "string"},
+         "lyricsText": {"type": "string"},
+         "lyricsFile": {"type": "string"},
+         "modelName": {"type": "string", "default": "base"},
+         "language": {"type": "string", "default": "en"},
+         "outPath": {"type": "string"},
+         "cacheDir": {"type": "string"}}}, tool_align_lyrics),
 ]
 
 TOOL_MAP = {name: fn for name, _, _, fn in TOOLS}
