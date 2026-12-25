@@ -246,14 +246,20 @@ def test_four_scenarios_and_hero_transform_and_mcp():
 
         # MCP JSON-RPC check (60 tools including build_music_video_clips & transform_hero_images)
         old_root = mcp_server.ROOT
+        prev_prof = os.environ.get("STUDIO_MCP_PROFILE")
         try:
             mcp_server.ROOT = str(root)
+            os.environ["STUDIO_MCP_PROFILE"] = "full"
             tlist = mcp_server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})["result"]["tools"]
             names = {t["name"] for t in tlist}
-            assert len(tlist) == 60, f"Expected 60 tools, got {len(tlist)}"
+            assert len(tlist) >= 60, f"Expected >= 60 tools, got {len(tlist)}"
             assert "build_music_video_clips" in names and "transform_hero_images" in names
         finally:
             mcp_server.ROOT = old_root
+            if prev_prof is None:
+                os.environ.pop("STUDIO_MCP_PROFILE", None)
+            else:
+                os.environ["STUDIO_MCP_PROFILE"] = prev_prof
 
     print("[PASS] 4. 4-scenario build_music_video_clips MP4 render + hero_transform + StudioLibrary + MCP (60 tools)")
 

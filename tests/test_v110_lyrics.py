@@ -154,7 +154,15 @@ def test_offline_fonts_render_scale_2_and_subtractive_qa():
         assert qa1["ok"] and qa1["issues"] == [], f"Subtractive PNG QA failed: {qa1}"
 
         # MCP tool registration check
-        tools_res = mcp_server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
+        prev_prof = os.environ.get("STUDIO_MCP_PROFILE")
+        os.environ["STUDIO_MCP_PROFILE"] = "full"
+        try:
+            tools_res = mcp_server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
+        finally:
+            if prev_prof is None:
+                os.environ.pop("STUDIO_MCP_PROFILE", None)
+            else:
+                os.environ["STUDIO_MCP_PROFILE"] = prev_prof
         tool_names = {t["name"] for t in tools_res["result"]["tools"]}
         assert "align_lyrics" in tool_names
     print(f"[PASS] 2. Offline fonts ({len(names)}), render_scale=2 (0 blocked URLs), word-switch & subtractive QA (bbox={qa1['stats']['bboxNorm']})")

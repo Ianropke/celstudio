@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fail-closed PreToolUse validator for *direction*.json (CelStudio v11.1.0 / CutStudio v2.7.1).
+"""Fail-closed PreToolUse validator for *direction*.json (CelStudio v11.2.0 / CutStudio v2.8.0).
 
 Antigravity workspace hooks fail OPEN on crash or non-zero exit code. Therefore this script wraps
 ALL logic in a top-level try/except BaseException and ALWAYS exits with code 0, printing strict
@@ -52,10 +52,16 @@ def _check_ratio_pair(
     *,
     is_text_band: bool = False,
     is_hook: bool = False,
+    check_xy: bool = False,
 ) -> None:
-    # Support both snake_case and camelCase keys used across templates/direction.json
+    # Support snake_case, camelCase, and normalized x/y keys on overlay_layers/transforms
     y_raw = container.get("y_ratio") if container.get("y_ratio") is not None else container.get("yRatio")
     x_raw = container.get("x_ratio") if container.get("x_ratio") is not None else container.get("xRatio")
+    if check_xy:
+        if x_raw is None and container.get("x") is not None:
+            x_raw = container.get("x")
+        if y_raw is None and container.get("y") is not None:
+            y_raw = container.get("y")
     if x_raw is not None:
         x = float(x_raw)
         if x < IG26_X_MIN - 0.004 or x > IG26_X_MAX + 0.004:
@@ -121,6 +127,25 @@ def _check_universal_ig_2026(doc: dict[str, Any]) -> list[str]:
         for ci, cspec in enumerate(sh.get("rgba_cutouts") or []):
             if isinstance(cspec, dict):
                 _check_ratio_pair(cspec, f"{label}.rgba_cutouts[{ci}]", errors)
+        for oi, ov in enumerate(sh.get("overlay_layers") or []):
+            if not isinstance(ov, dict) or bool(ov.get("full_canvas", False)):
+                continue
+            _check_ratio_pair(ov, f"{label}.overlay_layers[{oi}]", errors, check_xy=True)
+            for tkey in ("transform_start", "transform_end"):
+                if isinstance(ov.get(tkey), dict):
+                    _check_ratio_pair(ov[tkey], f"{label}.overlay_layers[{oi}].{tkey}", errors, check_xy=True)
+            for ki, kf in enumerate(ov.get("keyframes") or []):
+                if isinstance(kf, dict):
+                    _check_ratio_pair(kf, f"{label}.overlay_layers[{oi}].keyframes[{ki}]", errors, check_xy=True)
+            if isinstance(ov.get("blender_3d"), dict) and isinstance(ov["blender_3d"].get("params"), dict):
+                _check_ratio_pair(ov["blender_3d"]["params"], f"{label}.overlay_layers[{oi}].blender_3d.params", errors, check_xy=True)
+        for wi, wov in enumerate(sh.get("web_overlays") or []):
+            if isinstance(wov, dict):
+                role = str(wov.get("role") or "").lower()
+                is_lyrics = ("lyrics" in str(wov.get("template") or "").lower()) or (role in ("lyrics", "subtitle", "caption"))
+                _check_ratio_pair(wov, f"{label}.web_overlays[{wi}]", errors, is_text_band=is_lyrics)
+                if isinstance(wov.get("props"), dict):
+                    _check_ratio_pair(wov["props"], f"{label}.web_overlays[{wi}].props", errors, is_text_band=is_lyrics)
 
     for oi, ov in enumerate(doc.get("global_overlays") or []):
         if isinstance(ov, dict):

@@ -195,7 +195,15 @@ def test_mcp_v90_and_system_caps():
             init_res = mcp_server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
             ver_tuple = tuple(int(x) for x in init_res["result"]["serverInfo"]["version"].split(".")[:2])
             assert ver_tuple >= (9, 0), f"Expected MCP >= 9.0, got {init_res['result']['serverInfo']['version']}"
-            tools_res = mcp_server.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+            prev_prof = os.environ.get("STUDIO_MCP_PROFILE")
+            os.environ["STUDIO_MCP_PROFILE"] = "full"
+            try:
+                tools_res = mcp_server.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+            finally:
+                if prev_prof is None:
+                    os.environ.pop("STUDIO_MCP_PROFILE", None)
+                else:
+                    os.environ["STUDIO_MCP_PROFILE"] = prev_prof
             tools = {t["name"]: t for t in tools_res["result"]["tools"]}
             assert len(tools) >= 46, f"Expected >= 46 MCP tools, got {len(tools)}"
             for name in (

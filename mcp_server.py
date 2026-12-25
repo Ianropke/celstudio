@@ -35,6 +35,13 @@ from engine.audio_mix import configure_film_audio_ducking
 from engine.beats import analyze_music_sections, build_beat_map
 from engine.blender_bridge import render_blender_clip as run_render_blender_clip
 from engine.blueprints import build_film_from_blueprint, list_blueprints
+from engine.direction import (
+    apply_direction_patch,
+    check_overlay_layers_universal_ig_2026,
+    normalize_render_profile,
+    upgrade_direction_to_v2,
+    validate_direction,
+)
 from engine.hero_transform import resolve_hero_transforms, transform_hero_image
 from engine.lyrics import align_lyrics as run_align_lyrics
 from engine.reel_clips import THEME_PRESETS, build_music_video_clips, build_reel_clips
@@ -165,6 +172,9 @@ def _text_res(obj) -> dict:
     return {"content": [{"type": "text", "text": txt}]}
 
 
+_ok_text = _text_res
+
+
 def _img_res(img, summary: str) -> dict:
     b64 = base64.b64encode(to_png_bytes(img)).decode("ascii")
     return {
@@ -230,6 +240,7 @@ def tool_list_project(_args: dict) -> dict:
                 })
 
     return _text_res({
+        "ok": True,
         "root": ROOT,
         "characters": chars,
         "scenes": scenes,
@@ -1805,8 +1816,252 @@ def tool_render_blender_clip(args: dict) -> dict:
         encode_video=bool(args.get("encodeVideo", True)),
         keep_rgba_frames=args.get("keepRgbaFrames"),
         max_batch_frames=int(args.get("maxBatchFrames", 60)),
+        render_profile=normalize_render_profile(args.get("renderProfile")),
     )
     return _ok_text(json.dumps(res, ensure_ascii=False, indent=2))
+
+
+# ---------- Compact MCP Profile (v11.2.0: 5 high-level tools) ----------
+def tool_analyze_audio_and_lyrics(args: dict) -> dict:
+    has_audio = bool(args.get("audioPath") or args.get("songQuery"))
+    has_lyrics = bool(args.get("lyricsText") or args.get("lyricsFile") or args.get("alignLyrics"))
+    if not has_audio and not has_lyrics:
+        raise ValueError("Angiv enten 'audioPath'/'songQuery' eller 'lyricsText'/'lyricsFile'.")
+
+    audio_payload = None
+    if has_audio:
+        if args.get("songQuery") and not args.get("audioPath") and args.get("buildBeatMap") is False:
+            raw_res = tool_resolve_song_guide({"query": args["songQuery"], **args})
+        else:
+            raw_res = tool_analyze_music_sections(args)
+        audio_payload = json.loads(raw_res["content"][0]["text"])
+
+    lyrics_payload = None
+    if has_lyrics:
+        ap = args.get("audioPath")
+        if not ap and isinstance(audio_payload, dict):
+            bm = audio_payload.get("beatMap") or {}
+            ap = bm.get("excerpt_audio_path") or bm.get("source_audio_path") or (audio_payload.get("songResolution") or {}).get("audio_path")
+        if not ap:
+            raise ValueError("alignLyrics kræver 'audioPath' (eller en løst 'songQuery').")
+        lyrics_payload = run_align_lyrics(
+            ap,
+            lyrics_text=args.get("lyricsText"),
+            lyrics_file=args.get("lyricsFile"),
+            model_name=str(args.get("modelName") or "base"),
+            language=str(args.get("language") or "en"),
+            cache_dir=args.get("cacheDir"),
+            root=ROOT,
+            out_path=args.get("lyricsOutPath") or args.get("outPath"),
+        )
+
+    out = {"ok": True}
+    if audio_payload is not None:
+        out["audio"] = audio_payload
+    if lyrics_payload is not None:
+        out["lyrics"] = lyrics_payload
+    return _ok_text(json.dumps(out, ensure_ascii=False, indent=2))
+
+
+def tool_build_contact_sheet(args: dict) -> dict:
+    if args.get("sceneId"):
+        return tool_render_scene_contact_sheet(args)
+    if args.get("filmId"):
+        return tool_render_film_storyboard(args)
+    media_dir = args.get("mediaDir")
+    if not media_dir:
+        raise ValueError("Angiv 'mediaDir', 'sceneId' eller 'filmId'.")
+
+    from PIL import Image, ImageDraw, ImageFont, ImageOps
+    import math
+
+    mdir = Path(media_dir)
+    if not mdir.is_absolute():
+        mdir = Path(ROOT) / mdir
+    mdir = mdir.resolve()
+    if not mdir.is_dir():
+        raise FileNotFoundError(f"Fotomappe ikke fundet: {mdir}")
+
+    exts = {".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif"}
+    files = sorted(p for p in mdir.iterdir() if p.is_file() and p.suffix.lower() in exts and not p.name.startswith("."))
+    if not files:
+        raise ValueError(f"Ingen billeder fundet i: {mdir}")
+
+    limit = max(1, int(args.get("maxItems", 24)))
+    if len(files) > limit:
+        step = len(files) / float(limit)
+        files = [files[min(len(files) - 1, int(round(i * step)))] for i in range(limit)]
+    cols = max(1, min(8, int(args.get("cols", 4))))
+    rows = math.ceil(len(files) / float(cols))
+    cw, ch = int(args.get("cellW", 270)), int(args.get("cellH", 360))
+    sheet = Image.new("RGB", (cols * cw, rows * ch), (14, 14, 18))
+    draw = ImageDraw.Draw(sheet)
+    font = ImageFont.load_default()
+    items = []
+    for idx, fp in enumerate(files, 1):
+        with Image.open(fp) as raw:
+            im = ImageOps.exif_transpose(raw).convert("RGB")
+            thumb = ImageOps.fit(im, (cw, ch), method=Image.Resampling.LANCZOS)
+        col, row = (idx - 1) % cols, (idx - 1) // cols
+        x, y = col * cw, row * ch
+        sheet.paste(thumb, (x, y))
+        draw.rectangle([x, y, x + cw, y + 22], fill=(8, 8, 12))
+        draw.text((x + 6, y + 4), f"#{idx:02d} {fp.name[:22]}", fill=(255, 240, 120), font=font)
+        items.append({"index": idx, "name": fp.name, "path": str(fp)})
+
+    saved = _save_preview_if_requested(sheet, args)
+    payload = json.dumps(
+        {
+            "ok": True,
+            "count": len(items),
+            "mediaDir": str(mdir),
+            "width": sheet.size[0],
+            "height": sheet.size[1],
+            "outPath": saved,
+            "items": items,
+        },
+        ensure_ascii=False,
+        indent=2,
+    )
+    return _img_res_with_path(sheet, payload, saved)
+
+
+def tool_validate_or_patch_direction(args: dict) -> dict:
+    action = str(args.get("action") or ("patch" if (args.get("patch") or args.get("ops")) else "validate")).strip().lower()
+    target = args.get("direction") if args.get("direction") is not None else args.get("directionPath")
+    if target is None:
+        raise ValueError("Angiv enten 'direction' (objekt) eller 'directionPath' (filsti).")
+    if isinstance(target, (str, Path)) and not os.path.isabs(str(target)):
+        target = os.path.join(ROOT, str(target))
+
+    if action == "patch":
+        ops = list(args.get("patch") if args.get("patch") is not None else (args.get("ops") or []))
+        res = apply_direction_patch(
+            target,
+            ops,
+            dry_run=bool(args.get("dryRun", True)),
+            validate=bool(args.get("validate", True)),
+        )
+        return _ok_text(json.dumps(res, ensure_ascii=False, indent=2))
+
+    if isinstance(target, (str, Path)):
+        raw_doc = _read_json(str(target))
+    else:
+        raw_doc = dict(target)
+
+    if action == "upgrade":
+        upgraded = upgrade_direction_to_v2(raw_doc)
+        val = validate_direction(upgraded) if bool(args.get("validate", True)) else upgraded
+        ig_issues = check_overlay_layers_universal_ig_2026(val)
+        return _ok_text(json.dumps({"ok": True, "direction": val, "ig2026Issues": ig_issues}, ensure_ascii=False, indent=2))
+
+    if action in ("validate", "check_ig_2026"):
+        val = validate_direction(raw_doc)
+        ig_issues = check_overlay_layers_universal_ig_2026(val)
+        return _ok_text(json.dumps({
+            "ok": len(ig_issues) == 0 if action == "check_ig_2026" else True,
+            "valid": True,
+            "direction": val,
+            "ig2026Issues": ig_issues,
+        }, ensure_ascii=False, indent=2))
+
+    raise ValueError(f"Ukendt validate_or_patch_direction action: '{action}'")
+
+
+def tool_render_cel_project(args: dict) -> dict:
+    eff_profile = normalize_render_profile(args.get("renderProfile"))
+    if args.get("blueprint"):
+        bp_res = json.loads(tool_build_film_from_blueprint(args)["content"][0]["text"])
+        if not bool(args.get("renderFilm", False)) and not args.get("outPath"):
+            return _ok_text(json.dumps(bp_res, ensure_ascii=False, indent=2))
+        fid = bp_res["filmId"]
+        fjson = _safe("films", _slug(fid), "film.json")
+        film = _read_json(fjson)
+        out_p = args.get("outPath") or os.path.join(ROOT, "exports", f"{_slug(fid)}_render.mp4")
+        if not os.path.isabs(out_p):
+            out_p = os.path.join(ROOT, out_p)
+        rf = render_film_mp4(
+            ROOT, film, out_p,
+            hw_accel=bool(args.get("hwAccel", True)),
+            gpu_accel=bool(args.get("gpuAccel", True)),
+            workers=args.get("workers"),
+            strip_audio=bool(args.get("stripAudio", False)),
+            render_profile=eff_profile,
+            dual_export=bool(args.get("dualExport", False)),
+            silent_out_mp4=args.get("silentOutPath"),
+        )
+        return _ok_text(json.dumps({"ok": True, "blueprint": bp_res, "render": rf}, ensure_ascii=False, indent=2))
+
+    direction = args.get("direction") if args.get("direction") is not None else args.get("directionPath")
+    if direction is not None:
+        if isinstance(direction, (str, Path)) and not os.path.isabs(str(direction)):
+            direction = os.path.join(ROOT, str(direction))
+        bm_path = args.get("beatMapPath")
+        if bm_path and not os.path.isabs(str(bm_path)):
+            bm_path = os.path.join(ROOT, str(bm_path))
+        mv_res = build_music_video_clips(
+            ROOT,
+            direction=direction,
+            beat_map_path=bm_path,
+            beat_map=args.get("beatMap"),
+            media_paths=args.get("mediaPaths"),
+            media_dir=args.get("mediaDir"),
+            hero_resolved_map=args.get("heroResolvedMap"),
+            render_clips=bool(args.get("renderClips", not bool(args.get("renderFilm", False)))),
+            out_dir=args.get("outDir"),
+            hw_accel=bool(args.get("hwAccel", True)),
+            gpu_accel=bool(args.get("gpuAccel", True)),
+            workers=args.get("workers"),
+            render_profile=eff_profile,
+        )
+        if bool(args.get("renderFilm", False)) or args.get("outPath"):
+            film = _read_json(mv_res["filmJsonPath"])
+            out_p = args.get("outPath") or os.path.join(ROOT, "exports", f"{_slug(mv_res['filmId'])}_{eff_profile}.mp4")
+            if not os.path.isabs(out_p):
+                out_p = os.path.join(ROOT, out_p)
+            rf = render_film_mp4(
+                ROOT, film, out_p,
+                hw_accel=bool(args.get("hwAccel", True)),
+                gpu_accel=bool(args.get("gpuAccel", True)),
+                workers=args.get("workers"),
+                strip_audio=bool(args.get("stripAudio", False)),
+                render_profile=eff_profile,
+                dual_export=bool(args.get("dualExport", False)),
+                silent_out_mp4=args.get("silentOutPath"),
+            )
+            mv_res["render"] = rf
+        return _ok_text(json.dumps(mv_res, ensure_ascii=False, indent=2))
+
+    fid_raw = args.get("filmId")
+    if not fid_raw:
+        raise ValueError("Angiv 'direction'/'directionPath', 'blueprint' eller 'filmId'.")
+    fid = _slug(fid_raw)
+    fjson = _safe("films", fid, "film.json")
+    if not os.path.exists(fjson):
+        raise ValueError(f"Filmen '{fid}' findes ikke")
+    film = _read_json(fjson)
+    out_p = args.get("outPath") or os.path.join(ROOT, "exports", f"{fid}_{args.get('sceneId') or eff_profile}.mp4")
+    if not os.path.isabs(out_p):
+        out_p = os.path.join(ROOT, out_p)
+    req_fps = validate_fps(args["fps"]) if args.get("fps") is not None else None
+    rf = render_film_mp4(
+        ROOT, film, out_p,
+        scene_id=args.get("sceneId"),
+        show_easter_eggs=bool(args.get("showEasterEggs", True)),
+        workers=args.get("workers"),
+        hw_accel=bool(args.get("hwAccel", True)),
+        gpu_accel=bool(args.get("gpuAccel", True)),
+        show_subtitles=bool(args.get("showSubtitles", True)),
+        mute_music_on_export=args.get("muteMusicOnExport"),
+        audio_start_offset_ms=args.get("audioStartOffsetMs"),
+        silent_tail_ms=args.get("silentTailMs"),
+        strip_audio=bool(args.get("stripAudio", False)),
+        fps=req_fps,
+        render_profile=eff_profile,
+        dual_export=bool(args.get("dualExport", False)),
+        silent_out_mp4=args.get("silentOutPath"),
+    )
+    return _ok_text(json.dumps(rf, ensure_ascii=False, indent=2))
 
 
 TOOLS = [
@@ -2205,10 +2460,55 @@ TOOLS = [
          "cacheDir": {"type": "string"},
          "encodeVideo": {"type": "boolean", "default": True},
          "keepRgbaFrames": {"type": "boolean"},
-         "maxBatchFrames": {"type": "integer", "default": 60}}}, tool_render_blender_clip),
+         "maxBatchFrames": {"type": "integer", "default": 60},
+         "renderProfile": {"type": "string", "enum": ["proxy", "master"], "default": "master"}}}, tool_render_blender_clip),
 ]
 
-TOOL_MAP = {name: fn for name, _, _, fn in TOOLS}
+FULL_TOOLS = TOOLS
+
+COMPACT_TOOLS = [
+    ("analyze_audio_and_lyrics", "Analysér musik (beat_map/sections/songQuery) og/eller align sangtekster (lyrics_map.json) i ét kald.",
+     {"type": "object", "properties": {
+         "audioPath": {"type": "string"}, "songQuery": {"type": "string"},
+         "lyricsText": {"type": "string"}, "lyricsFile": {"type": "string"},
+         "alignLyrics": {"type": "boolean"}, "modelName": {"type": "string"}, "language": {"type": "string"},
+         "startSec": {"type": ["number", "string"]}, "endSec": {"type": ["number", "string"]},
+         "maxDurationSec": {"type": "number"}, "fps": {"type": "integer", "enum": list(ALLOWED_FPS)},
+         "pacing": {"type": "string"}, "sectionHint": {"type": "string"}, "buildBeatMap": {"type": "boolean"},
+         "outBeatMapPath": {"type": "string"}, "exportAudioPath": {"type": "string"},
+         "lyricsOutPath": {"type": "string"}, "cacheDir": {"type": "string"}}}, tool_analyze_audio_and_lyrics),
+    ("build_contact_sheet", "Generér nummereret kontaktark fra fotomappe, scene-kontaktark eller film-storyboard.",
+     {"type": "object", "properties": {
+         "mediaDir": {"type": "string"}, "sceneId": {"type": "string"}, "filmId": {"type": "string"},
+         "maxItems": {"type": "integer", "default": 24}, "cols": {"type": "integer", "default": 4},
+         "frames": {"type": "integer"}, "perClip": {"type": "integer"}, "width": {"type": "integer"},
+         "cellW": {"type": "integer"}, "cellH": {"type": "integer"}, "outPath": {"type": "string"}}}, tool_build_contact_sheet),
+    ("validate_or_patch_direction", "Validér direction.json (v1/v2 + universal_ig_2026), opgradér til EASE v2.0 eller påfør RFC 6902 patch med dryRun.",
+     {"type": "object", "properties": {
+         "action": {"type": "string", "enum": ["validate", "patch", "upgrade", "check_ig_2026"], "default": "validate"},
+         "direction": {"type": "object"}, "directionPath": {"type": "string"},
+         "patch": {"type": "array"}, "ops": {"type": "array"},
+         "dryRun": {"type": "boolean", "default": True}, "validate": {"type": "boolean", "default": True}}}, tool_validate_or_patch_direction),
+    next(t for t in FULL_TOOLS if t[0] == "render_blender_clip"),
+    ("render_cel_project", "Kompilér og render CelStudio-film (fra direction/directionPath, blueprint eller filmId) i proxy (540p/15fps) eller master.",
+     {"type": "object", "properties": {
+         "direction": {"type": "object"}, "directionPath": {"type": "string"},
+         "beatMap": {"type": "object"}, "beatMapPath": {"type": "string"},
+         "mediaDir": {"type": "string"}, "mediaPaths": {"type": "array"},
+         "blueprint": {"type": "string"}, "title": {"type": "string"}, "filmId": {"type": "string"}, "sceneId": {"type": "string"},
+         "renderProfile": {"type": "string", "enum": ["proxy", "master"], "default": "master"},
+         "renderClips": {"type": "boolean"}, "renderFilm": {"type": "boolean"},
+         "dualExport": {"type": "boolean", "default": False}, "stripAudio": {"type": "boolean"},
+         "outDir": {"type": "string"}, "outPath": {"type": "string"}, "silentOutPath": {"type": "string"},
+         "workers": {"type": "integer"}, "hwAccel": {"type": "boolean"}, "gpuAccel": {"type": "boolean"}}}, tool_render_cel_project),
+]
+
+TOOL_MAP = {name: fn for name, _, _, fn in [*FULL_TOOLS, *COMPACT_TOOLS]}
+
+
+def _active_tools_for_profile() -> list[tuple]:
+    profile = os.environ.get("STUDIO_MCP_PROFILE", "compact").strip().lower()
+    return FULL_TOOLS if profile == "full" else COMPACT_TOOLS
 
 
 def _send(msg: dict) -> None:
@@ -2233,17 +2533,18 @@ def handle_request(req: dict) -> dict | None:
             "result": {
                 "protocolVersion": proto,
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "celstudio", "version": "11.1.0"},
+                "serverInfo": {"name": "celstudio", "version": "11.2.0"},
             },
         }
     if method == "tools/list":
+        active = _active_tools_for_profile()
         return {
             "jsonrpc": "2.0",
             "id": mid,
             "result": {
                 "tools": [
                     {"name": n, "description": d, "inputSchema": s}
-                    for n, d, s, _ in TOOLS
+                    for n, d, s, _ in active
                 ]
             },
         }

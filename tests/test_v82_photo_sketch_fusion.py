@@ -163,9 +163,17 @@ def test_planar_tracker_inkpath_and_freeze():
         f_b = sr.render(600.0)
         assert f_a.size == (280, 360) and f_b.size == (280, 360)
 
-        # Verify MCP v8.2 34 tools
+        # Verify MCP v8.2+ tools
         init_res = mcp_server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-        tools_res = mcp_server.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+        prev_prof = os.environ.get("STUDIO_MCP_PROFILE")
+        os.environ["STUDIO_MCP_PROFILE"] = "full"
+        try:
+            tools_res = mcp_server.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+        finally:
+            if prev_prof is None:
+                os.environ.pop("STUDIO_MCP_PROFILE", None)
+            else:
+                os.environ["STUDIO_MCP_PROFILE"] = prev_prof
         ver_tuple = tuple(int(x) for x in init_res["result"]["serverInfo"]["version"].split(".")[:2])
         assert ver_tuple >= (8, 2), f"Expected MCP server >= 8.2, got {init_res['result']['serverInfo']['version']}"
         tnames = [t["name"] for t in tools_res["result"]["tools"]]

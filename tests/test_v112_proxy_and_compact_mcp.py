@@ -33,6 +33,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
+import mcp_server  # noqa: E402
 from engine.beats import build_beat_map  # noqa: E402
 from engine.blender_bridge import render_blender_clip  # noqa: E402
 from engine.direction import resolve_shot_plan, validate_direction  # noqa: E402
@@ -425,8 +426,121 @@ def test_proxy_pipeline_skips_ml_and_outputs_540x960_15fps() -> None:
     print("[PASS] 3. Proxy pipeline (540x960 & 960x540 @ 15fps, proxy_skipped_ml=True, renderScale=1, 0 ML calls)")
 
 
+def test_compact_mcp_profile_and_dispatch() -> None:
+    expected_compact = {
+        "analyze_audio_and_lyrics",
+        "build_contact_sheet",
+        "validate_or_patch_direction",
+        "render_blender_clip",
+        "render_cel_project",
+    }
+    assert (Path(ROOT) / ".appversion").read_text(encoding="utf-8").strip() == "11.2.0"
+
+    old_prof = os.environ.get("STUDIO_MCP_PROFILE")
+    old_root = mcp_server.ROOT
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mcp_server.ROOT = str(root)
+
+            # 1) Unset STUDIO_MCP_PROFILE -> defaults to compact (5 tools)
+            os.environ.pop("STUDIO_MCP_PROFILE", None)
+            init_c = mcp_server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+            assert init_c["result"]["serverInfo"]["version"] == "11.2.0"
+
+            tools_compact = mcp_server.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})["result"]["tools"]
+            compact_names = {t["name"] for t in tools_compact}
+            assert compact_names == expected_compact, f"Unexpected compact tools: {sorted(compact_names)}"
+            assert len(tools_compact) == 5
+
+            # Unrecognized profile also falls back safely to compact
+            os.environ["STUDIO_MCP_PROFILE"] = "invalid_profile"
+            tools_fallback = mcp_server.handle_request({"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}})["result"]["tools"]
+            assert {t["name"] for t in tools_fallback} == expected_compact
+
+            # 2) Full profile -> >= 62 tools including legacy tools
+            os.environ["STUDIO_MCP_PROFILE"] = "full"
+            tools_full = mcp_server.handle_request({"jsonrpc": "2.0", "id": 4, "method": "tools/list", "params": {}})["result"]["tools"]
+            full_names = {t["name"] for t in tools_full}
+            assert len(tools_full) >= 62, f"Expected >= 62 full tools, got {len(tools_full)}"
+            assert {"create_scene", "build_music_video_clips", "render_film_mp4", "render_blender_clip"} <= full_names
+
+            # Schema size & token comparison
+            compact_bytes = len(json.dumps(tools_compact, ensure_ascii=False).encode("utf-8"))
+            full_bytes = len(json.dumps(tools_full, ensure_ascii=False).encode("utf-8"))
+            assert compact_bytes < full_bytes * 0.35, f"Compact schema not compact enough: {compact_bytes} vs {full_bytes}"
+            print(
+                f"[INFO] CelStudio MCP schema: compact={len(tools_compact)} tools ({compact_bytes} bytes, ~{compact_bytes // 4} tok) "
+                f"vs full={len(tools_full)} tools ({full_bytes} bytes, ~{full_bytes // 4} tok)"
+            )
+
+            # 3) Functional tools/call smoke tests while STUDIO_MCP_PROFILE is unset (compact mode)
+            os.environ.pop("STUDIO_MCP_PROFILE", None)
+
+            def _call(name: str, arguments: dict[str, Any], rid: int) -> dict[str, Any]:
+                resp = mcp_server.handle_request(
+                    {"jsonrpc": "2.0", "id": rid, "method": "tools/call", "params": {"name": name, "arguments": arguments}}
+                )
+                assert "error" not in resp, f"MCP error on {name}: {resp}"
+                txt = resp["result"]["content"][0]["text"]
+                return json.loads(txt)
+
+            # 3a) validate_or_patch_direction (validate + dry-run RFC 6902 patch)
+            v2_dir = {
+                "direction_version": "2.0",
+                "film_id": "mcp_compact_test",
+                "aspect": "9:16",
+                "fps": 24,
+                "pacing_mode": "scene_timed",
+                "acts": [{"id": "a1", "segment_range": [0, 1]}],
+                "events": {"s01": {"act_id": "a1", "duration_sec": 2.0, "layout": {"type": "full"}}},
+                "event_order": ["s01"],
+            }
+            r_val = _call("validate_or_patch_direction", {"action": "validate", "direction": v2_dir}, 10)
+            assert r_val.get("ok") is True
+            r_pat = _call(
+                "validate_or_patch_direction",
+                {
+                    "action": "patch",
+                    "direction": v2_dir,
+                    "patch": [{"op": "replace", "path": "/events/s01/duration_sec", "value": 2.5}],
+                    "dryRun": True,
+                },
+                11,
+            )
+            assert r_pat.get("ok") is True
+            patched_doc = r_pat.get("direction") or r_pat.get("patchedDirection") or {}
+            assert abs(patched_doc["events"]["s01"]["duration_sec"] - 2.5) < 1e-6
+
+            # 3b) analyze_audio_and_lyrics
+            wav = _make_drum_wav(root / "mcp_beat.wav", dur=2.0)
+            r_aud = _call("analyze_audio_and_lyrics", {"audioPath": str(wav), "targetBpm": 120.0, "autoAnchor": False}, 12)
+            assert r_aud.get("ok") is True or "bpm" in r_aud or "beatMap" in r_aud
+
+            # 3c) build_contact_sheet
+            mdir = root / "photos"
+            mdir.mkdir(parents=True, exist_ok=True)
+            _make_portrait(mdir / "a.png", (30, 40, 80), (220, 130, 70))
+            _make_portrait(mdir / "b.png", (40, 70, 50), (210, 200, 90))
+            r_cs = _call("build_contact_sheet", {"mediaDir": str(mdir)}, 13)
+            assert r_cs.get("ok") is True
+
+            # 3d) Legacy tool dispatch still works in compact mode
+            r_leg = _call("list_project", {}, 14)
+            assert isinstance(r_leg, dict) and r_leg.get("ok") is True
+    finally:
+        mcp_server.ROOT = old_root
+        if old_prof is None:
+            os.environ.pop("STUDIO_MCP_PROFILE", None)
+        else:
+            os.environ["STUDIO_MCP_PROFILE"] = old_prof
+
+    print("[PASS] 4. Compact MCP profile (5 compact tools vs >=62 full, v11.2.0, tools/call & legacy dispatch)")
+
+
 if __name__ == "__main__":
     test_direction_render_profile_validation_and_compat()
     test_blender_bridge_proxy_workbench_rgba_and_cache()
     test_proxy_pipeline_skips_ml_and_outputs_540x960_15fps()
-    print("\nALL CELSTUDIO v11.2.0 MILESTONE 1 PROXY TESTS PASSED!")
+    test_compact_mcp_profile_and_dispatch()
+    print("\nALL CELSTUDIO v11.2.0 PROXY & COMPACT MCP TESTS PASSED!")

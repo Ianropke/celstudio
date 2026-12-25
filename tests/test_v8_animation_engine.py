@@ -179,7 +179,15 @@ def test_agent_tools_and_mcp_v8():
             arm_im = Image.new("RGBA", (24, 90), (255, 200, 60, 255))
             arm_im.save(os.path.join(prop_dir, "arm.png"))
 
-            lst = mcp_server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+            prev_prof = os.environ.get("STUDIO_MCP_PROFILE")
+            os.environ["STUDIO_MCP_PROFILE"] = "full"
+            try:
+                lst = mcp_server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+            finally:
+                if prev_prof is None:
+                    os.environ.pop("STUDIO_MCP_PROFILE", None)
+                else:
+                    os.environ["STUDIO_MCP_PROFILE"] = prev_prof
             names = {t["name"] for t in lst["result"]["tools"]}
             assert len(names) >= 22 and {"build_puppet_rig", "import_chroma_action", "extract_scene_anchor", "generate_lipsync_layer", "update_scene_fx", "render_film_mp4"}.issubset(names)
 

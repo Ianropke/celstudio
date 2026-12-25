@@ -133,6 +133,8 @@ def test_acting_presets_qa_parallel_mp4_and_mcp():
         # 2. Acting presets + auto eyeBlink attach via MCP v8.1
         orig_root = mcp_server.ROOT
         mcp_server.ROOT = tmp
+        prev_prof = os.environ.get("STUDIO_MCP_PROFILE")
+        os.environ["STUDIO_MCP_PROFILE"] = "full"
         try:
             lst = mcp_server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
             names = {t["name"] for t in lst["result"]["tools"]}
@@ -148,6 +150,10 @@ def test_acting_presets_qa_parallel_mp4_and_mcp():
             assert not r2["result"].get("isError")
         finally:
             mcp_server.ROOT = orig_root
+            if prev_prof is None:
+                os.environ.pop("STUDIO_MCP_PROFILE", None)
+            else:
+                os.environ["STUDIO_MCP_PROFILE"] = prev_prof
 
         sc_after = json.load(open(os.path.join(sc_dir, "scene.json")))
         assert any(l.get("type") == "eyeBlink" for l in sc_after["layers"]), "hero_talk_cycle should auto-attach eyeBlink!"

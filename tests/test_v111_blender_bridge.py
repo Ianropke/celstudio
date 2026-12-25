@@ -176,11 +176,19 @@ def test_ease_v2_blender_3d_patch_and_mcp_and_version():
     plan = resolve_shot_plan(val, bmap, fallback_images=["/tmp/x.jpg"])
     assert plan[0]["needs_subject_planes"] is True
 
-    # MCP server: 62 tools, render_blender_clip registered, version 11.1.0
-    assert (Path(ROOT) / ".appversion").read_text(encoding="utf-8").strip() == "11.1.0"
+    # MCP server: 62 full tools, render_blender_clip registered, version 11.2.0
+    assert (Path(ROOT) / ".appversion").read_text(encoding="utf-8").strip() == "11.2.0"
     init_res = mcp_server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-    assert init_res["result"]["serverInfo"]["version"] == "11.1.0"
-    tools_res = mcp_server.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+    assert init_res["result"]["serverInfo"]["version"] == "11.2.0"
+    prev_prof = os.environ.get("STUDIO_MCP_PROFILE")
+    os.environ["STUDIO_MCP_PROFILE"] = "full"
+    try:
+        tools_res = mcp_server.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+    finally:
+        if prev_prof is None:
+            os.environ.pop("STUDIO_MCP_PROFILE", None)
+        else:
+            os.environ["STUDIO_MCP_PROFILE"] = prev_prof
     tool_names = [t["name"] for t in tools_res["result"]["tools"]]
     assert "render_blender_clip" in tool_names and len(tool_names) == 62, f"Expected 62 tools, got {len(tool_names)}"
 

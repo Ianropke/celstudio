@@ -751,7 +751,7 @@ def test_auto_subject_mask_and_mcp_stdio_dispatch():
             proc = subprocess.run(
                 [sys.executable, os.path.join(ROOT, "mcp_server.py")],
                 input=payload,
-                env={**os.environ, "CELSTUDIO_ROOT": str(ws)},
+                env={**os.environ, "CELSTUDIO_ROOT": str(ws), "STUDIO_MCP_PROFILE": "full"},
                 capture_output=True,
                 text=True,
                 timeout=60,
@@ -804,9 +804,9 @@ def test_auto_subject_mask_and_mcp_stdio_dispatch():
             }},
         ])
         by_id = {r["id"]: r for r in resps}
-        assert by_id[1]["result"]["serverInfo"]["version"] == "11.1.0"
+        assert by_id[1]["result"]["serverInfo"]["version"] == "11.2.0"
         tlist = by_id[2]["result"]["tools"]
-        assert len(tlist) == 60
+        assert len(tlist) >= 60
         assert {"comic_book", "comic_qa", "comic_export", "create_film"} <= {t["name"] for t in tlist}
         assert json.loads(by_id[3]["result"]["content"][0]["text"])["ok"]
         assert json.loads(by_id[4]["result"]["content"][0]["text"])["ok"]
@@ -873,8 +873,8 @@ def test_release_script_and_gitignore_hygiene():
     assert "tests/test_v100_agentic_comics.py" in rel_sh
     assert "codesign --force --deep --sign -" in rel_sh
     assert "comics/" not in rel_sh, "release_mac_app.sh must never sync or delete comics/"
-    assert Path(ROOT, ".appversion").read_text(encoding="utf-8").strip() == "10.3"
-    print("[PASS] v10.3 Packaging target (/Applications/CelStudio.app), codesign, .appversion=10.3 & .gitignore hygiene")
+    assert Path(ROOT, ".appversion").read_text(encoding="utf-8").strip() == "11.2.0"
+    print("[PASS] v11.2 Packaging target (/Applications/CelStudio.app), codesign, .appversion=11.2.0 & .gitignore hygiene")
 
 
 if __name__ == "__main__":

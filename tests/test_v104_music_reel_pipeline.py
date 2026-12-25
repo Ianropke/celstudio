@@ -202,8 +202,16 @@ def test_build_reel_clips_and_mcp() -> None:
             wav = _make_multisection_track(tp / "song.wav", bpm=96.0)
 
             init_res = mcp_server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-            assert init_res["result"]["serverInfo"]["version"] == "11.1.0"
-            tools_res = mcp_server.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+            assert init_res["result"]["serverInfo"]["version"] == "11.2.0"
+            prev_prof = os.environ.get("STUDIO_MCP_PROFILE")
+            os.environ["STUDIO_MCP_PROFILE"] = "full"
+            try:
+                tools_res = mcp_server.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+            finally:
+                if prev_prof is None:
+                    os.environ.pop("STUDIO_MCP_PROFILE", None)
+                else:
+                    os.environ["STUDIO_MCP_PROFILE"] = prev_prof
             tools = {t["name"]: t for t in tools_res["result"]["tools"]}
             assert len(tools) == 62, f"Expected 62 CelStudio MCP tools, got {len(tools)}"
             assert "build_reel_clips" in tools
