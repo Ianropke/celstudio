@@ -19,7 +19,7 @@ Review any finished or in-progress film **without builder bias** by extracting d
 
 ### 1. Determine Input Type & Prepare Visual Evidence
 - **Video / MP4 / MOV** (Gate 1.5 Animatic, Gate 3, or any finished film):
-  Run the strip extractor using CelStudio's Python venv (has Pillow installed):
+  **Always** run the strip extractor with `/Users/ianropke/CelStudio/.venv/bin/python` (pinned venv containing Pillow, NumPy, and `opencv-python-headless` for Farnebäck optical flow — running under system `python3` triggers an explicit `[WARN]` and skips optical flow probes):
   ```bash
   /Users/ianropke/CelStudio/.venv/bin/python \
     /Users/ianropke/.agents/skills/film-review/scripts/build_review_strips.py \

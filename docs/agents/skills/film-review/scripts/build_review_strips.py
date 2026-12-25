@@ -38,6 +38,8 @@ except ImportError:
     cv2 = None  # type: ignore
     CV2_AVAILABLE = False
 
+CELSTUDIO_VENV_PYTHON = "/Users/ianropke/CelStudio/.venv/bin/python"
+
 
 def _bin(name: str) -> str:
     found = shutil.which(name)
@@ -721,6 +723,7 @@ def analyze_scene_frames_physics(
     *,
     exclude_top_pct: float = 0.14,
     exclude_bottom_pct: float = 0.0,
+    segment_source: str = "ffmpeg_scene_detect",
 ) -> tuple[dict[str, Any], Image.Image | None, list[float]]:
     """Compute optical-flow and CIE LAB lighting/continuity probes on downscaled RGB frames.
 
@@ -824,9 +827,14 @@ def analyze_scene_frames_physics(
             "flow_mean_mag": None,
             "flow_std_mag": None,
             "flow_temporal_cv": None,
+            "camera_motion_dominant": False,
+            "global_flow_coherence": None,
+            "residual_flow_mean_mag": None,
+            "residual_flow_temporal_cv": None,
             "robot_metronome_flag": False,
             "loop_reset_spike_ratio": None,
             "loop_reset_flag": False,
+            "loop_reset_advisory": False,
             "pinned_overlay_flag": False,
             "pinned_zone_pct": None,
             "cam_global_p75_mag": None,
@@ -837,11 +845,24 @@ def analyze_scene_frames_physics(
     pair_means: list[float] = []
     pair_stds: list[float] = []
     pair_p75s: list[float] = []
+    pair_res_means: list[float] = []
+    pair_res_p95s: list[float] = []
+    pair_coherences: list[float] = []
     vec_jumps: list[float] = []
     cam_motion_mags: list[Any] = []
     prev_roi_flow: Any = None
     best_flow: Any = None
     best_mag = -1.0
+
+    # Precompute unit radial coordinates for radial zoom coherence detection
+    roi_h = max(1, y1 - y0)
+    ry_grid, rx_grid = np.mgrid[0:roi_h, 0:w].astype(np.float32)
+    rdx = rx_grid - (w * 0.5)
+    rdy = ry_grid - (roi_h * 0.5)
+    r_len = np.sqrt(rdx * rdx + rdy * rdy) + 1e-6
+    r_ux = rdx / r_len
+    r_uy = rdy / r_len
+    radial_valid = r_len > (min(w, roi_h) * 0.12)
 
     for i in range(1, len(grays)):
         flow = cv2.calcOpticalFlowFarneback(
@@ -857,13 +878,45 @@ def analyze_scene_frames_physics(
             flags=0,
         )
         roi_flow = flow[y0:y1, :, :]
-        mag = np.sqrt(roi_flow[..., 0] ** 2 + roi_flow[..., 1] ** 2)
+        fx = roi_flow[..., 0]
+        fy = roi_flow[..., 1]
+        mag = np.sqrt(fx ** 2 + fy ** 2)
         m_val = float(np.mean(mag))
         s_val = float(np.std(mag))
         p75_val = float(np.percentile(mag, 75))
         pair_means.append(m_val)
         pair_stds.append(s_val)
         pair_p75s.append(p75_val)
+
+        # Global median flow vector & residual (local object) flow
+        med_u = float(np.median(fx))
+        med_v = float(np.median(fy))
+        med_mag = math.hypot(med_u, med_v)
+        res_u = fx - med_u
+        res_v = fy - med_v
+        res_mag = np.sqrt(res_u ** 2 + res_v ** 2)
+        pair_res_means.append(float(np.mean(res_mag)))
+        pair_res_p95s.append(float(np.percentile(res_mag, 95)))
+
+        # Spatial directional coherence (translation pan OR radial Ken Burns zoom)
+        active = mag >= 0.35
+        active_count = int(active.sum())
+        if active_count >= max(20, int(0.02 * roi_h * w)):
+            ux = fx / (mag + 1e-6)
+            uy = fy / (mag + 1e-6)
+            trans_coh = 0.0
+            if med_mag >= 0.35:
+                mu_x, mu_y = med_u / med_mag, med_v / med_mag
+                dot_t = ux[active] * mu_x + uy[active] * mu_y
+                trans_coh = float(np.mean(dot_t >= 0.85))
+            rad_active = active & radial_valid
+            rad_coh = 0.0
+            if int(rad_active.sum()) >= 20:
+                dot_r = ux[rad_active] * r_ux[rad_active] + uy[rad_active] * r_uy[rad_active]
+                rad_coh = max(float(np.mean(dot_r >= 0.85)), float(np.mean(dot_r <= -0.85)))
+            pair_coherences.append(max(trans_coh, rad_coh))
+        else:
+            pair_coherences.append(0.0)
 
         if m_val > best_mag:
             best_mag = m_val
@@ -882,11 +935,23 @@ def analyze_scene_frames_physics(
     flow_std_mag = float(np.mean(pair_stds))
     flow_temporal_std = float(np.std(pair_means))
     flow_temporal_cv = (flow_temporal_std / flow_mean_mag) if flow_mean_mag >= 0.05 else None
+
+    res_mean_mag = float(np.mean(pair_res_means))
+    res_p95_med = float(np.median(pair_res_p95s)) if pair_res_p95s else 0.0
+    res_temporal_std = float(np.std(pair_res_means))
+    res_temporal_cv = (res_temporal_std / res_mean_mag) if res_mean_mag >= 0.05 else None
+
+    active_cohs = [c for c, m in zip(pair_coherences, pair_means) if m >= 0.25]
+    global_flow_coherence = float(np.median(active_cohs)) if active_cohs else 0.0
+    camera_motion_dominant = bool(flow_mean_mag >= 0.35 and global_flow_coherence >= 0.70)
+
+    # Evaluate robot_metronome_flag on RESIDUAL (local) flow only; suppress on dominant global pan/zoom
     robot_metronome_flag = bool(
-        len(pair_means) >= 5
-        and flow_mean_mag >= 0.35
-        and flow_temporal_cv is not None
-        and flow_temporal_cv < 0.08
+        not camera_motion_dominant
+        and len(pair_res_means) >= 5
+        and (res_mean_mag >= 0.20 or res_p95_med >= 0.80)
+        and res_temporal_cv is not None
+        and res_temporal_cv < 0.12
     )
 
     median_mag = float(np.median(pair_means))
@@ -896,9 +961,15 @@ def analyze_scene_frames_physics(
     mag_spike_ratio = max_pair_mag / baseline
     vec_spike_ratio = max_vec_jump / baseline
     loop_reset_spike_ratio = max(mag_spike_ratio, vec_spike_ratio)
-    loop_reset_flag = bool(
+    raw_loop_reset_trigger = bool(
         loop_reset_spike_ratio >= 3.0 and (max_pair_mag >= 0.8 or max_vec_jump >= 1.2)
     )
+    if segment_source == "fallback_unsegmented":
+        loop_reset_flag = False
+        loop_reset_advisory = raw_loop_reset_trigger
+    else:
+        loop_reset_flag = raw_loop_reset_trigger
+        loop_reset_advisory = False
 
     cam_global_p75 = float(np.median(pair_p75s)) if pair_p75s else 0.0
     pinned_zone_pct = 0.0
@@ -920,9 +991,14 @@ def analyze_scene_frames_physics(
         "flow_mean_mag": round(flow_mean_mag, 3),
         "flow_std_mag": round(flow_std_mag, 3),
         "flow_temporal_cv": round(flow_temporal_cv, 4) if flow_temporal_cv is not None else None,
+        "camera_motion_dominant": camera_motion_dominant,
+        "global_flow_coherence": round(global_flow_coherence, 3),
+        "residual_flow_mean_mag": round(res_mean_mag, 3),
+        "residual_flow_temporal_cv": round(res_temporal_cv, 4) if res_temporal_cv is not None else None,
         "robot_metronome_flag": robot_metronome_flag,
         "loop_reset_spike_ratio": round(loop_reset_spike_ratio, 3),
         "loop_reset_flag": loop_reset_flag,
+        "loop_reset_advisory": loop_reset_advisory,
         "pinned_overlay_flag": pinned_overlay_flag,
         "pinned_zone_pct": round(pinned_zone_pct, 2),
         "cam_global_p75_mag": round(cam_global_p75, 3),
@@ -1017,6 +1093,96 @@ def _draw_sparkline(
     draw.text((x + 8, y + h - 15), f"0..{vmax:.1f} px/f across {len(values)} pairs", font=font, fill=(140, 150, 170))
 
 
+def detect_soft_transitions_from_frames(
+    rgb_frames: list[Any],
+    fps: float = 2.0,
+    min_scene_s: float = 1.8,
+    max_cuts: int = 8,
+) -> list[dict[str, Any]]:
+    """Detect slow dissolves/fades from straddled RGB histogram + CIE LAB diffs."""
+    if np is None or len(rgb_frames) < 5:
+        return []
+    arrs = [
+        np.asarray(fr.convert("RGB"), dtype=np.uint8) if isinstance(fr, Image.Image) else np.asarray(fr, dtype=np.uint8)
+        for fr in rgb_frames
+    ]
+    hists: list[Any] = []
+    labs: list[Any] = []
+    for arr in arrs:
+        # Compact 16-bin normalized histogram per RGB channel
+        ch_h = [np.histogram(arr[..., c], bins=16, range=(0, 256))[0].astype(np.float32) for c in range(3)]
+        hv = np.concatenate(ch_h)
+        hv /= max(1.0, float(hv.sum()))
+        hists.append(hv)
+        labs.append(_rgb_to_cie_lab(arr).mean(axis=(0, 1)))
+
+    # Straddled diff (i-1 vs i+1) highlights 0.8-1.5 s dissolves cleanly
+    scores = [0.0] * len(arrs)
+    for i in range(1, len(arrs) - 1):
+        hist_l1 = 0.5 * float(np.abs(hists[i + 1] - hists[i - 1]).sum())
+        lab_d = min(1.0, float(np.linalg.norm(labs[i + 1] - labs[i - 1])) / 45.0)
+        scores[i] = 0.60 * hist_l1 + 0.40 * lab_d
+
+    arr_s = np.asarray(scores, dtype=np.float32)
+    nonzero = arr_s[1:-1] if len(arr_s) > 2 else arr_s
+    med = float(np.median(nonzero)) if nonzero.size else 0.0
+    std = float(np.std(nonzero)) if nonzero.size else 0.0
+    thr = max(0.24, med + 1.5 * std)
+
+    min_gap_frames = max(1, int(round(min_scene_s * fps)))
+    edge_pad = max(1, int(round(0.6 * fps)))
+    peaks: list[tuple[int, float]] = []
+    for i in range(edge_pad, len(scores) - edge_pad):
+        if scores[i] >= thr and scores[i] >= scores[i - 1] and scores[i] >= scores[i + 1]:
+            peaks.append((i, scores[i]))
+
+    peaks.sort(key=lambda item: item[1], reverse=True)
+    selected: list[tuple[int, float]] = []
+    for idx, sc in peaks:
+        if all(abs(idx - p_idx) >= min_gap_frames for p_idx, _ in selected):
+            selected.append((idx, sc))
+        if len(selected) >= max_cuts:
+            break
+    selected.sort(key=lambda item: item[0])
+
+    return [
+        {
+            "index": k + 1,
+            "source": "soft_transition_detect",
+            "type": "detected_soft_dissolve",
+            "soft_score": round(float(sc), 3),
+            "t_start_s": round(max(0.0, idx / fps - 0.5), 3),
+            "trans_s": 1.0,
+        }
+        for k, (idx, sc) in enumerate(selected)
+    ]
+
+
+def _detect_soft_transitions(video_path: Path, duration_s: float, max_cuts: int = 8) -> list[dict[str, Any]]:
+    """Sample low-res frames at 2 fps and detect soft dissolves/fades."""
+    if np is None or duration_s < 4.0:
+        return []
+    sample_fps = 2.0
+    max_frames = min(240, max(12, int(round(duration_s * sample_fps)) + 2))
+    with tempfile.TemporaryDirectory(prefix="soft_tr_") as td:
+        pat = Path(td) / "s_%04d.png"
+        subprocess.run(
+            [
+                FFMPEG, "-y", "-v", "error",
+                "-i", str(video_path),
+                "-vf", f"fps={sample_fps},scale=160:-2",
+                "-frames:v", str(max_frames),
+                str(pat),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        files = sorted(Path(td).glob("s_*.png"))
+        frames = [Image.open(fp).convert("RGB") for fp in files]
+    return detect_soft_transitions_from_frames(frames, fps=sample_fps, min_scene_s=1.8, max_cuts=max_cuts)
+
+
 def _draw_lab_panel(
     draw: ImageDraw.ImageDraw,
     x: int,
@@ -1068,17 +1234,20 @@ def _draw_lab_panel(
     cv_txt = f"{cur['flow_temporal_cv']:.2f}" if cur.get("flow_temporal_cv") is not None else "n/a"
     sp_txt = f"{cur['loop_reset_spike_ratio']:.2f}x" if cur.get("loop_reset_spike_ratio") is not None else "n/a"
     pn_txt = f"{cur['pinned_zone_pct']:.1f}%" if cur.get("pinned_zone_pct") is not None else "n/a"
+    rcv_txt = f"{cur['residual_flow_temporal_cv']:.2f}" if cur.get("residual_flow_temporal_cv") is not None else "n/a"
+    coh_txt = f"{cur['global_flow_coherence']:.2f}" if cur.get("global_flow_coherence") is not None else "n/a"
     lines = [
         f"L*={l_val if l_val is not None else 'n/a'}  b*={b_val if b_val is not None else 'n/a'}",
         f"p90-10={cur.get('luma_p90_p10', 'n/a')}  dL={dl_txt}",
         f"dTemp={dt_txt}  dDir={dd_txt}",
-        f"CV={cv_txt}  SPIKE={sp_txt}",
-        f"PINNED={pn_txt}{'!' if cur.get('pinned_overlay_flag') else ''}",
+        f"CV={cv_txt}  rCV={rcv_txt}",
+        f"SPK={sp_txt}{'*' if cur.get('loop_reset_advisory') else ''}  PIN={pn_txt}{'!' if cur.get('pinned_overlay_flag') else ''}",
+        f"CAM={'DOM' if cur.get('camera_motion_dominant') else 'LOC'} ({coh_txt})",
     ]
-    ty = bar_y + bar_h + 10
+    ty = bar_y + bar_h + 7
     for ln in lines:
-        draw.text((x + 10, ty), ln, font=font, fill=(235, 240, 248))
-        ty += 18
+        draw.text((x + 10, ty), ln, font=font_sm, fill=(235, 240, 248))
+        ty += 15
 
 
 def build_physics_continuity_strip(
@@ -1090,6 +1259,7 @@ def build_physics_continuity_strip(
     *,
     exclude_top_pct: float = 0.14,
     exclude_bottom_pct: float = 0.0,
+    segment_source: str = "ffmpeg_scene_detect",
     cell_w: int = 240,
     max_scenes: int = 10,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
@@ -1110,7 +1280,10 @@ def build_physics_continuity_strip(
         if not dense:
             dense = [_extract_frame(video_path, (sa + sb) * 0.5, tmp_dir, f"ph_fb_{ri}", duration_s)]
         metrics, flow_viz, pair_series = analyze_scene_frames_physics(
-            dense, exclude_top_pct=exclude_top_pct, exclude_bottom_pct=exclude_bottom_pct
+            dense,
+            exclude_top_pct=exclude_top_pct,
+            exclude_bottom_pct=exclude_bottom_pct,
+            segment_source=segment_source,
         )
         stat_entry: dict[str, Any] = {
             "label": label,
@@ -1141,6 +1314,8 @@ def build_physics_continuity_strip(
             flags.append("ROBOT_METRONOME")
         if st.get("loop_reset_flag"):
             flags.append("LOOP_RESET")
+        elif st.get("loop_reset_advisory"):
+            flags.append("SPIKE_ADVISORY(unseg)")
         if st.get("pinned_overlay_flag"):
             flags.append("PINNED_OVERLAY")
         if st.get("cross_scene_lighting_jump_flag"):
@@ -1154,8 +1329,8 @@ def build_physics_continuity_strip(
         dt_s = f"{st['delta_b_temp']:+.1f}" if st.get("delta_b_temp") is not None else "-"
         flag_str = f" · FLAGS: {', '.join(flags)}" if flags else " · OK"
         title = f"{label} · {_fmt_time(sa)}-{_fmt_time(sb)} · CV={cv_s} SPIKE={sp_s} PINNED={pn_s} dTemp={dt_s}{flag_str}"
-        has_alert = any(fl != "NO_CV2" for fl in flags)
-        banner_bg = (74, 34, 30) if has_alert else (30, 42, 56)
+        has_alert = any(fl not in ("NO_CV2", "SPIKE_ADVISORY(unseg)") for fl in flags)
+        banner_bg = (74, 34, 30) if has_alert else ((62, 52, 26) if "SPIKE_ADVISORY(unseg)" in flags else (30, 42, 56))
         draw.rectangle((pad, ry, sheet_w - pad, ry + banner_h - 4), fill=banner_bg)
         draw.text((pad + 8, ry + 8), title, font=f_title, fill=(246, 248, 252))
 
@@ -1250,6 +1425,7 @@ def main() -> int:
 
     if film_json_path is not None:
         transitions = _load_transitions_from_film_json(film_json_path, duration_s)
+        segment_source = "film_json"
     elif args.cuts:
         raw_cuts = [float(part.strip()) for part in args.cuts.split(",") if part.strip()]
         transitions = [
@@ -1262,8 +1438,23 @@ def main() -> int:
             }
             for i, t in enumerate(sorted(raw_cuts))
         ]
+        segment_source = "cuts_arg"
     else:
         transitions = _detect_scene_cuts(video_path, duration_s)
+        if transitions:
+            segment_source = "ffmpeg_scene_detect"
+        else:
+            transitions = _detect_soft_transitions(video_path, duration_s)
+            segment_source = "soft_transition_detect" if transitions else "fallback_unsegmented"
+
+    cv2_warning: str | None = None
+    if not CV2_AVAILABLE and not args.skip_physics_probes:
+        cv2_warning = (
+            f"[WARN] OpenCV (cv2) is not available in {sys.executable}. "
+            f"Optical flow probes skipped (LAB lighting still computed). "
+            f"Run with {CELSTUDIO_VENV_PYTHON} for full Farneback physics probes."
+        )
+        print(cv2_warning, file=sys.stderr)
 
     with tempfile.TemporaryDirectory(prefix="film_review_") as td:
         tmp_dir = Path(td)
@@ -1299,17 +1490,21 @@ def main() -> int:
                 duration_s,
                 exclude_top_pct=args.exclude_top_pct,
                 exclude_bottom_pct=args.exclude_bottom_pct,
+                segment_source=segment_source,
             )
 
     summary = {
         "probe": probe,
         "film_json_used": str(film_json_path) if film_json_path else None,
+        "segment_source": segment_source,
         "transitions": transitions,
         "scene_aliveness": aliveness_stats,
         "scene_physics": physics_stats,
         "physics_meta": {
             "cv2_available": CV2_AVAILABLE,
+            "cv2_warning": cv2_warning,
             "skipped": bool(args.skip_physics_probes),
+            "segment_source": segment_source,
             "exclude_top_pct": args.exclude_top_pct,
             "exclude_bottom_pct": args.exclude_bottom_pct,
         },
@@ -1323,7 +1518,14 @@ def main() -> int:
     }
     summary_path = out_dir / "probe_summary.json"
     summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
-    print(json.dumps({"ok": True, "out_dir": str(out_dir), "summary": str(summary_path), "transitions_count": len(transitions)}))
+    print(json.dumps({
+        "ok": True,
+        "out_dir": str(out_dir),
+        "summary": str(summary_path),
+        "segment_source": segment_source,
+        "cv2_available": CV2_AVAILABLE,
+        "transitions_count": len(transitions),
+    }))
     return 0
 
 
