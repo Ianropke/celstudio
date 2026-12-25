@@ -24,6 +24,7 @@ from typing import Any
 
 from PIL import Image
 
+from engine.direction import normalize_render_profile
 from engine.hero_transform import validate_transparent_rgba
 from engine.studio_fabric import atomic_write_json, evict_lru_dir_cache, heavy_compute_guard
 
@@ -149,6 +150,8 @@ def compute_blender_cache_key(
     blender_version: str,
     beat_slice: dict[str, Any] | None = None,
     lyrics_slice: dict[str, Any] | None = None,
+    render_profile: str = "master",
+    render_engine: str = "BLENDER_EEVEE",
 ) -> str:
     h = hashlib.sha256()
     h.update(BLENDER_CACHE_VERSION.encode("utf-8"))
@@ -162,6 +165,8 @@ def compute_blender_cache_key(
         "fps": int(fps),
         "totalFrames": int(total_frames),
         "transparentRgba": bool(transparent_rgba),
+        "renderProfile": normalize_render_profile(render_profile),
+        "renderEngine": str(render_engine),
         "params": params,
         "beatSlice": beat_slice,
         "lyricsSlice": lyrics_slice,
@@ -320,6 +325,7 @@ def _encode_sequence_ffmpeg(
     fps: int,
     *,
     transparent_rgba: bool = False,
+    render_profile: str = "master",
 ) -> Path:
     pattern = str(frames_dir / "frame_%04d.png")
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -333,6 +339,25 @@ def _encode_sequence_ffmpeg(
             "-c:v", "prores_ks",
             "-profile:v", "4444",
             "-pix_fmt", "yuva444p10le",
+            str(out_path),
+        ]
+    elif normalize_render_profile(render_profile) == "proxy":
+        cmd = [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-framerate", str(fps),
+            "-start_number", "1",
+            "-i", pattern,
+            "-an",
+            "-vf", "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
+            "-c:v", "libx264",
+            "-preset", "ultrafast",
+            "-crf", "28",
+            "-colorspace", "bt709",
+            "-color_primaries", "bt709",
+            "-color_trc", "bt709",
+            "-color_range", "tv",
+            "-pix_fmt", "yuv420p",
+            "-movflags", "+faststart",
             str(out_path),
         ]
     else:
@@ -381,8 +406,11 @@ def render_blender_clip(
     max_batch_frames: int = MAX_FRAMES_PER_BATCH,
     blender_bin: str | Path | None = None,
     max_cache_bytes: int = DEFAULT_BLENDER_CACHE_MAX_BYTES,
+    render_profile: str = "master",
 ) -> dict[str, Any]:
     """Render a deterministic 3D clip or native RGBA overlay sequence via headless Blender 5.3."""
+    eff_profile = normalize_render_profile(render_profile)
+    eff_engine = "BLENDER_WORKBENCH" if eff_profile == "proxy" else "BLENDER_EEVEE"
     binfo = get_blender_info(blender_bin)
     script_path = resolve_template_script(template)
     tpl_name = script_path.stem
@@ -392,13 +420,16 @@ def render_blender_clip(
     total_frames = max(1, int(round(dur_s * fps_i)))
     batch_lim = max(1, min(MAX_FRAMES_PER_BATCH, int(max_batch_frames or MAX_FRAMES_PER_BATCH)))
 
+    eff_params = dict(params or {})
+
     if transparent_rgba is None:
-        eff_rgba = tpl_name == "cel_3d_typography"
+        eff_rgba = (tpl_name == "cel_3d_typography") or (
+            tpl_name == "style_atome_stage" and bool(eff_params.get("hide_floor", False))
+        )
     else:
         eff_rgba = bool(transparent_rgba)
 
     eff_keep_frames = eff_rgba if keep_rgba_frames is None else bool(keep_rgba_frames)
-    eff_params = dict(params or {})
 
     if beat_map is None and beat_map_path is not None:
         bp = Path(beat_map_path).expanduser()
@@ -423,6 +454,8 @@ def render_blender_clip(
         blender_version=binfo["version"],
         beat_slice=beat_slice,
         lyrics_slice=lyrics_slice,
+        render_profile=eff_profile,
+        render_engine=eff_engine,
     )
 
     if cache_dir is not None:
@@ -461,6 +494,8 @@ def render_blender_clip(
 
     job_payload: dict[str, Any] = {
         "template": tpl_name,
+        "render_profile": eff_profile,
+        "render_engine": eff_engine,
         "width": W,
         "height": H,
         "fps": fps_i,
@@ -502,7 +537,7 @@ def render_blender_clip(
 
     video_path: str | None = None
     if encode_video:
-        _encode_sequence_ffmpeg(frames_dir, default_vid, fps_i, transparent_rgba=eff_rgba)
+        _encode_sequence_ffmpeg(frames_dir, default_vid, fps_i, transparent_rgba=eff_rgba, render_profile=eff_profile)
         video_path = str(default_vid)
         if out_path is not None:
             dst = Path(out_path).expanduser().resolve()
@@ -526,7 +561,8 @@ def render_blender_clip(
         "template": tpl_name,
         "blenderVersion": binfo["version"],
         "blenderBinary": binfo["binary"],
-        "engine": "BLENDER_EEVEE",
+        "renderProfile": eff_profile,
+        "engine": eff_engine,
         "width": W,
         "height": H,
         "fps": fps_i,

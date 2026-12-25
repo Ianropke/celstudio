@@ -24,6 +24,7 @@ def _hex_lin(val, default=(0.9, 0.2, 0.2)):
 
 def _cel_mat(name: str, lit_rgb, sh_rgb):
     mat = bpy.data.materials.new(name=name)
+    mat.diffuse_color = (*lit_rgb, 1.0)
     mat.use_nodes = True
     nt = mat.node_tree
     nt.nodes.clear()
@@ -70,14 +71,20 @@ def main():
 
     bpy.ops.wm.read_factory_settings(use_empty=True)
     sc = bpy.context.scene
-    sc.render.engine = "BLENDER_EEVEE"
-    sc.eevee.taa_render_samples = max(4, min(32, int(params.get("samples", 12))))
-    sc.eevee.use_raytracing = False
+    render_engine = str(job.get("render_engine") or "BLENDER_EEVEE")
+    sc.render.engine = render_engine
+    if render_engine == "BLENDER_WORKBENCH":
+        sc.display.shading.light = "STUDIO"
+        sc.display.shading.color_type = "MATERIAL"
+        sc.display.shading.show_backface_culling = True
+    else:
+        sc.eevee.taa_render_samples = max(4, min(32, int(params.get("samples", 12))))
+        sc.eevee.use_raytracing = False
     sc.render.resolution_x = W
     sc.render.resolution_y = H
     sc.render.resolution_percentage = 100
     sc.render.fps = fps
-    sc.render.film_transparent = bool(job.get("transparent_rgba", False))
+    sc.render.film_transparent = bool(job.get("transparent_rgba", False)) or bool(params.get("hide_floor", False))
     sc.render.image_settings.file_format = "PNG"
     sc.render.image_settings.color_mode = "RGBA" if sc.render.film_transparent else "RGB"
     sc.view_settings.view_transform = "Standard"
@@ -113,7 +120,8 @@ def main():
         return obj
 
     # Architectural floor & graphic monoliths
-    _add_box("StageFloor", (0.0, 0.0, -0.25), (28.0, 28.0, 0.5), mat_floor)
+    if not bool(params.get("hide_floor", False)):
+        _add_box("StageFloor", (0.0, 0.0, -0.25), (28.0, 28.0, 0.5), mat_floor)
     _add_box("HeroMonolith", (0.0, 0.0, 2.2), (2.2, 2.2, 4.4), mat_wall, rot_z=math.radians(18.0))
     _add_box("LeftPillar", (-3.6, 2.4, 3.0), (1.6, 1.6, 6.0), mat_teal, rot_z=math.radians(-12.0))
     _add_box("RightPillar", (3.8, 1.8, 2.6), (1.8, 1.4, 5.2), mat_accent, rot_z=math.radians(8.0))

@@ -900,12 +900,12 @@ def render_web_overlay_sequence(
     max_cache_bytes: int = 512 * 1024 * 1024,
     beat_map: dict[str, Any] | None = None,
     timeline_offset_ms: float = 0.0,
-    render_scale: int = 1,
+    render_scale: int = 2,
 ) -> dict[str, Any]:
     """Render deterministic RGBA PNG frames for a web overlay with content-addressed caching."""
     html_path = resolve_overlay_template(template_ref, base_dirs=base_dirs, library_root=library_root)
     W, H = max(2, int(width)), max(2, int(height))
-    r_scale = max(1, min(2, int(render_scale or 1)))
+    r_scale = max(1, min(2, int(render_scale or 2)))
     fps_i = max(1, int(round(float(fps or 30))))
     dur_ms = max(1.0, float(duration_ms or 1000.0))
     eff_aspect = _infer_aspect(W, H, aspect)
@@ -1079,7 +1079,7 @@ def render_web_overlay_frame(
     require_non_empty: bool = False,
     beat_map: dict[str, Any] | None = None,
     timeline_offset_ms: float = 0.0,
-    render_scale: int = 1,
+    render_scale: int = 2,
 ) -> tuple[Image.Image, dict[str, Any]]:
     """Render (or fetch from cache) a single deterministic RGBA frame for time `t_ms`."""
     fps_i = max(1, int(round(float(fps or 30))))
@@ -1156,6 +1156,7 @@ def probe_web_overlay_qa(
             frame_indices=[mid_idx],
             aspect=eff_aspect,
             require_non_empty=False,
+            render_scale=1,
         )
     except Exception as exc:
         return [{

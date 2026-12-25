@@ -47,9 +47,15 @@ def main():
 
     bpy.ops.wm.read_factory_settings(use_empty=True)
     sc = bpy.context.scene
-    sc.render.engine = "BLENDER_EEVEE"
-    sc.eevee.taa_render_samples = max(4, min(24, int(params.get("samples", 12))))
-    sc.eevee.use_raytracing = False
+    render_engine = str(job.get("render_engine") or "BLENDER_EEVEE")
+    sc.render.engine = render_engine
+    if render_engine == "BLENDER_WORKBENCH":
+        sc.display.shading.light = "STUDIO"
+        sc.display.shading.color_type = "MATERIAL"
+        sc.display.shading.show_backface_culling = True
+    else:
+        sc.eevee.taa_render_samples = max(4, min(24, int(params.get("samples", 12))))
+        sc.eevee.use_raytracing = False
     sc.render.resolution_x = W
     sc.render.resolution_y = H
     sc.render.resolution_percentage = 100

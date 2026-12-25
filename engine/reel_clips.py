@@ -12,11 +12,18 @@ from typing import Any
 from PIL import Image, ImageOps
 
 from engine.blueprints import ASPECT_DIMS, IMG_EXTS, scout_media_folder
-from engine.direction import resolve_shot_plan, validate_direction
+from engine.direction import (
+    MASTER_DIMENSIONS,
+    normalize_render_profile,
+    resolve_render_target,
+    resolve_shot_plan,
+    validate_direction,
+)
 from engine.layouts import compile_shot_layers
 from engine.neural_depth import estimate_depth_map
 from engine.preview import render_film_mp4
 from engine.studio_fabric import atomic_write_json, validate_fps
+from engine.subject_planes import extract_subject_planes_batch
 
 THEME_PRESETS: dict[str, dict[str, Any]] = {
     "miami_vice": {
@@ -296,12 +303,16 @@ def build_reel_clips(
     hw_accel: bool = True,
     gpu_accel: bool = True,
     workers: int | None = None,
+    render_profile: str | None = None,
 ) -> dict[str, Any]:
     """Create consistently themed 9:16 CelStudio scenes + handle-padded MP4 clips ready for CutStudio."""
+    eff_profile = normalize_render_profile(render_profile)
+    is_proxy = eff_profile == "proxy"
     fps_val = validate_fps(fps, default=30)
     if aspect not in ASPECT_DIMS:
         raise ValueError(f"Unknown aspect '{aspect}' (use 9:16, 4:5, 1:1, or 16:9)")
     W, H = ASPECT_DIMS[aspect]
+    eff_w, eff_h, eff_fps = resolve_render_target(aspect, fps_val, eff_profile, master_dims=(W, H))
     fid = _slug(film_id)
 
     pre_ms = max(0, int(handle_pre_ms))
@@ -425,8 +436,11 @@ def build_reel_clips(
         }
 
         fx: dict[str, Any] = {
+            "renderProfile": eff_profile,
             "filmGrade": copy.deepcopy(theme_cfg["filmGrade"]),
         }
+        if is_proxy:
+            fx["proxySkippedMl"] = True
         if theme_cfg.get("handheld"):
             hh = copy.deepcopy(theme_cfg["handheld"])
             hh["rotDeg"] = 0.0
@@ -436,7 +450,7 @@ def build_reel_clips(
         if theme_cfg.get("ambient"):
             fx["ambient"] = copy.deepcopy(theme_cfg["ambient"])
 
-        use_depth_for_clip = enable_neural_depth if spec.get("enable_depth") is None else bool(spec.get("enable_depth"))
+        use_depth_for_clip = False if is_proxy else (enable_neural_depth if spec.get("enable_depth") is None else bool(spec.get("enable_depth")))
         theme_dof_cfg = theme_cfg.get("depthDof")
         default_dof = True if theme_dof_cfg is None else bool(theme_dof_cfg.get("enabled", True))
         use_dof_for_clip = default_dof if spec.get("enable_depth_dof") is None else bool(spec.get("enable_depth_dof"))
@@ -489,6 +503,7 @@ def build_reel_clips(
             "camera": {"keyframes": [{"t": 0, "x": 0, "y": 0, "zoom": 1.0, "ease": "linear"}]},
             "layers": [base_layer],
             "comments": [],
+            "meta": {"render_profile": eff_profile, "proxy_skipped_ml": bool(is_proxy)},
         }
         atomic_write_json(sdir / "scene.json", scene_doc)
         scene_ids.append(sid)
@@ -524,6 +539,7 @@ def build_reel_clips(
                 workers=workers,
                 strip_audio=True,
                 fps=fps_val,
+                render_profile=eff_profile,
             )
             mp4_path = str(target_mp4.resolve())
 
@@ -532,9 +548,11 @@ def build_reel_clips(
             "scene_id": sid,
             "source_image": spec["source_image"],
             "mp4_path": mp4_path,
-            "fps": fps_val,
-            "width": W,
-            "height": H,
+            "fps": eff_fps,
+            "width": eff_w,
+            "height": eff_h,
+            "render_profile": eff_profile,
+            "proxy_skipped_ml": bool(is_proxy),
             "active_duration_ms": active_ms,
             "handle_pre_ms": pre_ms,
             "handle_post_ms": post_ms,
@@ -552,6 +570,7 @@ def build_reel_clips(
         "width": W,
         "height": H,
         "fps": fps_val,
+        "render_profile": eff_profile,
         "theme": theme_cfg,
         "clips": film_clips,
         "audio": {},
@@ -564,9 +583,11 @@ def build_reel_clips(
         "manifest_version": "1.0",
         "film_id": fid,
         "aspect": aspect,
-        "width": W,
-        "height": H,
-        "fps": fps_val,
+        "width": eff_w,
+        "height": eff_h,
+        "fps": eff_fps,
+        "render_profile": eff_profile,
+        "proxy_skipped_ml": bool(is_proxy),
         "theme": theme_cfg.get("name"),
         "handle_pre_ms": pre_ms,
         "handle_post_ms": post_ms,
@@ -580,9 +601,13 @@ def build_reel_clips(
         "ok": True,
         "filmId": fid,
         "aspect": aspect,
-        "width": W,
-        "height": H,
-        "fps": fps_val,
+        "width": eff_w,
+        "height": eff_h,
+        "fps": eff_fps,
+        "renderProfile": eff_profile,
+        "render_profile": eff_profile,
+        "proxySkippedMl": bool(is_proxy),
+        "proxy_skipped_ml": bool(is_proxy),
         "theme": theme_cfg.get("name"),
         "handlePreMs": pre_ms,
         "handlePostMs": post_ms,
@@ -608,13 +633,17 @@ def build_music_video_clips(
     hw_accel: bool = True,
     gpu_accel: bool = True,
     workers: int | None = None,
+    render_profile: str | None = None,
 ) -> dict[str, Any]:
     """Compile a MusicVideoDirection (direction.json) + beat_map into multi-layer graphic shots + handle-padded MP4s."""
     dir_doc = validate_direction(direction)
+    eff_profile = normalize_render_profile(render_profile or dir_doc.get("render_profile"))
+    is_proxy = eff_profile == "proxy"
     fid = _slug(dir_doc["film_id"])
     aspect = dir_doc["aspect"]
     fps_val = validate_fps(dir_doc["fps"], default=30)
-    W, H = ASPECT_DIMS[aspect]
+    W, H = MASTER_DIMENSIONS.get(aspect, ASPECT_DIMS[aspect])
+    eff_w, eff_h, eff_fps = resolve_render_target(aspect, fps_val, eff_profile, master_dims=(W, H))
     pre_ms = max(0, int(dir_doc.get("handle_pre_ms", 250)))
     post_ms = max(0, int(dir_doc.get("handle_post_ms", 500)))
     if pre_ms + post_ms < 500:
@@ -668,19 +697,20 @@ def build_music_video_clips(
 
     # Pre-warm all unique subject_planes in two isolated neural subprocess phases (BiRefNet -> LaMa)
     # so zero ONNX sessions remain alive before Chrome CDP / Metal / FFmpeg start.
-    plane_imgs: list[str] = []
-    for spec in shot_plan:
-        if not spec.get("needs_subject_planes"):
-            continue
-        href = spec.get("hero_ref")
-        imgs_s = ([hero_map[href]] + list(spec.get("images") or [])[1:]) if (href and href in hero_map) else list(spec.get("images") or [])
-        if imgs_s:
-            p0 = imgs_s[0] if os.path.isabs(imgs_s[0]) else os.path.join(root, imgs_s[0])
-            if os.path.isfile(p0) and os.path.abspath(p0) not in plane_imgs:
-                plane_imgs.append(os.path.abspath(p0))
-    if plane_imgs:
-        from engine.subject_planes import extract_subject_planes_batch
-        extract_subject_planes_batch(plane_imgs, root=root, mode="person", quality="high", enable_depth=False)
+    # Skipped entirely when render_profile == "proxy".
+    if not is_proxy:
+        plane_imgs: list[str] = []
+        for spec in shot_plan:
+            if not spec.get("needs_subject_planes"):
+                continue
+            href = spec.get("hero_ref")
+            imgs_s = ([hero_map[href]] + list(spec.get("images") or [])[1:]) if (href and href in hero_map) else list(spec.get("images") or [])
+            if imgs_s:
+                p0 = imgs_s[0] if os.path.isabs(imgs_s[0]) else os.path.join(root, imgs_s[0])
+                if os.path.isfile(p0) and os.path.abspath(p0) not in plane_imgs:
+                    plane_imgs.append(os.path.abspath(p0))
+        if plane_imgs:
+            extract_subject_planes_batch(plane_imgs, root=root, mode="person", quality="high", enable_depth=False)
 
     for spec in shot_plan:
         idx = int(spec["index"])
@@ -708,6 +738,7 @@ def build_music_video_clips(
             handle_pre_ms=pre_ms,
             handle_post_ms=post_ms,
             fps=fps_val,
+            render_profile=eff_profile,
         )
 
         scene_doc: dict[str, Any] = {
@@ -729,6 +760,7 @@ def build_music_video_clips(
             "camera": {"keyframes": [{"t": 0, "x": 0, "y": 0, "zoom": 1.0, "ease": "linear"}]},
             "layers": layers,
             "comments": [],
+            "meta": {"render_profile": eff_profile, "proxy_skipped_ml": bool(is_proxy)},
         }
         atomic_write_json(sdir / "scene.json", scene_doc)
         scene_ids.append(sid)
@@ -764,6 +796,7 @@ def build_music_video_clips(
                 workers=workers,
                 strip_audio=True,
                 fps=fps_val,
+                render_profile=eff_profile,
             )
             mp4_path = str(target_mp4.resolve())
 
@@ -774,9 +807,11 @@ def build_music_video_clips(
             "layout_type": spec_eff["layout"].get("type", "full"),
             "source_image": (spec_eff.get("images") or [None])[0],
             "mp4_path": mp4_path,
-            "fps": fps_val,
-            "width": W,
-            "height": H,
+            "fps": eff_fps,
+            "width": eff_w,
+            "height": eff_h,
+            "render_profile": eff_profile,
+            "proxy_skipped_ml": bool(is_proxy),
             "active_duration_ms": active_ms,
             "handle_pre_ms": pre_ms,
             "handle_post_ms": post_ms,
@@ -796,6 +831,7 @@ def build_music_video_clips(
         "width": W,
         "height": H,
         "fps": fps_val,
+        "render_profile": eff_profile,
         "directionPath": str(dir_out),
         "clips": film_clips,
         "audio": {},
@@ -809,9 +845,11 @@ def build_music_video_clips(
         "manifest_schema_revision": "1.1",
         "film_id": fid,
         "aspect": aspect,
-        "width": W,
-        "height": H,
-        "fps": fps_val,
+        "width": eff_w,
+        "height": eff_h,
+        "fps": eff_fps,
+        "render_profile": eff_profile,
+        "proxy_skipped_ml": bool(is_proxy),
         "direction_path": str(dir_out),
         "handle_pre_ms": pre_ms,
         "handle_post_ms": post_ms,
@@ -825,9 +863,13 @@ def build_music_video_clips(
         "ok": True,
         "filmId": fid,
         "aspect": aspect,
-        "width": W,
-        "height": H,
-        "fps": fps_val,
+        "width": eff_w,
+        "height": eff_h,
+        "fps": eff_fps,
+        "renderProfile": eff_profile,
+        "render_profile": eff_profile,
+        "proxySkippedMl": bool(is_proxy),
+        "proxy_skipped_ml": bool(is_proxy),
         "clipCount": len(manifest_clips),
         "sceneIds": scene_ids,
         "directionPath": str(dir_out),

@@ -10,11 +10,25 @@ import bisect
 import copy
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 DIRECTION_VERSION = "1.0"
 DIRECTION_VERSION_V2 = "2.0"
 SUPPORTED_DIRECTION_VERSIONS = {"1.0", "1.1", "2.0"}
+SUPPORTED_RENDER_PROFILES = {"proxy", "master"}
+PROXY_FPS = 15
+PROXY_DIMENSIONS: dict[str, tuple[int, int]] = {
+    "9:16": (540, 960),
+    "16:9": (960, 540),
+    "4:5": (540, 676),
+    "1:1": (540, 540),
+}
+MASTER_DIMENSIONS: dict[str, tuple[int, int]] = {
+    "9:16": (1080, 1920),
+    "16:9": (1920, 1080),
+    "4:5": (1080, 1350),
+    "1:1": (1080, 1080),
+}
 SUPPORTED_TARGET_LAYERS = {"all", "fg_only", "inpainted_bg_only"}
 SUPPORTED_LYRIC_MODES = {"kinetic_line", "word_pop", "karaoke_fill"}
 
@@ -88,6 +102,38 @@ SUPPORTED_BLENDER_TEMPLATES = {"cel_3d_typography", "style_atome_stage", "splat_
 SUPPORTED_BLENDER_Z_BANDS = {"under_subject", "over_subject", "hud", "full_clip"}
 
 SUPPORTED_HERO_PROVIDERS = {"auto", "local", "flow", "gemini"}
+
+
+def normalize_render_profile(val: Any) -> Literal["proxy", "master"]:
+    """Normalize optional render_profile ('proxy' | 'master', default 'master')."""
+    if val is None:
+        return "master"
+    s = str(val).strip().lower()
+    if not s:
+        return "master"
+    if s not in SUPPORTED_RENDER_PROFILES:
+        raise ValueError(f"Ukendt render_profile '{val}' (brug 'proxy' eller 'master').")
+    return s  # type: ignore[return-value]
+
+
+def resolve_render_target(
+    aspect: str,
+    master_fps: int | float,
+    render_profile: Any = None,
+    *,
+    master_dims: tuple[int, int] | None = None,
+) -> tuple[int, int, int]:
+    """Return effective (width, height, fps) for the requested render_profile without mutating authoring schema."""
+    prof = normalize_render_profile(render_profile)
+    asp = str(aspect or "9:16").strip()
+    if prof == "proxy":
+        pw, ph = PROXY_DIMENSIONS.get(asp, (540, 960))
+        return pw, ph, PROXY_FPS
+    if master_dims is not None:
+        mw, mh = int(master_dims[0]), int(master_dims[1])
+    else:
+        mw, mh = MASTER_DIMENSIONS.get(asp, (1080, 1920))
+    return mw, mh, max(1, int(round(float(master_fps or 30))))
 
 
 def _ensure_list_of_dicts(val: Any, field_name: str, errors: list[str]) -> list[dict[str, Any]]:
@@ -470,6 +516,12 @@ def validate_direction(direction_or_path: dict[str, Any] | str | Path) -> dict[s
     if fps not in (24, 25, 30):
         errors.append(f"Ugyldig fps={fps} (brug 24, 25 eller 30).")
 
+    try:
+        render_profile = normalize_render_profile(raw.get("render_profile"))
+    except ValueError as exc:
+        errors.append(str(exc))
+        render_profile = "master"
+
     max_hero = int(raw.get("max_hero_transforms", 6))
     if max_hero < 0 or max_hero > 32:
         errors.append("max_hero_transforms skal ligge i intervallet 0..32.")
@@ -617,6 +669,7 @@ def validate_direction(direction_or_path: dict[str, Any] | str | Path) -> dict[s
         "title": str(raw.get("title") or "").strip(),
         "aspect": aspect,
         "fps": fps,
+        "render_profile": render_profile,
         "handle_pre_ms": max(0, int(raw.get("handle_pre_ms", 250))),
         "handle_post_ms": max(0, int(raw.get("handle_post_ms", 500))),
         "max_hero_transforms": max_hero,
@@ -748,6 +801,7 @@ def resolve_shot_plan(
             "film_grade": film_grade,
             "beat_triggers": triggers,
             "typography": typography,
+            "web_overlays": copy.deepcopy(explicit.get("web_overlays") or []),
             "motion": copy.deepcopy(explicit.get("motion") or act.get("motion_defaults") or {}),
             "cut_fx": cut_fx,
             "interlude": copy.deepcopy(explicit.get("interlude")),

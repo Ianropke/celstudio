@@ -23,7 +23,7 @@ from PIL import Image, ImageDraw, ImageFilter, ImageOps
 
 from engine.audio_mix import build_film_audio_mix
 from engine.beat_fx import evaluate_beat_triggers
-from engine.direction import evaluate_beat_context
+from engine.direction import evaluate_beat_context, normalize_render_profile, resolve_render_target
 from engine.layouts import apply_shape_mask, draw_graphic_frame, draw_interlude_card, render_shape_mask
 from engine.materials import (
     apply_digital_glitch,
@@ -112,6 +112,11 @@ def _ease(t, kind):
 
 
 def eval_keyframes(kfs, t, defaults):
+    if kfs and any(isinstance(kf, dict) and "t" not in kf and ("tMs" in kf or "t_ms" in kf) for kf in kfs):
+        kfs = [
+            ({**kf, "t": kf.get("tMs", kf.get("t_ms", 0))} if isinstance(kf, dict) and "t" not in kf else kf)
+            for kf in kfs
+        ]
     return eval_keyframes_v8(kfs, t, defaults)
 
 
@@ -518,8 +523,9 @@ class SceneRenderer:
             return str(layer.get("style") or "").lower() == "nordic_editorial"
         return False
 
-    def render(self, t, out_w=None, use_camera=True, show_easter_eggs=True, gpu_accel=True, show_subtitles=True, hide_layer_ids=None, hide_roles=None, _apply_scene_echo=True):
+    def render(self, t, out_w=None, use_camera=True, show_easter_eggs=True, gpu_accel=True, show_subtitles=True, hide_layer_ids=None, hide_roles=None, _apply_scene_echo=True, *, out_h=None, render_profile="master", target_fps=None):
         sc = self.sc
+        eff_profile = normalize_render_profile(render_profile)
         fx_top = sc.get("fx") or {}
         echo_cfg = fx_top.get("frameEcho")
         if _apply_scene_echo and isinstance(echo_cfg, dict) and echo_cfg.get("enabled", True) is not False:
@@ -533,6 +539,7 @@ class SceneRenderer:
                 t, out_w=out_w, use_camera=use_camera, show_easter_eggs=show_easter_eggs,
                 gpu_accel=gpu_accel, show_subtitles=show_subtitles,
                 hide_layer_ids=hide_layer_ids, hide_roles=hide_roles, _apply_scene_echo=False,
+                out_h=out_h, render_profile=eff_profile, target_fps=target_fps,
             )
             # Reuse bounded ring buffer when stepping sequentially; otherwise sample prior timestamps deterministically
             hist_frames: list[Image.Image] = [base_cur]
@@ -557,6 +564,7 @@ class SceneRenderer:
                                 tk, out_w=out_w, use_camera=use_camera, show_easter_eggs=show_easter_eggs,
                                 gpu_accel=gpu_accel, show_subtitles=show_subtitles,
                                 hide_layer_ids=hide_layer_ids, hide_roles=hide_roles, _apply_scene_echo=False,
+                                out_h=out_h, render_profile=eff_profile, target_fps=target_fps,
                             )
                         )
             self._echo_ring.append((float(t), base_cur))
@@ -565,12 +573,12 @@ class SceneRenderer:
         W, H = int(sc.get("width", 1280)), int(sc.get("height", 720))
         out_w = out_w or W
         k = out_w / W
-        out_h = max(1, int(round(H * k)))
+        out_h_px = int(out_h) if out_h is not None else max(1, int(round(H * k)))
         style_mode = sc.get("styleMode", "spiderverse" if sc.get("aspect") == "9:16" else "classic")
         is_realism = style_mode == "realism"
 
         bg_rgba = (24, 24, 28, 255) if is_realism else ((255, 246, 229, 255) if style_mode == "spiderverse" else (13, 21, 34, 255))
-        canvas = Image.new("RGBA", (int(round(W * k)), out_h), bg_rgba)
+        canvas = Image.new("RGBA", (int(round(W * k)), out_h_px), bg_rgba)
 
         cam_cfg = sc.get("camera") or {}
         cam = eval_keyframes(
@@ -992,11 +1000,13 @@ class SceneRenderer:
                 cfg_l = layer.get("config") if isinstance(layer.get("config"), dict) else {}
                 tpl_ref = str(layer.get("template") or layer.get("templateRef") or layer.get("file") or cfg_l.get("template") or "builtin://editorial_callout")
                 props_l = layer.get("props") if isinstance(layer.get("props"), dict) else (cfg_l.get("props") if isinstance(cfg_l.get("props"), dict) else {})
-                fps_l = int(round(float(sc.get("fps") or 30)))
+                fps_l = int(round(float(target_fps or sc.get("fps") or 30)))
+                ov_w, ov_h = canvas.size
+                ov_rs = 1 if eff_profile == "proxy" else max(1, min(2, int(layer.get("renderScale", layer.get("render_scale", 2)) or 2)))
                 ov, _ = render_web_overlay_frame(
                     template_ref=tpl_ref,
-                    width=W,
-                    height=H,
+                    width=ov_w,
+                    height=ov_h,
                     fps=fps_l,
                     t_ms=t_local_ms,
                     duration_ms=ov_dur_ms,
@@ -1007,9 +1017,9 @@ class SceneRenderer:
                     require_non_empty=False,
                     beat_map=beat_map_ctx,
                     timeline_offset_ms=shot_beat_offset_ms + in_ms_l,
-                    render_scale=int(layer.get("renderScale", layer.get("render_scale", 1)) or 1),
+                    render_scale=ov_rs,
                 )
-                if abs(k - 1.0) > 0.01:
+                if ov.size != canvas.size:
                     ov = ov.resize(canvas.size, Image.Resampling.LANCZOS)
                 if opacity < 1.0:
                     ov.putalpha(ov.getchannel("A").point(lambda v: int(v * opacity)))
@@ -1132,9 +1142,10 @@ class SceneRenderer:
                         _paste_with_layer_mask(ready_sp, m, opacity, blend_mode)
             elif typ == "video":
                 fp = _resolve_asset_path(self.root, sc["id"], layer.get("file", ""))
-                vfps = int(layer.get("videoFps") or sc.get("fps") or 30)
-                tw = int(layer.get("targetW") or W)
-                th = int(layer.get("targetH") or H)
+                base_vfps = int(layer.get("videoFps") or sc.get("fps") or 30)
+                vfps = int(target_fps or base_vfps) if eff_profile == "proxy" else base_vfps
+                tw = canvas.size[0] if eff_profile == "proxy" else int(layer.get("targetW") or W)
+                th = canvas.size[1] if eff_profile == "proxy" else int(layer.get("targetH") or H)
                 vframes = self._video_frames(fp, fps=vfps, out_w=tw, out_h=th)
                 if vframes:
                     trim_ms = float(layer.get("trimStartMs") or 0.0)
@@ -1753,6 +1764,8 @@ def _render_frame_from_spans(
     show_easter_eggs: bool,
     gpu_accel: bool = True,
     show_subtitles: bool = True,
+    render_profile: str = "master",
+    target_fps: int | None = None,
 ) -> bytes:
     t_ms = (fidx * 1000.0) / fps
     cur_span = clip_spans[-1]
@@ -1780,13 +1793,13 @@ def _render_frame_from_spans(
             sample_t = max(0.0, local_ms - trans_ms)
             if sc_dur > 0:
                 sample_t = min(sc_dur, sample_t)
-            frame_rgb = cur_r.render(sample_t, out_w=W, use_camera=True, show_easter_eggs=show_easter_eggs, gpu_accel=gpu_accel, show_subtitles=show_subtitles)
+            frame_rgb = cur_r.render(sample_t, out_w=W, out_h=H, use_camera=True, show_easter_eggs=show_easter_eggs, gpu_accel=gpu_accel, show_subtitles=show_subtitles, render_profile=render_profile, target_fps=target_fps)
     elif trans != "cut" and trans_ms > 0 and local_ms < trans_ms:
         prev_cl = resolved_clips[idx - 1]
         prev_r = renderers[prev_cl["sceneId"]]
         prev_end_t = min(float(prev_cl["scene"].get("durationMs") or prev_cl["durationMs"]), float(prev_cl["durationMs"]))
-        img_a = prev_r.render(prev_end_t, out_w=W, use_camera=True, show_easter_eggs=show_easter_eggs, gpu_accel=gpu_accel, show_subtitles=show_subtitles)
-        img_b = cur_r.render(local_ms, out_w=W, use_camera=True, show_easter_eggs=show_easter_eggs, gpu_accel=gpu_accel, show_subtitles=show_subtitles)
+        img_a = prev_r.render(prev_end_t, out_w=W, out_h=H, use_camera=True, show_easter_eggs=show_easter_eggs, gpu_accel=gpu_accel, show_subtitles=show_subtitles, render_profile=render_profile, target_fps=target_fps)
+        img_b = cur_r.render(local_ms, out_w=W, out_h=H, use_camera=True, show_easter_eggs=show_easter_eggs, gpu_accel=gpu_accel, show_subtitles=show_subtitles, render_profile=render_profile, target_fps=target_fps)
         z_anchor = cl.get("zoom_anchor_xy") if cl.get("zoom_anchor_xy") is not None else cl.get("zoomAnchorXy")
         z_anchor_in = cl.get("zoom_anchor_in_xy") if cl.get("zoom_anchor_in_xy") is not None else cl.get("zoomAnchorInXy")
         frame_rgb = render_transition_frame(
@@ -1797,7 +1810,7 @@ def _render_frame_from_spans(
     else:
         sc_dur = float(cur_r.sc.get("durationMs") or cl["durationMs"])
         sample_t = min(sc_dur, local_ms) if sc_dur > 0 else local_ms
-        frame_rgb = cur_r.render(sample_t, out_w=W, use_camera=True, show_easter_eggs=show_easter_eggs, gpu_accel=gpu_accel, show_subtitles=show_subtitles)
+        frame_rgb = cur_r.render(sample_t, out_w=W, out_h=H, use_camera=True, show_easter_eggs=show_easter_eggs, gpu_accel=gpu_accel, show_subtitles=show_subtitles, render_profile=render_profile, target_fps=target_fps)
 
     if frame_rgb.size != (W, H):
         frame_rgb = frame_rgb.resize((W, H), Image.Resampling.BILINEAR)
@@ -1808,7 +1821,11 @@ _WORKER_RENDERERS: dict[tuple[str, str], SceneRenderer] = {}
 
 
 def _render_film_chunk_worker(task: tuple) -> list[bytes]:
-    root, resolved_clips, clip_spans, bridge_cache, indices, W, H, fps, show_easter_eggs, gpu_accel, show_subtitles = task
+    if len(task) >= 13:
+        root, resolved_clips, clip_spans, bridge_cache, indices, W, H, fps, show_easter_eggs, gpu_accel, show_subtitles, render_profile, target_fps = task[:13]
+    else:
+        root, resolved_clips, clip_spans, bridge_cache, indices, W, H, fps, show_easter_eggs, gpu_accel, show_subtitles = task[:11]
+        render_profile, target_fps = "master", fps
     if not indices:
         return []
     # Keep worker cache bounded cleanly across chunks so _style_cache/_img_cache stay warm without bloating RAM
@@ -1848,7 +1865,7 @@ def _render_film_chunk_worker(task: tuple) -> list[bytes]:
             local_renderers[sid] = r
 
     return [
-        _render_frame_from_spans(local_renderers, resolved_clips, clip_spans, bridge_cache, root, fidx, W, H, fps, show_easter_eggs, gpu_accel=gpu_accel, show_subtitles=show_subtitles)
+        _render_frame_from_spans(local_renderers, resolved_clips, clip_spans, bridge_cache, root, fidx, W, H, fps, show_easter_eggs, gpu_accel=gpu_accel, show_subtitles=show_subtitles, render_profile=render_profile, target_fps=target_fps)
         for fidx in indices
     ]
 
@@ -1886,9 +1903,11 @@ def render_film_mp4(
     silent_tail_ms: int | None = None,
     strip_audio: bool = False,
     fps: int | None = None,
+    render_profile: str | None = None,
 ) -> dict:
-    """Deterministic 24/25/30 fps frame-by-frame render directly into FFmpeg H.264 MP4."""
+    """Deterministic 24/25/30 fps (or 15 fps proxy) frame-by-frame render directly into FFmpeg H.264 MP4."""
     film = dict(film)
+    eff_profile = normalize_render_profile(render_profile or film.get("render_profile"))
     aud_eff = dict(film.get("audio") or {})
     if mute_music_on_export is not None:
         aud_eff["muteOnExport"] = bool(mute_music_on_export)
@@ -1901,15 +1920,31 @@ def render_film_mp4(
         aud_eff["silentTailMs"] = max(0, int(silent_tail_ms))
     film["audio"] = aud_eff
 
-    W = int(film.get("width") or 1080)
-    H = int(film.get("height") or 1920)
+    inline_scenes = [s for s in (film.get("scenes") or []) if isinstance(s, dict)]
+    inline_by_id = {str(s.get("id") or f"sc_{i}"): s for i, s in enumerate(inline_scenes)}
+    first_sc = inline_scenes[0] if inline_scenes else {}
+
+    auth_w = int(film.get("width") or first_sc.get("width") or 1080)
+    auth_h = int(film.get("height") or first_sc.get("height") or 1920)
     if fps is not None:
         fps_val = validate_fps(fps)
     else:
-        fps_val = int(film.get("fps") or 30)
-    fps = fps_val
+        fps_val = int(film.get("fps") or first_sc.get("fps") or 30)
+    eff_aspect = str(film.get("aspect") or first_sc.get("aspect") or ("9:16" if auth_h > auth_w else ("1:1" if auth_w == auth_h else "16:9")))
+    W, H, fps = resolve_render_target(eff_aspect, fps_val, eff_profile, master_dims=(auth_w, auth_h))
 
     clips = list(film.get("clips") or [])
+    if not clips and inline_scenes:
+        clips = [
+            {
+                "id": f"c_{i + 1:02d}",
+                "sceneId": str(s.get("id") or f"sc_{i}"),
+                "durationMs": s.get("durationMs"),
+                "transition": s.get("transition", "cut"),
+                "transitionMs": s.get("transitionMs", 0),
+            }
+            for i, s in enumerate(inline_scenes)
+        ]
     if scene_id:
         match = [c for c in clips if c.get("sceneId") == scene_id]
         if match:
@@ -1924,10 +1959,13 @@ def render_film_mp4(
     resolved_clips = []
     for cl in clips:
         sid = cl.get("sceneId")
-        sp = os.path.join(root, "scenes", sid, "scene.json")
-        if not os.path.exists(sp):
-            raise FileNotFoundError(f"Scene not found: {sid}")
-        sc = json.load(open(sp, encoding="utf-8"))
+        if sid in inline_by_id:
+            sc = inline_by_id[sid]
+        else:
+            sp = os.path.join(root, "scenes", sid, "scene.json")
+            if not os.path.exists(sp):
+                raise FileNotFoundError(f"Scene not found: {sid}")
+            sc = json.load(open(sp, encoding="utf-8"))
         if sid not in renderers:
             renderers[sid] = SceneRenderer(root, sc)
         dur_ms = int(cl.get("durationMs") or resolve_scene_take(sc).get("durationMs") or 5000)
@@ -1950,9 +1988,8 @@ def render_film_mp4(
             continue
         seen_sc_ids.add(sid_w)
         sc_dur_ms = float(resolve_scene_take(sc_w).get("durationMs") or cl["durationMs"] or 5000.0)
-        sc_w_px = int(sc_w.get("width") or W)
-        sc_h_px = int(sc_w.get("height") or H)
-        sc_fps = int(round(float(sc_w.get("fps") or fps)))
+        beat_map_w = sc_w.get("beatContextMap")
+        shot_beat_off_w = float(sc_w.get("beatStartMs") or 0.0) - float(sc_w.get("handlePreMs") or 0.0)
         for lyr in sc_w.get("layers") or []:
             if lyr.get("visible") is False:
                 continue
@@ -1965,18 +2002,21 @@ def render_film_mp4(
             in_ms_l = float(lyr.get("inMs") or 0.0)
             out_ms_l = float(lyr["outMs"]) if lyr.get("outMs") is not None else sc_dur_ms
             ov_dur_ms = max(1.0, out_ms_l - in_ms_l)
+            ov_rs_w = 1 if eff_profile == "proxy" else max(1, min(2, int(lyr.get("renderScale", lyr.get("render_scale", 2)) or 2)))
             render_web_overlay_sequence(
                 template_ref=tpl_ref,
-                width=sc_w_px,
-                height=sc_h_px,
-                fps=sc_fps,
+                width=W,
+                height=H,
+                fps=fps,
                 duration_ms=ov_dur_ms,
                 props=props_l,
                 cache_dir=os.path.join(root, ".overlay_cache"),
                 base_dirs=[os.path.join(root, "scenes", sid_w), root],
-                aspect=str(sc_w.get("aspect") or ""),
+                aspect=str(sc_w.get("aspect") or eff_aspect),
                 require_non_empty=bool(lyr.get("requireNonEmpty", True)),
-                render_scale=int(lyr.get("renderScale", lyr.get("render_scale", 1)) or 1),
+                beat_map=beat_map_w,
+                timeline_offset_ms=shot_beat_off_w + in_ms_l,
+                render_scale=ov_rs_w,
             )
 
     # Multi-track audio mixdown (music + film/scene SFX + J/L-cut scene stems)
@@ -2011,7 +2051,16 @@ def render_film_mp4(
         ]
 
     use_vt = bool(hw_accel and _has_videotoolbox())
-    if use_vt:
+    if eff_profile == "proxy":
+        encoder_name = "libx264"
+        cmd += [
+            "-vf", "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "28",
+            "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
+            "-pix_fmt", "yuv420p", "-movflags", "+faststart", out_mp4_path,
+        ]
+    elif use_vt:
+        encoder_name = "h264_videotoolbox"
         cmd += [
             "-vf", "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
             "-c:v", "h264_videotoolbox", "-b:v", "10M", "-maxrate", "16M", "-allow_sw", "1",
@@ -2019,6 +2068,7 @@ def render_film_mp4(
             "-pix_fmt", "yuv420p", "-movflags", "+faststart", out_mp4_path,
         ]
     else:
+        encoder_name = "libx264"
         cmd += [
             "-vf", "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
             "-c:v", "libx264", "-preset", "fast", "-crf", "20",
@@ -2043,7 +2093,11 @@ def render_film_mp4(
             for l in cur_r.sc.get("layers") or []:
                 if l.get("type") == "video" and l.get("file"):
                     fp = _resolve_asset_path(root, cl["sceneId"], l["file"])
-                    cur_r._video_frames(fp, fps=int(l.get("videoFps") or cur_r.sc.get("fps") or 30), out_w=int(l.get("targetW") or W), out_h=int(l.get("targetH") or H))
+                    base_vfps = int(l.get("videoFps") or cur_r.sc.get("fps") or 30)
+                    vfps_w = int(fps) if eff_profile == "proxy" else base_vfps
+                    tw_w = W if eff_profile == "proxy" else int(l.get("targetW") or W)
+                    th_w = H if eff_profile == "proxy" else int(l.get("targetH") or H)
+                    cur_r._video_frames(fp, fps=vfps_w, out_w=tw_w, out_h=th_w)
             clip_spans.append((idx, acc, acc + cl["durationMs"], cl))
             acc += cl["durationMs"]
 
@@ -2065,7 +2119,7 @@ def render_film_mp4(
                     chunk_size = min(30, max(16, math.ceil(total_frames / (int(n_workers) * 2))))
                     chunks = [list(range(i, min(total_frames, i + chunk_size))) for i in range(0, total_frames, chunk_size)]
                     tasks = [
-                        (root, resolved_clips, clip_spans, bridge_cache, ch, W, H, fps, show_easter_eggs, gpu_accel, show_subtitles)
+                        (root, resolved_clips, clip_spans, bridge_cache, ch, W, H, fps, show_easter_eggs, gpu_accel, show_subtitles, eff_profile, fps)
                         for ch in chunks
                     ]
                     with concurrent.futures.ProcessPoolExecutor(max_workers=int(n_workers), mp_context=mp_ctx) as pool:
@@ -2078,7 +2132,7 @@ def render_film_mp4(
         if not use_parallel:
             for fidx in range(total_frames):
                 raw_bytes = _render_frame_from_spans(
-                    renderers, resolved_clips, clip_spans, bridge_cache, root, fidx, W, H, fps, show_easter_eggs, gpu_accel=gpu_accel, show_subtitles=show_subtitles
+                    renderers, resolved_clips, clip_spans, bridge_cache, root, fidx, W, H, fps, show_easter_eggs, gpu_accel=gpu_accel, show_subtitles=show_subtitles, render_profile=eff_profile, target_fps=fps
                 )
                 proc.stdin.write(raw_bytes)
 
@@ -2098,7 +2152,8 @@ def render_film_mp4(
     return {
         "ok": True,
         "path": out_mp4_path,
-        "encoder": "h264_videotoolbox" if use_vt else "libx264",
+        "renderProfile": eff_profile,
+        "encoder": encoder_name,
         "gpuAccel": bool(gpu_accel and m_info.get("metal")),
         "metalDevice": m_info.get("device") if (gpu_accel and m_info.get("metal")) else None,
         "width": W,

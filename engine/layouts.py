@@ -18,6 +18,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 from engine.beat_fx import extract_shot_events_ms
+from engine.direction import normalize_render_profile
 from engine.motion import eval_ease
 from engine.subject_planes import extract_subject_planes
 
@@ -652,7 +653,10 @@ def _make_typography_layers(
     H: int,
     total_ms: int,
     stepped_fps: float | None = None,
+    *,
+    render_profile: str = "master",
 ) -> list[dict[str, Any]]:
+    eff_profile = normalize_render_profile(render_profile)
     out: list[dict[str, Any]] = []
     for i, tspec in enumerate(typography_specs):
         zb = str(tspec.get("z_band") or "over_subject").strip().lower()
@@ -660,6 +664,7 @@ def _make_typography_layers(
             continue
         in_ms = int(tspec.get("in_ms", 0))
         out_ms = int(tspec.get("out_ms", total_ms))
+        rs_val = 1 if eff_profile == "proxy" else max(1, min(2, int(tspec.get("render_scale", tspec.get("renderScale", 2)) or 2)))
         if tspec.get("template"):
             out.append({
                 "id": f"typo_{z_band}_{i:02d}",
@@ -672,7 +677,7 @@ def _make_typography_layers(
                 "inMs": in_ms,
                 "outMs": out_ms,
                 "steppedFps": tspec.get("stepped_fps", stepped_fps),
-                "renderScale": int(tspec.get("render_scale", tspec.get("renderScale", 1)) or 1),
+                "renderScale": rs_val,
                 "visible": True,
             })
         else:
@@ -694,7 +699,7 @@ def _make_typography_layers(
                 "inMs": in_ms,
                 "outMs": out_ms,
                 "steppedFps": tspec.get("stepped_fps", stepped_fps),
-                "renderScale": int(tspec.get("render_scale", tspec.get("renderScale", 1)) or 1),
+                "renderScale": rs_val,
                 "visible": True,
             })
     return out
@@ -806,8 +811,11 @@ def compile_shot_layers(
     handle_pre_ms: int = 250,
     handle_post_ms: int = 500,
     fps: int = 30,
+    render_profile: str = "master",
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Compile a resolved shot spec into CelStudio layers + scene fx dict."""
+    eff_profile = normalize_render_profile(render_profile)
+    is_proxy = eff_profile == "proxy"
     assets_dir.mkdir(parents=True, exist_ok=True)
     idx = int(shot_spec.get("index", 0))
     tier = str(shot_spec.get("energy_tier") or "rising")
@@ -849,7 +857,9 @@ def compile_shot_layers(
         handle_post_ms=handle_post_ms,
     )
 
-    fx: dict[str, Any] = {}
+    fx: dict[str, Any] = {"renderProfile": eff_profile}
+    if is_proxy:
+        fx["proxySkippedMl"] = True
     if shot_spec.get("film_grade"):
         fx["filmGrade"] = copy.deepcopy(shot_spec["film_grade"])
     if glob_mats:
@@ -899,17 +909,39 @@ def compile_shot_layers(
             "inMs": 0,
             "outMs": total_ms,
             "steppedFps": stepped_fps,
+            "renderScale": 1 if is_proxy else 2,
             "visible": True,
         })
-        layers.extend(_make_typography_layers(typography, "over_subject", W, H, total_ms, stepped_fps))
-        layers.extend(_make_typography_layers(typography, "hud", W, H, total_ms, stepped_fps))
+        layers.extend(_make_typography_layers(typography, "over_subject", W, H, total_ms, stepped_fps, render_profile=eff_profile))
+        layers.extend(_make_typography_layers(typography, "hud", W, H, total_ms, stepped_fps, render_profile=eff_profile))
+        for oi, wov in enumerate(shot_spec.get("web_overlays") or []):
+            if not isinstance(wov, dict) or not wov.get("template"):
+                continue
+            zb = str(wov.get("z_band") or "hud").strip().lower()
+            rs_ov = 1 if eff_profile == "proxy" else max(1, min(2, int(wov.get("render_scale", wov.get("renderScale", 2)) or 2)))
+            layers.append({
+                "id": str(wov.get("id") or f"shot_webov_{oi:02d}"),
+                "type": "webOverlay",
+                "template": str(wov["template"]),
+                "props": copy.deepcopy(wov.get("props") or {}),
+                "opacity": float(wov.get("opacity", 1.0)),
+                "zBand": zb,
+                "postGrade": bool(wov.get("post_grade", True)),
+                "inMs": int(wov.get("in_ms", 0)),
+                "outMs": int(wov.get("out_ms", total_ms)),
+                "steppedFps": wov.get("stepped_fps", stepped_fps),
+                "renderScale": rs_ov,
+                "requireNonEmpty": bool(wov.get("require_non_empty", True)),
+                "visible": True,
+            })
         return layers, fx
 
-    if not abs_images:
+    src_type = str(shot_spec.get("source_type") or "photo").strip().lower()
+    if not abs_images and src_type not in ("video", "blender_3d"):
         raise ValueError(f"Shot {idx} mangler gyldige billeder til layout '{ltype}'.")
 
     # Helper to copy or extract planes for primary image
-    use_planes = bool(shot_spec.get("needs_subject_planes"))
+    use_planes = bool(shot_spec.get("needs_subject_planes")) and (not is_proxy) and bool(abs_images)
     primary_planes: dict[str, Any] | None = None
     if use_planes:
         primary_planes = extract_subject_planes(
@@ -927,7 +959,7 @@ def compile_shot_layers(
                     rgba_specs, assets_dir, root, W, H, total_ms, stepped_fps, z_band_filter="under_subject"
                 )
             )
-        layers.extend(_make_typography_layers(typography, "under_subject", W, H, total_ms, stepped_fps))
+        layers.extend(_make_typography_layers(typography, "under_subject", W, H, total_ms, stepped_fps, render_profile=eff_profile))
 
     def _add_over_typo():
         rgba_specs = list(shot_spec.get("rgba_cutouts") or layout.get("rgba_cutouts") or [])
@@ -937,12 +969,37 @@ def compile_shot_layers(
                     rgba_specs, assets_dir, root, W, H, total_ms, stepped_fps, z_band_filter="over_subject"
                 )
             )
-        layers.extend(_make_typography_layers(typography, "over_subject", W, H, total_ms, stepped_fps))
-        layers.extend(_make_typography_layers(typography, "hud", W, H, total_ms, stepped_fps))
+        layers.extend(_make_typography_layers(typography, "over_subject", W, H, total_ms, stepped_fps, render_profile=eff_profile))
+        layers.extend(_make_typography_layers(typography, "hud", W, H, total_ms, stepped_fps, render_profile=eff_profile))
+        for oi, wov in enumerate(shot_spec.get("web_overlays") or []):
+            if not isinstance(wov, dict) or not wov.get("template"):
+                continue
+            zb = str(wov.get("z_band") or "hud").strip().lower()
+            rs_ov = 1 if eff_profile == "proxy" else max(1, min(2, int(wov.get("render_scale", wov.get("renderScale", 2)) or 2)))
+            layers.append({
+                "id": str(wov.get("id") or f"shot_webov_{oi:02d}"),
+                "type": "webOverlay",
+                "template": str(wov["template"]),
+                "props": copy.deepcopy(wov.get("props") or {}),
+                "opacity": float(wov.get("opacity", 1.0)),
+                "zBand": zb,
+                "postGrade": bool(wov.get("post_grade", True)),
+                "inMs": int(wov.get("in_ms", 0)),
+                "outMs": int(wov.get("out_ms", total_ms)),
+                "steppedFps": wov.get("stepped_fps", stepped_fps),
+                "renderScale": rs_ov,
+                "requireNonEmpty": bool(wov.get("require_non_empty", True)),
+                "visible": True,
+            })
+
+    if not abs_images and src_type in ("video", "blender_3d"):
+        _add_under_typo()
+        _add_over_typo()
+        return layers, fx
 
     # --- Case 2: Cutout World (Cardi B maximalist pop / surreal color worlds) ---
     if ltype == "cutout_world":
-        if primary_planes is None:
+        if not is_proxy and primary_planes is None:
             primary_planes = extract_subject_planes(abs_images[0], root=root, mode="person", enable_depth=False)
         layers.append({
             "id": "world_bg",
@@ -959,23 +1016,43 @@ def compile_shot_layers(
             "visible": True,
         })
         _add_under_typo()
-        fg_file = _copy_upright_asset(primary_planes["fgCutoutPath"], assets_dir / "fg_cutout.png")
-        fg_layer: dict[str, Any] = {
-            "id": "subject_fg",
-            "type": "image",
-            "file": fg_file,
-            "fit": "cover",
-            "parallax": 1.12,
-            "materials": copy.deepcopy(fg_mats),
-            "materialTarget": "fg",
-            "materialMorph": copy.deepcopy(morph_cfg) if morph_cfg else None,
-            "steppedFps": layout.get("fg_stepped_fps", stepped_fps),
-            "inMs": 0,
-            "outMs": total_ms,
-            "visible": True,
-            "opacity": 1.0,
-            "keyframes": _linear_motion_kfs(W / 2.0, H / 2.0, total_ms, tier, idx, motion_cfg, min_scale=1.04),
-        }
+        if is_proxy or primary_planes is None:
+            fg_file = _copy_upright_asset(abs_images[0], assets_dir / "fg_proxy_plate.png")
+            fg_layer: dict[str, Any] = {
+                "id": "subject_fg",
+                "type": "image",
+                "file": fg_file,
+                "fit": "contain",
+                "fitSize": [int(round(W * 0.72)), int(round(H * 0.64))],
+                "parallax": 1.12,
+                "materials": copy.deepcopy(fg_mats),
+                "materialTarget": "fg",
+                "materialMorph": copy.deepcopy(morph_cfg) if morph_cfg else None,
+                "steppedFps": layout.get("fg_stepped_fps", stepped_fps),
+                "inMs": 0,
+                "outMs": total_ms,
+                "visible": True,
+                "opacity": 1.0,
+                "keyframes": _linear_motion_kfs(W / 2.0, H / 2.0, total_ms, tier, idx, motion_cfg, min_scale=1.0),
+            }
+        else:
+            fg_file = _copy_upright_asset(primary_planes["fgCutoutPath"], assets_dir / "fg_cutout.png")
+            fg_layer = {
+                "id": "subject_fg",
+                "type": "image",
+                "file": fg_file,
+                "fit": "cover",
+                "parallax": 1.12,
+                "materials": copy.deepcopy(fg_mats),
+                "materialTarget": "fg",
+                "materialMorph": copy.deepcopy(morph_cfg) if morph_cfg else None,
+                "steppedFps": layout.get("fg_stepped_fps", stepped_fps),
+                "inMs": 0,
+                "outMs": total_ms,
+                "visible": True,
+                "opacity": 1.0,
+                "keyframes": _linear_motion_kfs(W / 2.0, H / 2.0, total_ms, tier, idx, motion_cfg, min_scale=1.04),
+            }
         layers.append(fg_layer)
         _add_over_typo()
         return layers, fx

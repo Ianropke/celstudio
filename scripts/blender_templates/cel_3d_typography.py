@@ -44,6 +44,7 @@ def _load_local_font(font_name: str, fonts_dir: str):
 
 def _make_cel_material(name: str, base_rgb, shadow_rgb):
     mat = bpy.data.materials.new(name=name)
+    mat.diffuse_color = (*base_rgb, 1.0)
     mat.use_nodes = True
     nt = mat.node_tree
     nt.nodes.clear()
@@ -68,6 +69,7 @@ def _make_cel_material(name: str, base_rgb, shadow_rgb):
 
 def _make_outline_material(name: str, outline_rgb):
     mat = bpy.data.materials.new(name=name)
+    mat.diffuse_color = (*outline_rgb, 1.0)
     mat.use_nodes = True
     mat.use_backface_culling = True
     nt = mat.node_tree
@@ -132,9 +134,15 @@ def main():
 
     bpy.ops.wm.read_factory_settings(use_empty=True)
     sc = bpy.context.scene
-    sc.render.engine = "BLENDER_EEVEE"
-    sc.eevee.taa_render_samples = max(4, min(32, int(params.get("samples", 12))))
-    sc.eevee.use_raytracing = False
+    render_engine = str(job.get("render_engine") or "BLENDER_EEVEE")
+    sc.render.engine = render_engine
+    if render_engine == "BLENDER_WORKBENCH":
+        sc.display.shading.light = "STUDIO"
+        sc.display.shading.color_type = "MATERIAL"
+        sc.display.shading.show_backface_culling = True
+    else:
+        sc.eevee.taa_render_samples = max(4, min(32, int(params.get("samples", 12))))
+        sc.eevee.use_raytracing = False
     sc.render.resolution_x = W
     sc.render.resolution_y = H
     sc.render.resolution_percentage = 100
