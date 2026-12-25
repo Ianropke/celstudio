@@ -37,6 +37,7 @@ from engine.compositor import (
     SPLIT_TONE_PRESETS,
     apply_depth_of_field,
     apply_global_film_grade,
+    apply_visual_glue,
     compute_handheld_drift,
     draw_contact_shadow,
     render_ambient_particles,
@@ -393,6 +394,50 @@ def _extract_video_frames(root: str, path: str, fps: int = 24, out_w: int = 1080
     ]
 
 
+def _extract_rgba_video_frames(root: str, path: str, fps: int = 24, out_w: int = 1080, out_h: int = 1920) -> list[str]:
+    """Extract and cache RGBA PNG frames (preserving alpha, e.g. ProRes 4444) in .video_cache."""
+    if not path or not os.path.exists(path):
+        return []
+    fps = max(1, int(fps))
+    out_w = max(2, int(out_w))
+    out_h = max(2, int(out_h))
+    st = os.stat(path)
+    sig = hashlib.sha1(f"rgba:{path}:{st.st_size}:{int(st.st_mtime)}:{fps}:{out_w}x{out_h}".encode()).hexdigest()[:12]
+    vcache_root = os.path.join(root, ".video_cache")
+    cache_dir = os.path.join(vcache_root, f"{sig}_rgba_{out_w}x{out_h}_{fps}")
+    done_flag = os.path.join(cache_dir, ".done")
+    if not os.path.exists(done_flag):
+        os.makedirs(cache_dir, exist_ok=True)
+        for fn in os.listdir(cache_dir):
+            if fn.endswith(".png"):
+                try:
+                    os.remove(os.path.join(cache_dir, fn))
+                except OSError:
+                    pass
+        vf = (
+            f"fps={fps},scale={out_w}:{out_h}:force_original_aspect_ratio=decrease,"
+            f"pad={out_w}:{out_h}:(ow-iw)/2:(oh-ih)/2:color=0x00000000,format=rgba"
+        )
+        cmd = [
+            "ffmpeg", "-y", "-v", "error", "-i", path,
+            "-vf", vf, "-pix_fmt", "rgba", os.path.join(cache_dir, "frame_%05d.png"),
+        ]
+        subprocess.run(cmd, check=True)
+        open(done_flag, "w").write("ok")
+    else:
+        try:
+            os.utime(done_flag, None)
+        except OSError:
+            pass
+    max_mb = max(64, int(os.environ.get("CELSTUDIO_VIDEO_CACHE_MAX_MB", "2048")))
+    evict_lru_dir_cache(vcache_root, max_mb * 1024 * 1024)
+    return [
+        os.path.join(cache_dir, fn)
+        for fn in sorted(os.listdir(cache_dir))
+        if fn.startswith("frame_") and fn.endswith(".png")
+    ]
+
+
 # ---------- Scene renderer ----------
 class SceneRenderer:
     def __init__(self, root, scene):
@@ -474,6 +519,32 @@ class SceneRenderer:
         if key not in self._video_cache:
             self._video_cache[key] = _extract_video_frames(self.root, path, fps=fps, out_w=out_w, out_h=out_h)
         return self._video_cache[key]
+
+    def _rgba_sequence_frames(self, path_or_dir: str, fps: int = 24, out_w: int = 1080, out_h: int = 1920) -> list[str]:
+        if not path_or_dir:
+            return []
+        key = ("rgba", path_or_dir, max(1, int(fps)), max(2, int(out_w)), max(2, int(out_h)))
+        if key in self._video_cache:
+            return self._video_cache[key]
+        frames: list[str] = []
+        if os.path.isdir(path_or_dir):
+            frames = [
+                os.path.join(path_or_dir, fn)
+                for fn in sorted(os.listdir(path_or_dir))
+                if fn.lower().endswith((".png", ".webp")) and not fn.startswith(".")
+            ]
+        elif "%" in path_or_dir:
+            import glob as _glob
+            pat = os.path.join(os.path.dirname(path_or_dir), "*.png")
+            frames = sorted(_glob.glob(pat))
+        elif os.path.isfile(path_or_dir):
+            ext = os.path.splitext(path_or_dir)[1].lower()
+            if ext in (".png", ".webp", ".jpg", ".jpeg"):
+                frames = [path_or_dir]
+            else:
+                frames = _extract_rgba_video_frames(self.root, path_or_dir, fps=fps, out_w=out_w, out_h=out_h)
+        self._video_cache[key] = frames
+        return frames
 
     def _action(self, char_id, action_id, use_rife=True):
         key = (char_id, action_id, bool(use_rife))
@@ -693,8 +764,16 @@ class SceneRenderer:
                 )
                 speed_lines_drawn = True
 
+            vg_cfg = fx.get("visualGlue") or sc.get("visual_glue")
+            vg_fps = float(vg_cfg["target_fps"]) if (isinstance(vg_cfg, dict) and vg_cfg.get("target_fps")) else None
+            eff_sc_fps = float(target_fps or sc.get("fps") or 30.0)
             stepped = layer.get("steppedFps")
-            t_layer = quantize_stepped_time(t, stepped) if (stepped and not is_realism) else float(t)
+            if stepped and not is_realism:
+                t_layer = quantize_stepped_time(t, stepped)
+            elif vg_fps and vg_fps > 0.0 and vg_fps < eff_sc_fps - 0.1 and not self._is_post_grade_layer(layer):
+                t_layer = quantize_stepped_time(t, vg_fps)
+            else:
+                t_layer = float(t)
 
             p = float(layer.get("parallax", 1.0))
             tr = _layer_world(layer, t_layer, sc)
@@ -1149,6 +1228,7 @@ class SceneRenderer:
                 vframes = self._video_frames(fp, fps=vfps, out_w=tw, out_h=th)
                 if vframes:
                     trim_ms = float(layer.get("trimStartMs") or 0.0)
+                    trim_end_ms = float(layer["trimEndMs"]) if layer.get("trimEndMs") is not None else None
                     rate = float(layer.get("playbackRate") or 1.0)
                     vloop = bool(layer.get("loop", True))
                     in_off = float(layer.get("inMs") or 0.0)
@@ -1165,6 +1245,9 @@ class SceneRenderer:
                             v_local = (v_raw_ms - hold_ms + trim_ms) * rate
                     else:
                         v_local = (v_raw_ms + trim_ms) * rate
+                    if trim_end_ms is not None and trim_end_ms > trim_ms:
+                        span_ms = trim_end_ms - trim_ms
+                        v_local = (trim_ms + ((v_local - trim_ms) % span_ms)) if vloop else min(trim_end_ms, v_local)
                     f_idx = int(round(v_local / 1000.0 * vfps))
                     f_idx = (f_idx % len(vframes)) if vloop else min(f_idx, len(vframes) - 1)
                     with Image.open(vframes[f_idx]) as vf_im:
@@ -1172,7 +1255,30 @@ class SceneRenderer:
                     if (not is_realism) and (layer.get("photoFilter") == "spiderverse"):
                         im = apply_spiderverse_grade(im, halftone=0.20, grain=0.04, warm_boost=1.08)
                     ff_src = vframes[f_idx] if layer.get("freezeFrame") else None
-                    _paste(canvas, _apply_photo_fusion_fx(im, src_path=ff_src), m, opacity, pivot=pivot, occlusion_mask=occ_mask, blend_mode=blend_mode)
+                    m_vid = m
+                    if im.size != (W, H) and abs(im.size[0] / max(1, im.size[1]) - W / max(1, H)) < 0.05:
+                        m_vid = _mul(m, _scale(W / float(im.size[0]), H / float(im.size[1])))
+                    _paste(canvas, _apply_photo_fusion_fx(im, src_path=ff_src), m_vid, opacity, pivot=pivot, occlusion_mask=occ_mask, blend_mode=blend_mode)
+            elif typ == "rgbaSequence":
+                raw_ref = str(layer.get("file") or layer.get("path") or "")
+                fp = _resolve_asset_path(self.root, sc["id"], raw_ref)
+                base_rfps = int(layer.get("fps") or sc.get("fps") or 30)
+                rfps = int(target_fps or base_rfps) if eff_profile == "proxy" else base_rfps
+                tw = canvas.size[0] if eff_profile == "proxy" else int(layer.get("targetW") or W)
+                th = canvas.size[1] if eff_profile == "proxy" else int(layer.get("targetH") or H)
+                rframes = self._rgba_sequence_frames(fp, fps=rfps, out_w=tw, out_h=th)
+                if rframes:
+                    in_off = float(layer.get("inMs") or 0.0)
+                    v_raw_ms = max(0.0, t_layer - in_off)
+                    rloop = bool(layer.get("loop", True))
+                    f_idx = int(round(v_raw_ms / 1000.0 * rfps))
+                    f_idx = (f_idx % len(rframes)) if rloop else min(f_idx, len(rframes) - 1)
+                    with Image.open(rframes[f_idx]) as rf_im:
+                        im = rf_im.convert("RGBA")
+                    m_seq = m
+                    if layer.get("fitToAuthoring", True) and im.size != (W, H) and abs(im.size[0] / max(1, im.size[1]) - W / max(1, H)) < 0.05:
+                        m_seq = _mul(m, _scale(W / float(im.size[0]), H / float(im.size[1])))
+                    _paste(canvas, _post_fx_sprite(im), m_seq, opacity, pivot=pivot, occlusion_mask=occ_mask, blend_mode=blend_mode)
             elif typ == "character":
                 clips = layer.get("actionClips") or []
                 active = next((c for c in clips if c["startMs"] <= t_layer <= c["endMs"]), clips[-1] if clips else None)
@@ -1354,6 +1460,7 @@ class SceneRenderer:
                     canvas = gpu_out
                     gpu_handled = True
 
+        vg_cfg = fx.get("visualGlue") or sc.get("visual_glue")
         if not gpu_handled:
             if pt:
                 pt_file = _resolve_asset_path(self.root, sc["id"], pt.get("file", "")) if isinstance(pt, dict) and pt.get("file") else None
@@ -1371,28 +1478,20 @@ class SceneRenderer:
                 out_rgb = canvas.convert("RGB")
             if fg_cfg:
                 out_rgb = apply_global_film_grade(out_rgb, t, fg_cfg)
-            if post_grade_layers:
-                canvas = out_rgb.convert("RGBA")
-                for layer in post_grade_layers:
-                    _render_layer(layer)
-                return canvas.convert("RGB")
-            return out_rgb
-
-        if fg_needs_cpu and fg_cfg:
+        elif fg_needs_cpu and fg_cfg:
             out_rgb = apply_global_film_grade(canvas.convert("RGB"), t, fg_cfg)
-            if post_grade_layers:
-                canvas = out_rgb.convert("RGBA")
-                for layer in post_grade_layers:
-                    _render_layer(layer)
-                return canvas.convert("RGB")
-            return out_rgb
+        else:
+            out_rgb = canvas.convert("RGB")
+
+        if vg_cfg:
+            out_rgb = apply_visual_glue(out_rgb, t, vg_cfg, proxy_fast=(eff_profile == "proxy"))
 
         if post_grade_layers:
-            if canvas.mode != "RGBA":
-                canvas = canvas.convert("RGBA")
+            canvas = out_rgb.convert("RGBA")
             for layer in post_grade_layers:
                 _render_layer(layer)
-        return canvas.convert("RGB")
+            return canvas.convert("RGB")
+        return out_rgb
 
 
 # ---------- Match-Cut Transitions ----------
@@ -2098,6 +2197,13 @@ def render_film_mp4(
                     tw_w = W if eff_profile == "proxy" else int(l.get("targetW") or W)
                     th_w = H if eff_profile == "proxy" else int(l.get("targetH") or H)
                     cur_r._video_frames(fp, fps=vfps_w, out_w=tw_w, out_h=th_w)
+                elif l.get("type") == "rgbaSequence" and (l.get("file") or l.get("path")):
+                    fp = _resolve_asset_path(root, cl["sceneId"], str(l.get("file") or l.get("path")))
+                    base_rfps = int(l.get("fps") or cur_r.sc.get("fps") or 30)
+                    rfps_w = int(fps) if eff_profile == "proxy" else base_rfps
+                    tw_w = W if eff_profile == "proxy" else int(l.get("targetW") or W)
+                    th_w = H if eff_profile == "proxy" else int(l.get("targetH") or H)
+                    cur_r._rgba_sequence_frames(fp, fps=rfps_w, out_w=tw_w, out_h=th_w)
             clip_spans.append((idx, acc, acc + cl["durationMs"], cl))
             acc += cl["durationMs"]
 

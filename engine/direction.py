@@ -103,6 +103,20 @@ SUPPORTED_BLENDER_Z_BANDS = {"under_subject", "over_subject", "hud", "full_clip"
 
 SUPPORTED_HERO_PROVIDERS = {"auto", "local", "flow", "gemini"}
 
+SUPPORTED_SOURCE_TYPES = {"photo", "video", "blender_3d"}
+SUPPORTED_OVERLAY_SOURCE_TYPES = {
+    "blender_3d",
+    "prores_4444",
+    "png_sequence",
+    "grease_pencil",
+    "rgba_cutout",
+}
+SUPPORTED_OVERLAY_EASINGS = {"linear", "ease_out", "easeOut", "ease_in_out", "easeInOut"}
+SUPPORTED_OVERLAY_BLEND_MODES = {"normal", "screen", "multiply", "overlay", "lighten"}
+SUPPORTED_VISUAL_GLUE_GRADES = {"none", "film_warm", "cool_slate", "mono_soft"}
+IG26_X_MIN, IG26_X_MAX = 0.056, 0.880
+IG26_Y_MIN, IG26_Y_MAX = 0.148, 0.781
+
 
 def normalize_render_profile(val: Any) -> Literal["proxy", "master"]:
     """Normalize optional render_profile ('proxy' | 'master', default 'master')."""
@@ -279,6 +293,189 @@ def _validate_lyrics_cfg(lyrics_cfg: Any, errors: list[str]) -> dict[str, Any] |
     norm["z_band"] = zb
     norm["render_scale"] = rs
     return norm
+
+
+def _validate_visual_glue(vg_cfg: Any, errors: list[str]) -> dict[str, Any] | None:
+    if vg_cfg is None:
+        return None
+    if not isinstance(vg_cfg, dict):
+        errors.append("'visual_glue' skal være et objekt.")
+        return None
+    norm = copy.deepcopy(vg_cfg)
+    if norm.get("target_fps") is not None:
+        tfps = float(norm["target_fps"])
+        if tfps <= 0.0 or tfps > 30.0:
+            errors.append(f"visual_glue.target_fps ({tfps}) skal ligge i (0, 30].")
+        norm["target_fps"] = tfps
+    grain = float(norm.get("grain_amount", 0.0) or 0.0)
+    if grain < 0.0 or grain > 1.0:
+        errors.append(f"visual_glue.grain_amount ({grain}) skal ligge i [0.0, 1.0].")
+    norm["grain_amount"] = grain
+    grade = str(norm.get("grade_preset") or "none").strip().lower()
+    if grade not in SUPPORTED_VISUAL_GLUE_GRADES:
+        errors.append(
+            f"visual_glue.grade_preset ukendt: '{grade}' (brug en af {sorted(SUPPORTED_VISUAL_GLUE_GRADES)})."
+        )
+    norm["grade_preset"] = grade
+    return norm
+
+
+def _validate_overlay_transform(tr: Any, ctx_label: str, errors: list[str]) -> dict[str, Any] | None:
+    if tr is None:
+        return None
+    if not isinstance(tr, dict):
+        errors.append(f"{ctx_label} skal være et objekt.")
+        return None
+    norm = copy.deepcopy(tr)
+    if norm.get("scale") is not None:
+        sc = float(norm["scale"])
+        if sc <= 0.0:
+            errors.append(f"{ctx_label}.scale ({sc}) skal være > 0.0.")
+        norm["scale"] = sc
+    if norm.get("opacity") is not None:
+        op = float(norm["opacity"])
+        if op < 0.0 or op > 1.0:
+            errors.append(f"{ctx_label}.opacity ({op}) skal ligge i [0.0, 1.0].")
+        norm["opacity"] = op
+    for k in ("x", "y", "rotation_deg"):
+        if norm.get(k) is not None:
+            norm[k] = float(norm[k])
+    return norm
+
+
+def _infer_overlay_source_type(ov: dict[str, Any]) -> str:
+    if ov.get("blender_3d") is not None:
+        return "blender_3d"
+    raw_p = str(ov.get("path") or ov.get("file") or "").strip().lower()
+    if raw_p.endswith(".mov"):
+        return "prores_4444"
+    if raw_p.endswith((".png", ".webp", ".jpg", ".jpeg")) and "%" not in raw_p:
+        return "rgba_cutout"
+    if raw_p:
+        return "png_sequence"
+    return "rgba_cutout"
+
+
+def _validate_overlay_layers(layers: Any, ctx_label: str, errors: list[str]) -> list[dict[str, Any]]:
+    items = _ensure_list_of_dicts(layers, ctx_label, errors)
+    out: list[dict[str, Any]] = []
+    for i, ov in enumerate(items):
+        norm = copy.deepcopy(ov)
+        sub_lbl = f"{ctx_label}[{i}]"
+        raw_st = norm.get("source_type")
+        if raw_st is not None and str(raw_st).strip():
+            st = str(raw_st).strip().lower()
+            if st not in SUPPORTED_OVERLAY_SOURCE_TYPES:
+                errors.append(
+                    f"{sub_lbl}.source_type ukendt: '{st}' (brug en af {sorted(SUPPORTED_OVERLAY_SOURCE_TYPES)})."
+                )
+        else:
+            st = _infer_overlay_source_type(norm)
+        norm["source_type"] = st
+
+        has_ref = bool(norm.get("blender_3d") is not None or norm.get("template") or norm.get("path") or norm.get("file"))
+        if not has_ref:
+            errors.append(f"{sub_lbl} mangler en kilde ('blender_3d', 'template', 'path' eller 'file').")
+        if norm.get("blender_3d") is not None:
+            norm["blender_3d"] = _validate_blender_3d(norm["blender_3d"], f"{sub_lbl}.blender_3d", errors)
+
+        zb = str(norm.get("z_band") or "over_subject").strip().lower()
+        if zb not in SUPPORTED_Z_BANDS:
+            errors.append(f"{sub_lbl}.z_band ukendt: '{zb}' (brug en af {sorted(SUPPORTED_Z_BANDS)}).")
+        norm["z_band"] = zb
+
+        bm = str(norm.get("blend_mode") or "normal").strip().lower()
+        if bm not in SUPPORTED_OVERLAY_BLEND_MODES:
+            errors.append(
+                f"{sub_lbl}.blend_mode ukendt: '{bm}' (brug en af {sorted(SUPPORTED_OVERLAY_BLEND_MODES)})."
+            )
+        norm["blend_mode"] = bm
+
+        ease_raw = str(norm.get("easing") or norm.get("ease") or "linear").strip()
+        if ease_raw not in SUPPORTED_OVERLAY_EASINGS:
+            errors.append(
+                f"{sub_lbl}.easing ukendt: '{ease_raw}' (brug en af {sorted(SUPPORTED_OVERLAY_EASINGS)})."
+            )
+        norm["easing"] = ease_raw
+        norm["full_canvas"] = bool(norm.get("full_canvas", False))
+
+        if norm.get("t_start") is not None:
+            ts = float(norm["t_start"])
+            if ts < 0.0:
+                errors.append(f"{sub_lbl}.t_start ({ts}) skal være >= 0.0.")
+            norm["t_start"] = ts
+        if norm.get("t_end") is not None:
+            te = float(norm["t_end"])
+            ts_cmp = float(norm.get("t_start") or 0.0)
+            if te < ts_cmp:
+                errors.append(f"{sub_lbl}.t_end ({te}) skal være >= t_start ({ts_cmp}).")
+            norm["t_end"] = te
+
+        if norm.get("transform_start") is not None:
+            norm["transform_start"] = _validate_overlay_transform(
+                norm["transform_start"], f"{sub_lbl}.transform_start", errors
+            )
+        if norm.get("transform_end") is not None:
+            norm["transform_end"] = _validate_overlay_transform(
+                norm["transform_end"], f"{sub_lbl}.transform_end", errors
+            )
+        if norm.get("keyframes") is not None:
+            kfs_out: list[dict[str, Any]] = []
+            for ki, kf in enumerate(_ensure_list_of_dicts(norm["keyframes"], f"{sub_lbl}.keyframes", errors)):
+                nkf = _validate_overlay_transform(kf, f"{sub_lbl}.keyframes[{ki}]", errors)
+                if nkf is not None:
+                    if nkf.get("ease") is not None:
+                        ke = str(nkf["ease"]).strip()
+                        if ke not in SUPPORTED_OVERLAY_EASINGS:
+                            errors.append(f"{sub_lbl}.keyframes[{ki}].ease ukendt: '{ke}'.")
+                        nkf["ease"] = ke
+                    kfs_out.append(nkf)
+            norm["keyframes"] = kfs_out
+
+        out.append(norm)
+    return out
+
+
+def check_overlay_layers_universal_ig_2026(direction: dict[str, Any]) -> list[str]:
+    """Validate 9:16 non-full-canvas overlay_layers bounds against universal_ig_2026."""
+    if str(direction.get("aspect") or "9:16") != "9:16":
+        return []
+    errors: list[str] = []
+    shot_items: list[tuple[str, dict[str, Any]]] = []
+    if isinstance(direction.get("events"), dict):
+        for eid, ev in direction["events"].items():
+            if isinstance(ev, dict):
+                shot_items.append((f"events.{eid}", ev))
+    elif isinstance(direction.get("shots"), list):
+        for i, sh in enumerate(direction["shots"]):
+            if isinstance(sh, dict):
+                shot_items.append((f"shots[{i}]", sh))
+
+    def _chk_xy(container: Any, ctx: str) -> None:
+        if not isinstance(container, dict):
+            return
+        xv = container.get("x") if container.get("x") is not None else (container.get("x_ratio") if container.get("x_ratio") is not None else container.get("xRatio"))
+        yv = container.get("y") if container.get("y") is not None else (container.get("y_ratio") if container.get("y_ratio") is not None else container.get("yRatio"))
+        if xv is not None:
+            x = float(xv)
+            if x < IG26_X_MIN - 0.004 or x > IG26_X_MAX + 0.004:
+                errors.append(f"{ctx}.x={x:.3f} uden for universal_ig_2026 [{IG26_X_MIN}, {IG26_X_MAX}].")
+        if yv is not None:
+            y = float(yv)
+            if y < IG26_Y_MIN - 0.004 or y > IG26_Y_MAX + 0.004:
+                errors.append(f"{ctx}.y={y:.3f} uden for universal_ig_2026 [{IG26_Y_MIN}, {IG26_Y_MAX}].")
+
+    for lbl, sh in shot_items:
+        for oi, ov in enumerate(sh.get("overlay_layers") or []):
+            if not isinstance(ov, dict) or bool(ov.get("full_canvas", False)):
+                continue
+            _chk_xy(ov.get("transform_start"), f"{lbl}.overlay_layers[{oi}].transform_start")
+            _chk_xy(ov.get("transform_end"), f"{lbl}.overlay_layers[{oi}].transform_end")
+            for ki, kf in enumerate(ov.get("keyframes") or []):
+                _chk_xy(kf, f"{lbl}.overlay_layers[{oi}].keyframes[{ki}]")
+            if isinstance(ov.get("blender_3d"), dict):
+                _chk_xy(ov["blender_3d"].get("params"), f"{lbl}.overlay_layers[{oi}].blender_3d.params")
+    return errors
 
 
 def upgrade_direction_to_v2(direction: dict[str, Any]) -> dict[str, Any]:
@@ -654,11 +851,53 @@ def validate_direction(direction_or_path: dict[str, Any] | str | Path) -> dict[s
             norm_s["frame_echo"] = _validate_frame_echo(norm_s["frame_echo"], f"shots[{i}].frame_echo", errors)
         if norm_s.get("blender_3d") is not None:
             norm_s["blender_3d"] = _validate_blender_3d(norm_s["blender_3d"], f"shots[{i}].blender_3d", errors)
+
+        raw_st = norm_s.get("source_type")
+        if raw_st is not None and str(raw_st).strip():
+            st = str(raw_st).strip().lower()
+            if st not in SUPPORTED_SOURCE_TYPES:
+                errors.append(
+                    f"shots[{i}].source_type ukendt: '{st}' (brug en af {sorted(SUPPORTED_SOURCE_TYPES)})."
+                )
+        elif norm_s.get("source_video") or norm_s.get("video_path"):
+            st = "video"
+        elif (
+            norm_s.get("blender_3d") is not None
+            and not norm_s.get("images")
+            and not norm_s.get("source_image")
+            and str((norm_s.get("blender_3d") or {}).get("z_band") or "").strip().lower() == "full_clip"
+        ):
+            st = "blender_3d"
+        else:
+            st = "photo"
+        norm_s["source_type"] = st
+        if norm_s.get("video_path") and not norm_s.get("source_video"):
+            norm_s["source_video"] = norm_s["video_path"]
+        ts_sec = float(norm_s.get("trim_start_sec", 0.0) or 0.0)
+        if ts_sec < 0.0:
+            errors.append(f"shots[{i}].trim_start_sec ({ts_sec}) skal være >= 0.0.")
+        norm_s["trim_start_sec"] = ts_sec
+        if norm_s.get("trim_end_sec") is not None:
+            te_sec = float(norm_s["trim_end_sec"])
+            if te_sec <= ts_sec:
+                errors.append(f"shots[{i}].trim_end_sec ({te_sec}) skal være > trim_start_sec ({ts_sec}).")
+            norm_s["trim_end_sec"] = te_sec
+        norm_s["keep_source_audio"] = bool(norm_s.get("keep_source_audio", False))
+        if norm_s.get("duration_sec") is not None and float(norm_s["duration_sec"]) <= 0.0:
+            errors.append(f"shots[{i}].duration_sec skal være > 0.")
+        if norm_s.get("duration_ms") is not None and int(norm_s["duration_ms"]) <= 0:
+            errors.append(f"shots[{i}].duration_ms skal være > 0.")
+        if norm_s.get("overlay_layers") is not None:
+            norm_s["overlay_layers"] = _validate_overlay_layers(
+                norm_s["overlay_layers"], f"shots[{i}].overlay_layers", errors
+            )
+
         shots.append(norm_s)
         if events_out is not None and norm_s.get("id"):
             events_out[str(norm_s["id"])] = norm_s
 
     lyrics_norm = _validate_lyrics_cfg(raw.get("lyrics"), errors)
+    visual_glue_norm = _validate_visual_glue(raw.get("visual_glue"), errors)
 
     if errors:
         raise ValueError("Ugyldig MusicVideoDirection:\n - " + "\n - ".join(errors))
@@ -683,6 +922,8 @@ def validate_direction(direction_or_path: dict[str, Any] | str | Path) -> dict[s
         out_doc["event_order"] = event_order_out
     if lyrics_norm is not None:
         out_doc["lyrics"] = lyrics_norm
+    if visual_glue_norm is not None:
+        out_doc["visual_glue"] = visual_glue_norm
     return out_doc
 
 
@@ -768,7 +1009,18 @@ def resolve_shot_plan(
         shot_imgs = list(explicit.get("images") or [])
         if not shot_imgs and explicit.get("source_image"):
             shot_imgs = [str(explicit["source_image"])]
-        if not shot_imgs and imgs:
+        b3d_cfg = explicit.get("blender_3d") if explicit.get("blender_3d") is not None else act.get("blender_3d")
+        b3d_zb = str(b3d_cfg.get("z_band") or "").strip().lower() if isinstance(b3d_cfg, dict) else ""
+        src_type = str(
+            explicit.get("source_type")
+            or (
+                "video"
+                if (explicit.get("source_video") or explicit.get("video_path"))
+                else ("blender_3d" if isinstance(b3d_cfg, dict) and b3d_zb == "full_clip" and not shot_imgs else "photo")
+            )
+        ).strip().lower()
+        src_video = explicit.get("source_video") or explicit.get("video_path")
+        if not shot_imgs and src_type == "photo" and imgs:
             shot_imgs = [imgs[idx % len(imgs)]]
 
         stepped_fps = explicit.get("stepped_fps") if explicit.get("stepped_fps") is not None else act.get("stepped_fps")
@@ -777,6 +1029,7 @@ def resolve_shot_plan(
         shape_mask = copy.deepcopy(explicit.get("shape_mask") if explicit.get("shape_mask") is not None else act.get("shape_mask"))
         frame_echo = copy.deepcopy(explicit.get("frame_echo") if explicit.get("frame_echo") is not None else act.get("frame_echo"))
         blender_3d = copy.deepcopy(explicit.get("blender_3d") if explicit.get("blender_3d") is not None else act.get("blender_3d"))
+        overlay_layers = copy.deepcopy(explicit.get("overlay_layers") or [])
 
         resolved.append({
             "index": idx,
@@ -787,6 +1040,13 @@ def resolve_shot_plan(
             "beat_start_sec": round(s0, 4),
             "beat_end_sec": round(s1, 4),
             "active_duration_ms": dur_ms,
+            "duration_sec": explicit.get("duration_sec"),
+            "duration_ms": explicit.get("duration_ms"),
+            "source_type": src_type,
+            "source_video": src_video,
+            "trim_start_sec": float(explicit.get("trim_start_sec", 0.0) or 0.0),
+            "trim_end_sec": float(explicit["trim_end_sec"]) if explicit.get("trim_end_sec") is not None else None,
+            "keep_source_audio": bool(explicit.get("keep_source_audio", False)),
             "images": shot_imgs,
             "hero_ref": explicit.get("hero_ref"),
             "layout": layout,
@@ -798,6 +1058,7 @@ def resolve_shot_plan(
             "shape_mask": shape_mask,
             "frame_echo": frame_echo,
             "blender_3d": blender_3d,
+            "overlay_layers": overlay_layers,
             "film_grade": film_grade,
             "beat_triggers": triggers,
             "typography": typography,
@@ -807,14 +1068,18 @@ def resolve_shot_plan(
             "interlude": copy.deepcopy(explicit.get("interlude")),
             "enable_depth": explicit.get("enable_depth") if explicit.get("enable_depth") is not None else act.get("enable_depth"),
             "needs_subject_planes": bool(
-                fg_mats
-                or bg_mats
-                or any(str(m.get("target_layer") or "all") in ("fg_only", "inpainted_bg_only") for m in glob_mats)
-                or layout.get("breakout")
-                or layout.get("type") == "cutout_world"
-                or (isinstance(blender_3d, dict) and str(blender_3d.get("z_band") or "") == "under_subject")
-                or any(str(t.get("z_band") or "") == "under_subject" for t in typography)
-                or any(str(tr.get("target") or "") in ("fg", "bg") for tr in triggers)
+                src_type == "photo"
+                and (
+                    fg_mats
+                    or bg_mats
+                    or any(str(m.get("target_layer") or "all") in ("fg_only", "inpainted_bg_only") for m in glob_mats)
+                    or layout.get("breakout")
+                    or layout.get("type") == "cutout_world"
+                    or (isinstance(blender_3d, dict) and str(blender_3d.get("z_band") or "") == "under_subject")
+                    or any(str(ov.get("z_band") or "") == "under_subject" for ov in overlay_layers)
+                    or any(str(t.get("z_band") or "") == "under_subject" for t in typography)
+                    or any(str(tr.get("target") or "") in ("fg", "bg") for tr in triggers)
+                )
             ),
         })
 

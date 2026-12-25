@@ -12,6 +12,7 @@ from typing import Any
 from PIL import Image, ImageOps
 
 from engine.blueprints import ASPECT_DIMS, IMG_EXTS, scout_media_folder
+from engine.blender_bridge import render_blender_clip
 from engine.direction import (
     MASTER_DIMENSIONS,
     normalize_render_profile,
@@ -712,6 +713,58 @@ def build_music_video_clips(
         if plane_imgs:
             extract_subject_planes_batch(plane_imgs, root=root, mode="person", quality="high", enable_depth=False)
 
+    # Phase 0b: Headless Blender 5.3 phase for blender_3d shots & overlay_layers (exits completely before render)
+    for spec in shot_plan:
+        active_ms_b = int(spec["active_duration_ms"])
+        total_ms_b = active_ms_b + pre_ms + post_ms
+        dur_s_b = total_ms_b / 1000.0
+        if str(spec.get("source_type") or "") == "blender_3d" and isinstance(spec.get("blender_3d"), dict):
+            b3 = spec["blender_3d"]
+            is_rgba_clip = str(b3.get("z_band") or "") in ("under_subject", "over_subject", "hud") or b3.get("template") == "cel_3d_typography"
+            b_res = render_blender_clip(
+                b3["template"],
+                params=b3.get("params"),
+                width=eff_w,
+                height=eff_h,
+                fps=eff_fps,
+                duration_sec=dur_s_b,
+                transparent_rgba=is_rgba_clip,
+                beat_map=bmap,
+                start_sec=float(spec.get("beat_start_sec", 0.0)),
+                root=root,
+                encode_video=False,
+                keep_rgba_frames=True,
+                max_batch_frames=int(b3.get("max_batch_frames", 60)),
+                render_profile=eff_profile,
+            )
+            spec["_blender_resolved"] = b_res
+        for ov in spec.get("overlay_layers") or []:
+            if not isinstance(ov, dict):
+                continue
+            if str(ov.get("source_type") or "") == "blender_3d" and isinstance(ov.get("blender_3d"), dict) and not ov.get("path") and not ov.get("file"):
+                b3 = ov["blender_3d"]
+                t_s = float(ov.get("t_start", 0.0) or 0.0)
+                t_e = float(ov["t_end"]) if ov.get("t_end") is not None else dur_s_b
+                ov_dur = max(1.0 / max(1, eff_fps), t_e - t_s)
+                b_res = render_blender_clip(
+                    b3["template"],
+                    params=b3.get("params"),
+                    width=eff_w,
+                    height=eff_h,
+                    fps=eff_fps,
+                    duration_sec=ov_dur,
+                    transparent_rgba=True,
+                    beat_map=bmap,
+                    start_sec=float(spec.get("beat_start_sec", 0.0)) + t_s,
+                    root=root,
+                    encode_video=False,
+                    keep_rgba_frames=True,
+                    max_batch_frames=int(b3.get("max_batch_frames", 60)),
+                    render_profile=eff_profile,
+                )
+                ov["_resolved_frames_dir"] = b_res.get("framesDir")
+                ov["fps"] = eff_fps
+
     for spec in shot_plan:
         idx = int(spec["index"])
         sid = f"{fid}_mv{idx + 1:02d}"
@@ -740,6 +793,18 @@ def build_music_video_clips(
             fps=fps_val,
             render_profile=eff_profile,
         )
+        if dir_doc.get("visual_glue"):
+            fx["visualGlue"] = copy.deepcopy(dir_doc["visual_glue"])
+
+        scene_audio_cfg: dict[str, Any] | None = None
+        if spec_eff.get("keep_source_audio") and spec_eff.get("source_video"):
+            raw_v = str(spec_eff["source_video"])
+            abs_v = raw_v if os.path.isabs(raw_v) else os.path.join(root, raw_v)
+            scene_audio_cfg = {
+                "file": os.path.abspath(abs_v) if os.path.exists(abs_v) else raw_v,
+                "inMs": max(0, int(round(float(spec_eff.get("trim_start_sec", 0.0) or 0.0) * 1000.0))),
+                "gainDb": 0.0,
+            }
 
         scene_doc: dict[str, Any] = {
             "id": sid,
@@ -762,15 +827,21 @@ def build_music_video_clips(
             "comments": [],
             "meta": {"render_profile": eff_profile, "proxy_skipped_ml": bool(is_proxy)},
         }
+        if scene_audio_cfg is not None:
+            scene_doc["audio"] = scene_audio_cfg
         atomic_write_json(sdir / "scene.json", scene_doc)
         scene_ids.append(sid)
-        film_clips.append({
+        film_clip_entry: dict[str, Any] = {
             "id": f"c_{idx + 1:02d}",
             "sceneId": sid,
             "durationMs": total_ms,
             "transition": "cut",
             "transitionMs": 0,
-        })
+        }
+        if scene_audio_cfg is not None:
+            film_clip_entry["sceneAudioFile"] = scene_audio_cfg["file"]
+            film_clip_entry["sceneAudioInMs"] = scene_audio_cfg["inMs"]
+        film_clips.append(film_clip_entry)
 
         mp4_path: str | None = None
         if render_clips:
@@ -794,7 +865,7 @@ def build_music_video_clips(
                 hw_accel=hw_accel,
                 gpu_accel=gpu_accel,
                 workers=workers,
-                strip_audio=True,
+                strip_audio=not bool(spec_eff.get("keep_source_audio", False)),
                 fps=fps_val,
                 render_profile=eff_profile,
             )
@@ -805,7 +876,12 @@ def build_music_video_clips(
             "scene_id": sid,
             "act_id": spec_eff["act_id"],
             "layout_type": spec_eff["layout"].get("type", "full"),
+            "source_type": spec_eff.get("source_type", "photo"),
             "source_image": (spec_eff.get("images") or [None])[0],
+            "source_video": spec_eff.get("source_video"),
+            "trim_start_sec": spec_eff.get("trim_start_sec", 0.0),
+            "trim_end_sec": spec_eff.get("trim_end_sec"),
+            "keep_source_audio": bool(spec_eff.get("keep_source_audio", False)),
             "mp4_path": mp4_path,
             "fps": eff_fps,
             "width": eff_w,

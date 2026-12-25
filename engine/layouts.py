@@ -646,6 +646,174 @@ def _make_rgba_cutout_layers(
     return out
 
 
+def _normalize_overlay_ease(raw: Any) -> str:
+    s = str(raw or "linear").strip()
+    low = s.lower()
+    if low in ("ease_out", "easeout"):
+        return "easeOut"
+    if low in ("ease_in_out", "easeinout"):
+        return "easeInOut"
+    if low in ("ease_in", "easein"):
+        return "easeIn"
+    return "linear"
+
+
+def _coord_to_px(val: Any, dim: int, default_norm: float) -> float:
+    if val is None:
+        return round(default_norm * dim, 2)
+    f = float(val)
+    if -2.0 <= f <= 2.0:
+        return round(f * dim, 2)
+    return round(f, 2)
+
+
+def _make_hybrid_overlay_layers(
+    overlay_specs: list[dict[str, Any]],
+    assets_dir: Path,
+    root: str | Path,
+    W: int,
+    H: int,
+    total_ms: int,
+    stepped_fps: float | None = None,
+    *,
+    z_band_filter: str | None = None,
+    render_profile: str = "master",
+) -> list[dict[str, Any]]:
+    """Compile hybrid overlay_layers (Blender RGBA, ProRes 4444, PNG sequence, Grease Pencil, RGBA cutout)."""
+    eff_profile = normalize_render_profile(render_profile)
+    out: list[dict[str, Any]] = []
+    for i, ov in enumerate(overlay_specs):
+        if not isinstance(ov, dict):
+            continue
+        zb = str(ov.get("z_band") or "over_subject").strip().lower()
+        if z_band_filter is not None and zb != z_band_filter:
+            continue
+
+        in_ms = max(0, int(ov["in_ms"]) if ov.get("in_ms") is not None else int(round(float(ov.get("t_start", 0.0) or 0.0) * 1000.0)))
+        if ov.get("out_ms") is not None:
+            out_ms = min(total_ms, max(in_ms + 1, int(ov["out_ms"])))
+        elif ov.get("t_end") is not None:
+            out_ms = min(total_ms, max(in_ms + 1, int(round(float(ov["t_end"]) * 1000.0))))
+        else:
+            out_ms = total_ms
+
+        bm = str(ov.get("blend_mode") or "normal").strip().lower()
+        full_canvas = bool(ov.get("full_canvas", False))
+        ov_ease = _normalize_overlay_ease(ov.get("easing") or ov.get("ease") or "linear")
+
+        kfs_out: list[dict[str, Any]] = []
+        raw_kfs = ov.get("keyframes")
+        if isinstance(raw_kfs, list) and raw_kfs:
+            for kf in raw_kfs:
+                if not isinstance(kf, dict):
+                    continue
+                if kf.get("t_sec") is not None:
+                    t_kf = int(round(float(kf["t_sec"]) * 1000.0))
+                else:
+                    t_kf = int(round(float(kf.get("t", in_ms))))
+                kfs_out.append({
+                    "t": max(0, t_kf),
+                    "x": _coord_to_px(kf.get("x"), W, 0.5),
+                    "y": _coord_to_px(kf.get("y"), H, 0.5),
+                    "scale": float(kf.get("scale", 1.0) or 1.0),
+                    "rot": float(kf.get("rotation_deg", kf.get("rot", 0.0)) or 0.0),
+                    "opacity": max(0.0, min(1.0, float(kf.get("opacity", 1.0) if kf.get("opacity") is not None else 1.0))),
+                    "ease": _normalize_overlay_ease(kf.get("ease") or ov_ease),
+                })
+        if not kfs_out:
+            ts = dict(ov.get("transform_start") or {})
+            te = dict(ov.get("transform_end") or ts)
+            kfs_out = [
+                {
+                    "t": in_ms,
+                    "x": _coord_to_px(ts.get("x"), W, 0.5),
+                    "y": _coord_to_px(ts.get("y"), H, 0.5),
+                    "scale": float(ts.get("scale", 1.0) or 1.0),
+                    "rot": float(ts.get("rotation_deg", ts.get("rot", 0.0)) or 0.0),
+                    "opacity": max(0.0, min(1.0, float(ts.get("opacity", 1.0) if ts.get("opacity") is not None else 1.0))),
+                    "ease": "linear",
+                },
+                {
+                    "t": out_ms,
+                    "x": _coord_to_px(te.get("x"), W, 0.5),
+                    "y": _coord_to_px(te.get("y"), H, 0.5),
+                    "scale": float(te.get("scale", 1.0) or 1.0),
+                    "rot": float(te.get("rotation_deg", te.get("rot", 0.0)) or 0.0),
+                    "opacity": max(0.0, min(1.0, float(te.get("opacity", 1.0) if te.get("opacity") is not None else 1.0))),
+                    "ease": ov_ease,
+                },
+            ]
+
+        if ov.get("template"):
+            rs_ov = 1 if eff_profile == "proxy" else max(1, min(2, int(ov.get("render_scale", ov.get("renderScale", 2)) or 2)))
+            out.append({
+                "id": str(ov.get("id") or f"hybrid_webov_{zb}_{i:02d}"),
+                "type": "webOverlay",
+                "template": str(ov["template"]),
+                "props": copy.deepcopy(ov.get("props") or {}),
+                "opacity": 1.0,
+                "zBand": zb,
+                "postGrade": zb == "hud",
+                "blendMode": bm,
+                "inMs": in_ms,
+                "outMs": out_ms,
+                "steppedFps": ov.get("stepped_fps", stepped_fps),
+                "renderScale": rs_ov,
+                "visible": True,
+            })
+            continue
+
+        raw_src = str(ov.get("_resolved_frames_dir") or ov.get("path") or ov.get("file") or "").strip()
+        if not raw_src:
+            continue
+        abs_src = raw_src if os.path.isabs(raw_src) else os.path.join(str(root), raw_src)
+        ov_st = str(ov.get("source_type") or "").strip().lower()
+
+        if ov_st == "rgba_cutout" and os.path.isfile(abs_src) and abs_src.lower().endswith((".png", ".webp", ".jpg", ".jpeg")):
+            dst = assets_dir / f"hybrid_cutout_{zb}_{i:02d}.png"
+            with Image.open(abs_src) as im:
+                ImageOps.exif_transpose(im).convert("RGBA").save(dst, format="PNG")
+            out.append({
+                "id": str(ov.get("id") or f"hybrid_cutout_{zb}_{i:02d}"),
+                "type": "image",
+                "file": dst.name,
+                "fit": "cover" if full_canvas else "contain",
+                "zBand": zb,
+                "postGrade": zb == "hud",
+                "blendMode": bm,
+                "inMs": in_ms,
+                "outMs": out_ms,
+                "steppedFps": ov.get("stepped_fps", stepped_fps),
+                "visible": True,
+                "opacity": 1.0,
+                "keyframes": kfs_out,
+            })
+        else:
+            out.append({
+                "id": str(ov.get("id") or f"hybrid_seq_{zb}_{i:02d}"),
+                "type": "rgbaSequence",
+                "file": abs_src,
+                "path": abs_src,
+                "sourceType": ov_st or "png_sequence",
+                "fullCanvas": full_canvas,
+                "fitToAuthoring": True,
+                "targetW": W,
+                "targetH": H,
+                "fps": int(ov.get("fps") or 30),
+                "loop": bool(ov.get("loop", True)),
+                "zBand": zb,
+                "postGrade": zb == "hud",
+                "blendMode": bm,
+                "inMs": in_ms,
+                "outMs": out_ms,
+                "steppedFps": ov.get("stepped_fps", stepped_fps),
+                "visible": True,
+                "opacity": 1.0,
+                "keyframes": kfs_out,
+            })
+    return out
+
+
 def _make_typography_layers(
     typography_specs: list[dict[str, Any]],
     z_band: str,
@@ -959,6 +1127,13 @@ def compile_shot_layers(
                     rgba_specs, assets_dir, root, W, H, total_ms, stepped_fps, z_band_filter="under_subject"
                 )
             )
+        ov_specs = list(shot_spec.get("overlay_layers") or [])
+        if ov_specs:
+            layers.extend(
+                _make_hybrid_overlay_layers(
+                    ov_specs, assets_dir, root, W, H, total_ms, stepped_fps, z_band_filter="under_subject", render_profile=eff_profile
+                )
+            )
         layers.extend(_make_typography_layers(typography, "under_subject", W, H, total_ms, stepped_fps, render_profile=eff_profile))
 
     def _add_over_typo():
@@ -967,6 +1142,18 @@ def compile_shot_layers(
             layers.extend(
                 _make_rgba_cutout_layers(
                     rgba_specs, assets_dir, root, W, H, total_ms, stepped_fps, z_band_filter="over_subject"
+                )
+            )
+        ov_specs = list(shot_spec.get("overlay_layers") or [])
+        if ov_specs:
+            layers.extend(
+                _make_hybrid_overlay_layers(
+                    ov_specs, assets_dir, root, W, H, total_ms, stepped_fps, z_band_filter="over_subject", render_profile=eff_profile
+                )
+            )
+            layers.extend(
+                _make_hybrid_overlay_layers(
+                    ov_specs, assets_dir, root, W, H, total_ms, stepped_fps, z_band_filter="hud", render_profile=eff_profile
                 )
             )
         layers.extend(_make_typography_layers(typography, "over_subject", W, H, total_ms, stepped_fps, render_profile=eff_profile))
@@ -991,6 +1178,95 @@ def compile_shot_layers(
                 "requireNonEmpty": bool(wov.get("require_non_empty", True)),
                 "visible": True,
             })
+
+    if src_type == "video":
+        raw_vid = str(shot_spec.get("source_video") or shot_spec.get("video_path") or (shot_spec.get("images") or [""])[0] or "").strip()
+        if raw_vid:
+            abs_vid = raw_vid if os.path.isabs(raw_vid) else os.path.join(str(root), raw_vid)
+            trim_start_ms = max(0.0, float(shot_spec.get("trim_start_sec", 0.0) or 0.0) * 1000.0)
+            trim_end_raw = shot_spec.get("trim_end_sec")
+            trim_end_ms = (float(trim_end_raw) * 1000.0) if trim_end_raw is not None else None
+            _add_under_typo()
+            layers.append({
+                "id": "shot_video",
+                "type": "video",
+                "file": os.path.abspath(abs_vid) if os.path.exists(abs_vid) else raw_vid,
+                "fit": "cover",
+                "trimStartMs": trim_start_ms,
+                "trimEndMs": trim_end_ms,
+                "keepSourceAudio": bool(shot_spec.get("keep_source_audio", False)),
+                "targetW": W,
+                "targetH": H,
+                "videoFps": int(fps),
+                "loop": bool(layout.get("loop", True)),
+                "materials": copy.deepcopy(bg_mats or fg_mats),
+                "materialTarget": "bg",
+                "inMs": 0,
+                "outMs": total_ms,
+                "steppedFps": stepped_fps,
+                "visible": True,
+                "opacity": 1.0,
+                "keyframes": (
+                    _linear_motion_kfs(W / 2.0, H / 2.0, total_ms, tier, idx, motion_cfg, min_scale=1.0)
+                    if motion_cfg
+                    else [
+                        {"t": 0, "x": W / 2.0, "y": H / 2.0, "scale": 1.0, "rot": 0.0, "ease": "linear"},
+                        {"t": int(total_ms), "x": W / 2.0, "y": H / 2.0, "scale": 1.0, "rot": 0.0, "ease": "linear"},
+                    ]
+                ),
+            })
+            _add_over_typo()
+            return layers, fx
+
+    if src_type == "blender_3d":
+        bres = shot_spec.get("_blender_resolved") or {}
+        _add_under_typo()
+        if bres.get("framesDir"):
+            layers.append({
+                "id": "shot_blender_3d",
+                "type": "rgbaSequence",
+                "file": str(bres["framesDir"]),
+                "path": str(bres["framesDir"]),
+                "sourceType": "blender_3d",
+                "fullCanvas": True,
+                "fitToAuthoring": True,
+                "targetW": W,
+                "targetH": H,
+                "fps": int(bres.get("fps") or fps),
+                "loop": True,
+                "inMs": 0,
+                "outMs": total_ms,
+                "steppedFps": stepped_fps,
+                "visible": True,
+                "opacity": 1.0,
+                "keyframes": [
+                    {"t": 0, "x": W / 2.0, "y": H / 2.0, "scale": 1.0, "rot": 0.0, "opacity": 1.0, "ease": "linear"},
+                    {"t": int(total_ms), "x": W / 2.0, "y": H / 2.0, "scale": 1.0, "rot": 0.0, "opacity": 1.0, "ease": "linear"},
+                ],
+            })
+        elif bres.get("videoPath") or shot_spec.get("source_video"):
+            vpath = str(bres.get("videoPath") or shot_spec.get("source_video"))
+            layers.append({
+                "id": "shot_blender_3d",
+                "type": "video",
+                "file": vpath,
+                "fit": "cover",
+                "targetW": W,
+                "targetH": H,
+                "videoFps": int(bres.get("fps") or fps),
+                "loop": True,
+                "inMs": 0,
+                "outMs": total_ms,
+                "steppedFps": stepped_fps,
+                "visible": True,
+                "opacity": 1.0,
+                "keyframes": [
+                    {"t": 0, "x": W / 2.0, "y": H / 2.0, "scale": 1.0, "rot": 0.0, "ease": "linear"},
+                    {"t": int(total_ms), "x": W / 2.0, "y": H / 2.0, "scale": 1.0, "rot": 0.0, "ease": "linear"},
+                ],
+            })
+        _add_over_typo()
+        return layers, fx
 
     if not abs_images and src_type in ("video", "blender_3d"):
         _add_under_typo()

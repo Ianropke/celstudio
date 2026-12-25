@@ -412,3 +412,61 @@ def apply_global_film_grade(img: Image.Image, t_ms: float, cfg: dict | bool | No
         arr = arr + noise
 
     return Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), mode="RGB")
+
+
+def apply_visual_glue(
+    img: Image.Image,
+    t_ms: float,
+    vg_cfg: dict | None,
+    *,
+    proxy_fast: bool = False,
+) -> Image.Image:
+    """Apply unifying global visual_glue grade ('none'|'film_warm'|'cool_slate'|'mono_soft') & temporal grain."""
+    if not isinstance(vg_cfg, dict) or vg_cfg.get("enabled", True) is False:
+        return img
+    grade = str(vg_cfg.get("grade_preset") or "none").strip().lower()
+    grain_amt = max(0.0, min(1.0, float(vg_cfg.get("grain_amount", 0.0) or 0.0)))
+    if grade == "none" and (proxy_fast or grain_amt <= 0.001):
+        return img
+
+    has_alpha = img.mode == "RGBA"
+    alpha_ch = img.getchannel("A") if has_alpha else None
+    rgb = img.convert("RGB")
+
+    if grade == "film_warm":
+        rgb = ImageEnhance.Contrast(rgb).enhance(1.06)
+        rgb = ImageEnhance.Color(rgb).enhance(1.06)
+        tint = np.array([1.07, 1.01, 0.90], dtype=np.float32)
+    elif grade == "cool_slate":
+        rgb = ImageEnhance.Contrast(rgb).enhance(1.08)
+        rgb = ImageEnhance.Color(rgb).enhance(0.90)
+        tint = np.array([0.92, 0.98, 1.08], dtype=np.float32)
+    elif grade == "mono_soft":
+        rgb = ImageEnhance.Color(rgb).enhance(0.0)
+        rgb = ImageEnhance.Contrast(rgb).enhance(1.08)
+        tint = np.array([1.01, 1.00, 0.98], dtype=np.float32)
+    else:
+        tint = np.array([1.0, 1.0, 1.0], dtype=np.float32)
+
+    arr = np.asarray(rgb, dtype=np.float32) * tint[None, None, :]
+
+    if grade == "mono_soft":
+        norm = np.clip(arr / 255.0, 0.0, 1.0)
+        arr = arr + 10.0 * ((1.0 - norm) ** 2.0)
+
+    if (not proxy_fast) and grain_amt > 0.001:
+        h, w, _ = arr.shape
+        seed = int(math.floor(float(t_ms) / 40.0)) % 997
+        rng = np.random.default_rng(seed)
+        std = grain_amt * 18.0
+        gh, gw = max(2, h // 2), max(2, w // 2)
+        noise_half = rng.normal(0.0, std, size=(gh, gw, 1)).astype(np.float32)
+        noise = np.repeat(np.repeat(noise_half, 2, axis=0), 2, axis=1)[:h, :w, :]
+        arr = arr + noise
+
+    out_rgb = Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), mode="RGB")
+    if has_alpha and alpha_ch is not None:
+        out_rgba = out_rgb.convert("RGBA")
+        out_rgba.putalpha(alpha_ch)
+        return out_rgba
+    return out_rgb
