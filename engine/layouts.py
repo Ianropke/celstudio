@@ -567,6 +567,57 @@ def _linear_motion_kfs(
     ]
 
 
+def _make_rgba_cutout_layers(
+    cutout_specs: list[dict[str, Any]],
+    assets_dir: Path,
+    root: str | Path,
+    W: int,
+    H: int,
+    total_ms: int,
+    stepped_fps: float | None = None,
+) -> list[dict[str, Any]]:
+    """Build direct transparent RGBA cutout layers (e.g. from Gemini nano-banana-3) inside universal_ig_2026 safe zone."""
+    out: list[dict[str, Any]] = []
+    for i, cspec in enumerate(cutout_specs):
+        if not isinstance(cspec, dict):
+            continue
+        raw_p = str(cspec.get("path") or cspec.get("file") or "").strip()
+        if not raw_p:
+            continue
+        abs_p = raw_p if os.path.isabs(raw_p) else os.path.join(str(root), raw_p)
+        if not os.path.isfile(abs_p):
+            continue
+        dst = assets_dir / f"rgba_cutout_{i:02d}.png"
+        with Image.open(abs_p) as im:
+            ImageOps.exif_transpose(im).convert("RGBA").save(dst, format="PNG")
+        # Clamp default anchor inside universal_ig_2026 safe zone (x in [0.18..0.78], y in [0.24..0.70])
+        rx = max(0.16, min(0.80, float(cspec.get("x_ratio", 0.46 if i % 2 == 0 else 0.54))))
+        ry = max(0.22, min(0.72, float(cspec.get("y_ratio", 0.46))))
+        # Clamp lateral parallax drift to 10-20% safe envelope
+        pan_x = max(-W * 0.18, min(W * 0.18, float(cspec.get("pan_x", 48.0 if i % 2 == 0 else -48.0))))
+        parallax = max(0.92, min(1.22, float(cspec.get("parallax", 1.06))))
+        scale_r = max(0.25, min(1.4, float(cspec.get("scale", 0.62))))
+        out.append({
+            "id": str(cspec.get("id") or f"rgba_plane_{i:02d}"),
+            "type": "image",
+            "file": dst.name,
+            "fit": "contain",
+            "fitSize": [int(round(W * scale_r)), int(round(H * scale_r * 0.65))],
+            "parallax": parallax,
+            "zBand": str(cspec.get("z_band") or "midground"),
+            "inMs": int(cspec.get("in_ms", 0)),
+            "outMs": int(cspec.get("out_ms", total_ms)),
+            "steppedFps": cspec.get("stepped_fps", stepped_fps),
+            "visible": True,
+            "opacity": max(0.0, min(1.0, float(cspec.get("opacity", 1.0)))),
+            "keyframes": [
+                {"t": 0, "x": round(W * rx - pan_x * 0.5, 1), "y": round(H * ry, 1), "scale": 1.0, "rot": float(cspec.get("rot_start", 0.0)), "ease": "linear"},
+                {"t": int(total_ms), "x": round(W * rx + pan_x * 0.5, 1), "y": round(H * ry, 1), "scale": 1.04, "rot": float(cspec.get("rot_end", 0.0)), "ease": "linear"},
+            ],
+        })
+    return out
+
+
 def _make_typography_layers(
     typography_specs: list[dict[str, Any]],
     z_band: str,
@@ -845,6 +896,9 @@ def compile_shot_layers(
         layers.extend(_make_typography_layers(typography, "under_subject", W, H, total_ms, stepped_fps))
 
     def _add_over_typo():
+        rgba_specs = list(shot_spec.get("rgba_cutouts") or layout.get("rgba_cutouts") or [])
+        if rgba_specs:
+            layers.extend(_make_rgba_cutout_layers(rgba_specs, assets_dir, root, W, H, total_ms, stepped_fps))
         layers.extend(_make_typography_layers(typography, "over_subject", W, H, total_ms, stepped_fps))
         layers.extend(_make_typography_layers(typography, "hud", W, H, total_ms, stepped_fps))
 

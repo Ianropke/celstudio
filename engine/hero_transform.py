@@ -28,8 +28,27 @@ from engine.sketch_fusion import get_watercolor_bleed_noise
 from engine.studio_fabric import atomic_write_json, evict_lru_dir_cache
 from engine.subject_planes import extract_subject_planes
 
-TRANSFORM_CACHE_VERSION = "hero_transform/1.0"
+TRANSFORM_CACHE_VERSION = "hero_transform/1.1"
 DEFAULT_TRANSFORM_CACHE_MAX_BYTES = 512 * 1024 * 1024
+GEMINI_CUTOUT_MODEL = "gemini-nano-banana-3"
+
+
+def validate_transparent_rgba(im: Image.Image, min_transparent_ratio: float = 0.02) -> dict[str, Any]:
+    """Validate that an image has 4 channels (RGBA) with real alpha==0 transparent background pixels."""
+    has_4ch = im.mode == "RGBA"
+    if not has_4ch:
+        return {"valid": False, "mode": im.mode, "transparentRatio": 0.0, "opaqueRatio": 1.0, "reason": f"mode={im.mode} (not RGBA)"}
+    alpha = np.asarray(im.getchannel("A"), dtype=np.uint8)
+    zero_ratio = float((alpha == 0).mean())
+    opaque_ratio = float((alpha > 200).mean())
+    valid = (zero_ratio >= float(min_transparent_ratio)) and (opaque_ratio >= 0.01)
+    return {
+        "valid": valid,
+        "mode": "RGBA",
+        "transparentRatio": round(zero_ratio, 4),
+        "opaqueRatio": round(opaque_ratio, 4),
+        "reason": None if valid else f"insufficient transparent/opaque split (zero={zero_ratio:.4f}, opaque={opaque_ratio:.4f})",
+    }
 
 
 def _sha256_file(path: Path) -> str:
@@ -83,14 +102,40 @@ class LocalProceduralProvider(ImageTransformProvider):
     ) -> dict[str, Any]:
         p_low = str(prompt or "").lower()
         cfg = dict(params or {})
+        transparent_cutout = bool(cfg.get("transparent_cutout", False))
         out_path.parent.mkdir(parents=True, exist_ok=True)
 
-        planes = extract_subject_planes(src_path, root=root, mode="person", enable_depth=False)
+        planes = extract_subject_planes(
+            src_path,
+            root=root,
+            mode="person",
+            quality=str(cfg.get("quality") or "fast"),
+            enable_depth=False,
+        )
         with Image.open(planes["platePath"]) as pim:
             plate = pim.convert("RGBA")
         with Image.open(planes["fgCutoutPath"]) as fim:
             fg = fim.convert("RGBA")
         w, h = plate.size
+
+        if transparent_cutout:
+            # Deterministic offline RGBA cutout (alpha==0 background)
+            out_rgba = fg
+            if cfg.get("sticker_outline", False):
+                out_rgba = apply_material_stack(
+                    fg,
+                    [{"op": "cutout_sticker", "stroke_px": int(cfg.get("stroke_px", 10)), "stroke_color": cfg.get("stroke_color", "#FFFFFF")}],
+                )
+            out_rgba.save(out_path, format="PNG")
+            rgba_val = validate_transparent_rgba(out_rgba)
+            return {
+                "provider": self.name,
+                "localMode": "transparent_cutout",
+                "transparentCutout": True,
+                "rgbaValidation": rgba_val,
+                "segmentBackend": planes.get("segmentBackend"),
+                "preserveSubject": bool(preserve_subject),
+            }
 
         mode = str(cfg.get("local_mode") or "").strip().lower()
         if not mode:
@@ -226,12 +271,20 @@ class FlowBridgeProvider(ImageTransformProvider):
 
 
 class GeminiImageProvider(ImageTransformProvider):
-    """Opt-in Gemini REST image-editing adapter (reads GEMINI_API_KEY from environment only)."""
+    """Opt-in Gemini REST image-editing adapter (reads GEMINI_API_KEY / GOOGLE_API_KEY from env only).
+
+    Supports native RGBA transparent PNG cutouts via `gemini-nano-banana-3` when
+    `params={"transparent_cutout": True}` is set, with explicit RGBA alpha==0 validation
+    and automatic local BiRefNet-V2 matting fallback if an opaque RGB image is returned.
+    """
 
     name = "gemini"
 
+    def _api_key(self) -> str:
+        return (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip()
+
     def is_available(self) -> bool:
-        return bool(os.environ.get("GEMINI_API_KEY", "").strip())
+        return bool(self._api_key())
 
     def transform(
         self,
@@ -243,26 +296,34 @@ class GeminiImageProvider(ImageTransformProvider):
         params: dict[str, Any] | None = None,
         root: Path | None = None,
     ) -> dict[str, Any]:
-        api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+        api_key = self._api_key()
         if not api_key:
-            raise RuntimeError("GEMINI_API_KEY er ikke sat i miljøet.")
+            raise RuntimeError("GEMINI_API_KEY / GOOGLE_API_KEY er ikke sat i miljøet.")
         cfg = dict(params or {})
-        model = str(cfg.get("model") or "gemini-2.0-flash-exp-image-generation")
+        transparent_cutout = bool(cfg.get("transparent_cutout", False))
+        default_model = GEMINI_CUTOUT_MODEL if transparent_cutout else "gemini-2.0-flash-exp-image-generation"
+        model = str(cfg.get("model") or default_model)
         img_bytes = src_path.read_bytes()
         b64_img = base64.b64encode(img_bytes).decode("ascii")
         mime = "image/png" if src_path.suffix.lower() == ".png" else "image/jpeg"
 
-        body = {
+        eff_prompt = str(prompt)
+        if transparent_cutout and "transparent" not in eff_prompt.lower():
+            eff_prompt = f"{eff_prompt}. Output a clean isolated RGBA PNG cutout on a fully transparent (alpha=0) background."
+
+        body: dict[str, Any] = {
             "contents": [
                 {
                     "parts": [
-                        {"text": str(prompt)},
+                        {"text": eff_prompt},
                         {"inlineData": {"mimeType": mime, "data": b64_img}},
                     ]
                 }
             ],
             "generationConfig": {"responseModalities": ["TEXT", "IMAGE"]},
         }
+        if transparent_cutout:
+            body["generationConfig"]["responseMimeType"] = "image/png"
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
         req = urllib.request.Request(
             url,
@@ -285,6 +346,46 @@ class GeminiImageProvider(ImageTransformProvider):
         if not gen_bytes:
             raise RuntimeError("Gemini API returnerede ingen billeddata.")
 
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        if transparent_cutout:
+            with Image.open(io.BytesIO(gen_bytes)) as raw_im:
+                rgba_val = validate_transparent_rgba(raw_im)
+                if rgba_val["valid"]:
+                    raw_im.save(out_path, format="PNG")
+                    return {
+                        "provider": self.name,
+                        "model": model,
+                        "transparentCutout": True,
+                        "nativeRgba": True,
+                        "rgbaValidation": rgba_val,
+                        "preserveSubject": bool(preserve_subject),
+                        "isFallback": False,
+                    }
+                # Model returned opaque RGB -> automatically extract RGBA via local BiRefNet-V2
+                tmp_opaque = out_path.with_name(f"{out_path.stem}_opaque.png")
+                raw_im.convert("RGB").save(tmp_opaque, format="PNG")
+            planes = extract_subject_planes(
+                tmp_opaque, root=root, mode="foreground", quality=str(cfg.get("fallback_matting_quality") or "high"), enable_depth=False
+            )
+            with Image.open(planes["fgCutoutPath"]) as fg_im:
+                fg_rgba = fg_im.convert("RGBA")
+                fg_rgba.save(out_path, format="PNG")
+                final_val = validate_transparent_rgba(fg_rgba)
+            try:
+                tmp_opaque.unlink(missing_ok=True)
+            except Exception:
+                pass
+            return {
+                "provider": self.name,
+                "model": model,
+                "transparentCutout": True,
+                "nativeRgba": False,
+                "rgbaFallbackBackend": planes.get("segmentBackend"),
+                "rgbaValidation": final_val,
+                "preserveSubject": bool(preserve_subject),
+                "isFallback": True,
+            }
+
         with Image.open(io.BytesIO(gen_bytes)) as gim:
             gen = gim.convert("RGBA")
         if preserve_subject:
@@ -296,11 +397,11 @@ class GeminiImageProvider(ImageTransformProvider):
             fg_m = match_layer_lighting(fg, gen, (fg.size[0] * 0.5, fg.size[1] * 0.5), {"strength": 0.35})
             gen.alpha_composite(fg_m)
 
-        out_path.parent.mkdir(parents=True, exist_ok=True)
         gen.convert("RGB").save(out_path, format="PNG")
         return {
             "provider": self.name,
             "model": model,
+            "transparentCutout": False,
             "preserveSubject": bool(preserve_subject),
             "isFallback": False,
         }

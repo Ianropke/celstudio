@@ -74,7 +74,11 @@ def _make_session(kind: str):
     mp = model_path(kind)
     if not mp.is_file():
         raise FileNotFoundError(f"ONNX model missing: {mp}")
-    want = os.environ.get("CELSTUDIO_ORT_EP", "coreml").strip().lower()
+    # Note: ORT 1.32 CoreML EP introduces a spatial shift on BiRefNet-V2 Swin WindowPartition/Roll ops
+    # and is ~10x slower (41-95s vs 7.7s on ARM64 NEON CPU). Default matting to CPU EP with explicit log,
+    # while keeping CoreML EP (with static input shapes + disk cache) active for LaMa opset 17 inpainting.
+    default_ep = "cpu" if kind == "matting" else "coreml"
+    want = os.environ.get("CELSTUDIO_ORT_EP", default_ep).strip().lower()
     cache_dir = models_dir() / "coreml_cache" / kind
     cache_dir.mkdir(parents=True, exist_ok=True)
     so = ort.SessionOptions()
@@ -105,6 +109,7 @@ def _make_session(kind: str):
         "requestedEp": "cpu" if want == "cpu" else "coreml",
         "activeProviders": active,
         "activeEp": ep,
+        "epNote": "CPUExecutionProvider selected for BiRefNet-V2 (avoids ORT CoreML EP Swin spatial-shift bug; ~10x faster)" if (kind == "matting" and ep == "CPUExecutionProvider") else None,
         "sessionLoadSec": round(load_s, 3),
         "onnxruntime": ort.__version__,
     }

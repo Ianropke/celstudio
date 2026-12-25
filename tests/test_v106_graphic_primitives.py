@@ -188,9 +188,9 @@ def test_frame_echo_and_v106_direction_and_version():
         assert diff > 2.5, f"frameEcho did not blend temporal ghost trails (diff={diff:.2f})"
 
     # Version & cross-repo parity check
-    assert (Path(ROOT) / ".appversion").read_text(encoding="utf-8").strip() == "10.6.0"
+    assert (Path(ROOT) / ".appversion").read_text(encoding="utf-8").strip() == "11.0.0"
     init_res = mcp_server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-    assert init_res["result"]["serverInfo"]["version"] == "10.6.0"
+    assert init_res["result"]["serverInfo"]["version"] == "11.0.0"
     cut_dir = Path(ROOT).parent / "cutstudio" / "cutstudio"
     if cut_dir.is_dir():
         assert (Path(ROOT) / "engine" / "direction.py").read_bytes() == (cut_dir / "direction.py").read_bytes()
