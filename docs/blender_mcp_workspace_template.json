@@ -1,0 +1,27 @@
+{
+  "_comment": [
+    "DO NOT enable Blender MCP in the primary music-video workspace (conserves Antigravity's shared 20,000-token customization budget).",
+    "Copy ONE of the server entries below into a dedicated 3D prototyping workspace's mcp_config.json only.",
+    "WARNING: Never mix the official Blender Lab add-on/server with third-party mcp-for-blender add-ons in the same Blender profile."
+  ],
+  "mcpServers_primary_official_blender_lab": {
+    "blender": {
+      "command": "blender-mcp",
+      "args": ["--transport", "stdio"],
+      "env": {
+        "BLENDER_BIN": "/Applications/Blender.app/Contents/MacOS/Blender"
+      }
+    }
+  },
+  "mcpServers_alternative_mcp_for_blender": {
+    "blender": {
+      "command": "uvx",
+      "args": ["mcp-for-blender"],
+      "env": {
+        "DISABLE_TELEMETRY": "true",
+        "BLENDER_MCP_SAFE_MODE": "1",
+        "BLENDER_BIN": "/Applications/Blender.app/Contents/MacOS/Blender"
+      }
+    }
+  }
+}

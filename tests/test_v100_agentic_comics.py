@@ -804,7 +804,7 @@ def test_auto_subject_mask_and_mcp_stdio_dispatch():
             }},
         ])
         by_id = {r["id"]: r for r in resps}
-        assert by_id[1]["result"]["serverInfo"]["version"] == "11.0.0"
+        assert by_id[1]["result"]["serverInfo"]["version"] == "11.1.0"
         tlist = by_id[2]["result"]["tools"]
         assert len(tlist) == 60
         assert {"comic_book", "comic_qa", "comic_export", "create_film"} <= {t["name"] for t in tlist}

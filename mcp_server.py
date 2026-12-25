@@ -2233,7 +2233,7 @@ def handle_request(req: dict) -> dict | None:
             "result": {
                 "protocolVersion": proto,
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "celstudio", "version": "11.0.0"},
+                "serverInfo": {"name": "celstudio", "version": "11.1.0"},
             },
         }
     if method == "tools/list":

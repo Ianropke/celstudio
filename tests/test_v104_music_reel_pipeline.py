@@ -202,10 +202,10 @@ def test_build_reel_clips_and_mcp() -> None:
             wav = _make_multisection_track(tp / "song.wav", bpm=96.0)
 
             init_res = mcp_server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-            assert init_res["result"]["serverInfo"]["version"] == "11.0.0"
+            assert init_res["result"]["serverInfo"]["version"] == "11.1.0"
             tools_res = mcp_server.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
             tools = {t["name"]: t for t in tools_res["result"]["tools"]}
-            assert len(tools) == 61, f"Expected 61 CelStudio MCP tools, got {len(tools)}"
+            assert len(tools) == 62, f"Expected 62 CelStudio MCP tools, got {len(tools)}"
             assert "build_reel_clips" in tools
             assert "resolve_song_guide" in tools
 

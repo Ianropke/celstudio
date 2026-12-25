@@ -242,10 +242,10 @@ def _run_blender_batch(
             blender_bin,
             "-b",
             "--factory-startup",
-            "-P",
-            str(script_path),
             "--python-exit-code",
             "1",
+            "-P",
+            str(script_path),
             "--",
             str(job_p),
         ]

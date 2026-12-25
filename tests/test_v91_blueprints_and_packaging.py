@@ -131,7 +131,7 @@ def test_mcp_v91_blueprints():
             _make_sample_photos(mdir, count=2)
             mcp_server.ROOT = tmp
             init_res = mcp_server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-            assert init_res["result"]["serverInfo"]["version"] == "11.0.0"
+            assert init_res["result"]["serverInfo"]["version"] == "11.1.0"
             tools_res = mcp_server.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
             tools = {t["name"]: t for t in tools_res["result"]["tools"]}
             assert len(tools) == 60, f"Expected 60 MCP tools, got {len(tools)}"

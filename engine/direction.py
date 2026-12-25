@@ -84,6 +84,8 @@ SUPPORTED_TRIGGER_FX = {
 SUPPORTED_ECHO_BLEND_MODES = {"alpha", "screen", "lighten"}
 
 SUPPORTED_Z_BANDS = {"under_subject", "over_subject", "hud"}
+SUPPORTED_BLENDER_TEMPLATES = {"cel_3d_typography", "style_atome_stage", "splat_camera_pass"}
+SUPPORTED_BLENDER_Z_BANDS = {"under_subject", "over_subject", "hud", "full_clip"}
 
 SUPPORTED_HERO_PROVIDERS = {"auto", "local", "flow", "gemini"}
 
@@ -180,6 +182,34 @@ def _validate_frame_echo(echo_cfg: Any, ctx_label: str, errors: list[str]) -> di
     norm["frames"] = frames
     norm["decay"] = decay
     norm["blend_mode"] = bm
+    return norm
+
+
+def _validate_blender_3d(cfg: Any, ctx_label: str, errors: list[str]) -> dict[str, Any] | None:
+    if cfg is None:
+        return None
+    if not isinstance(cfg, dict):
+        errors.append(f"{ctx_label} skal være et objekt.")
+        return None
+    norm = copy.deepcopy(cfg)
+    tpl = str(norm.get("template") or "").strip()
+    if not tpl:
+        errors.append(f"{ctx_label}.template er påkrævet.")
+    elif tpl not in SUPPORTED_BLENDER_TEMPLATES and not tpl.endswith(".py"):
+        errors.append(
+            f"{ctx_label}.template ukendt: '{tpl}' (brug en af {sorted(SUPPORTED_BLENDER_TEMPLATES)} eller en .py-sti)."
+        )
+    zb = str(norm.get("z_band") or ("under_subject" if tpl == "cel_3d_typography" else "full_clip")).strip().lower()
+    if zb not in SUPPORTED_BLENDER_Z_BANDS:
+        errors.append(f"{ctx_label}.z_band ukendt: '{zb}'.")
+    mbf = int(norm.get("max_batch_frames", 60))
+    if mbf < 1 or mbf > 60:
+        errors.append(f"{ctx_label}.max_batch_frames ({mbf}) skal ligge i 1..60 (8 GB M1 RAM-grænse).")
+    norm["template"] = tpl
+    norm["z_band"] = zb
+    norm["max_batch_frames"] = mbf
+    if norm.get("params") is not None and not isinstance(norm["params"], dict):
+        errors.append(f"{ctx_label}.params skal være et objekt.")
     return norm
 
 
@@ -495,6 +525,8 @@ def validate_direction(direction_or_path: dict[str, Any] | str | Path) -> dict[s
             norm_a["shape_mask"] = _validate_shape_mask(norm_a["shape_mask"], f"acts[{i}].shape_mask", errors)
         if norm_a.get("frame_echo") is not None:
             norm_a["frame_echo"] = _validate_frame_echo(norm_a["frame_echo"], f"acts[{i}].frame_echo", errors)
+        if norm_a.get("blender_3d") is not None:
+            norm_a["blender_3d"] = _validate_blender_3d(norm_a["blender_3d"], f"acts[{i}].blender_3d", errors)
         acts.append(norm_a)
 
     is_ease_v2 = (version == DIRECTION_VERSION_V2) or (
@@ -568,6 +600,8 @@ def validate_direction(direction_or_path: dict[str, Any] | str | Path) -> dict[s
             norm_s["shape_mask"] = _validate_shape_mask(norm_s["shape_mask"], f"shots[{i}].shape_mask", errors)
         if norm_s.get("frame_echo") is not None:
             norm_s["frame_echo"] = _validate_frame_echo(norm_s["frame_echo"], f"shots[{i}].frame_echo", errors)
+        if norm_s.get("blender_3d") is not None:
+            norm_s["blender_3d"] = _validate_blender_3d(norm_s["blender_3d"], f"shots[{i}].blender_3d", errors)
         shots.append(norm_s)
         if events_out is not None and norm_s.get("id"):
             events_out[str(norm_s["id"])] = norm_s
@@ -689,6 +723,7 @@ def resolve_shot_plan(
         material_morph = copy.deepcopy(explicit.get("material_morph") if explicit.get("material_morph") is not None else act.get("material_morph"))
         shape_mask = copy.deepcopy(explicit.get("shape_mask") if explicit.get("shape_mask") is not None else act.get("shape_mask"))
         frame_echo = copy.deepcopy(explicit.get("frame_echo") if explicit.get("frame_echo") is not None else act.get("frame_echo"))
+        blender_3d = copy.deepcopy(explicit.get("blender_3d") if explicit.get("blender_3d") is not None else act.get("blender_3d"))
 
         resolved.append({
             "index": idx,
@@ -709,6 +744,7 @@ def resolve_shot_plan(
             "material_morph": material_morph,
             "shape_mask": shape_mask,
             "frame_echo": frame_echo,
+            "blender_3d": blender_3d,
             "film_grade": film_grade,
             "beat_triggers": triggers,
             "typography": typography,
@@ -722,6 +758,7 @@ def resolve_shot_plan(
                 or any(str(m.get("target_layer") or "all") in ("fg_only", "inpainted_bg_only") for m in glob_mats)
                 or layout.get("breakout")
                 or layout.get("type") == "cutout_world"
+                or (isinstance(blender_3d, dict) and str(blender_3d.get("z_band") or "") == "under_subject")
                 or any(str(t.get("z_band") or "") == "under_subject" for t in typography)
                 or any(str(tr.get("target") or "") in ("fg", "bg") for tr in triggers)
             ),
