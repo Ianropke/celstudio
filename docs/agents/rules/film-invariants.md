@@ -40,15 +40,17 @@ These 7 invariants govern every animated film, editorial short, and Reel. Techni
 - Never morph squares/rounded rectangles into circles across a cutaway unless depicting an explicit, intentional conceptual transformation.
 - Keep context layers (the visible physical world) clearly separated from domain layers (the system/idea actually changing), and name the domain unambiguously on screen within the first 3 seconds.
 
-## 5. Real Cel Acting & Living Worlds (Zero "Breathing-Scale")
+## 5. Real Cel Acting, Universal World Aliveness & Physical Causality
 
 - **Total ban on "breathing-scale" hacks:** Never simulate life by uniformly scaling a static PNG cutout up and down.
 - Hero character beats require genuine **16–24 fps keyed cel sequences** (`import_chroma_action`) exhibiting anticipation, arcs, follow-through, motivated blinks at thought shifts (**3–5f down, 1–2f closed, 2–4f up**), eye-lead (eyes move before head/hand), and calm moving holds.
-- Every environment scene must implement a **3-layer motion hierarchy**:
+- **Universal 3-layer motion & world-aliveness hierarchy (never a "frozen diorama"):** Every narrative environment scene (`≥ 2 s`) must feel physically inhabited according to **its own real-world setting, season, weather, and time of day**:
   1. **Primary** (max 1 hero action per shot),
-  2. **Secondary** (supporting props, steam, telemetry, indicator reaction),
-  3. **Ambient Life** (low-contrast living background: trains, cyclists, pedestrians, water shimmer, clouds).
-- Build intentional stillness (*Ma*): **0.5–1.0 s** hold (12–24f) after key reveals and **1–2 s** calm poster-frame hold at the end.
+  2. **Secondary** (micro-physics & follow-through: hair, clothing, cables, straps, foliage, curtains, water/liquids, steam/smoke, dust, props, telemetry),
+  3. **Ambient Life** — at least **2 distinct, low-contrast context-matched layers** (e.g., *city*: traffic/cyclists/pedestrians/trains/signals; *nature/travel*: wind in leaves/grass, clouds, water ripples/waves, birds/insects, distant boats/hikers; *indoor/work/home*: airflow in curtains/plants, subtle screens, steam, drifting window shadows, dust motes; *stage/music*: crowd sway, haze, shifting beams, lens glare).
+- **Optical, light, reflection, shadow & lens causality:** Keep one consistent light direction, elevation, and color temperature across hero, props, and environment. Active light events (sun, clouds, lamps, vehicles, beams, signals) must cast subtle plausible sweeps, specular reflections, bounce glow, or shadow response on nearby surfaces. Match atmospheric haze, DOF falloff, grain, and grade across mixed 2D/3D/live-action layers.
+- **Physical anchoring, occlusion, camera-lock & temporal naturalness:** Every added object, light, glow, shadow, particle, reflection, or diegetic graphic must sit precisely on/in its real surface or depth plane (zero floating sky dots, zero misaligned paste-on squares), obey foreground/background occlusion, and **move accurately with camera pan/tilt/zoom/parallax/3D motion**. Motion speed, cadence, and object permanence must stay natural with organic variation (no robotic synchronized metronome blinking, popping, reversing, or abrupt loop seams).
+- **Intentional stillness exception (*Ma*):** Build purposeful stillness — **0.5–1.0 s** hold (12–24f) after key reveals and **1–2 s** calm poster-frame hold at the end. Deliberate artistic stillness (*La Jetée*, `a24-ecm-minimal`, intentional `freeze_frame`) is **never** a defect; only **accidental** frozen backgrounds in active real-world settings are defects.
 
 ## 6. Physical Topology & Tangent Ban (Before Video Credits)
 

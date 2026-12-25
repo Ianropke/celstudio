@@ -2,10 +2,11 @@
 """Extract deterministic visual review strips from any MP4/MOV for film-critic VQQA audits.
 
 Outputs inside --out-dir:
-  - 01_motion_strip.png       (4-col grid of evenly spaced frames across the full film)
-  - 02_transition_strips.png  (5-col rows: PRE-CLEAR -300ms | START | MID | END | POST +350ms)
-  - 03_mobile_360px_strip.png (2-col grid at exact 360 px native cell width)
-  - probe_summary.json        (ffprobe metadata, volumedetect, detected transitions, paths)
+  - 01_motion_strip.png          (4-col grid of evenly spaced frames across the full film)
+  - 02_transition_strips.png     (5-col rows: PRE-CLEAR -300ms | START | MID | END | POST +350ms)
+  - 03_mobile_360px_strip.png    (2-col grid at exact 360 px native cell width)
+  - 04_scene_aliveness_strips.png (5-col rows per scene >= 1.8 s: 4 intra-scene frames | motion heatmap)
+  - probe_summary.json           (ffprobe metadata, volumedetect, transitions, scene_aliveness stats)
 """
 
 from __future__ import annotations
@@ -23,6 +24,11 @@ from pathlib import Path
 from typing import Any
 
 from PIL import Image, ImageDraw, ImageFont
+
+try:
+    import numpy as np  # type: ignore
+except ImportError:
+    np = None  # Pure-Python fallback handled below if needed
 
 
 def _bin(name: str) -> str:
@@ -426,6 +432,165 @@ def build_mobile_360_strip(
     return {"path": str(out_path), "samples": len(picks), "cell_w": cell_w, "width": sheet_w, "height": sheet_h}
 
 
+def _compute_motion_heatmap_and_stats(
+    frames: list[Image.Image],
+    exclude_top_pct: float = 0.14,
+    exclude_bottom_pct: float = 0.0,
+) -> tuple[Image.Image, dict[str, float | bool]]:
+    """Compute per-pixel temporal std heatmap & world-region motion stats across intra-scene frames."""
+    w, h = frames[0].size
+    y0 = max(0, min(h - 1, int(round(h * max(0.0, min(0.45, exclude_top_pct))))))
+    y1 = max(y0 + 1, min(h, int(round(h * (1.0 - max(0.0, min(0.45, exclude_bottom_pct)))))))
+
+    if np is not None:
+        stack = np.stack([np.asarray(im.convert("RGB"), dtype=np.float32) for im in frames], axis=0)
+        diff_map = np.std(stack, axis=0).mean(axis=2)  # (H, W)
+        roi = diff_map[y0:y1, :]
+        moving_pct = float((roi > 6.0).mean() * 100.0)
+        strong_pct = float((roi > 15.0).mean() * 100.0)
+        mean_std = float(roi.mean())
+
+        norm = np.clip(diff_map / 28.0, 0.0, 1.0)
+        hm = np.zeros((h, w, 3), dtype=np.uint8)
+        hm[..., 0] = np.clip(norm * 2.2 * 255.0, 0, 255).astype(np.uint8)
+        hm[..., 1] = np.clip((norm - 0.35) * 2.0 * 255.0, 0, 255).astype(np.uint8)
+        hm[..., 2] = np.clip((1.0 - norm) * 80.0, 0, 80).astype(np.uint8)
+        hm_img = Image.fromarray(hm, mode="RGB")
+    else:
+        # Lightweight fallback when numpy is unavailable
+        from PIL import ImageChops, ImageStat
+        acc = Image.new("L", (w, h), 0)
+        for im in frames[1:]:
+            d = ImageChops.difference(frames[0].convert("L"), im.convert("L"))
+            acc = ImageChops.lighter(acc, d)
+        roi_img = acc.crop((0, y0, w, y1))
+        mean_std = float(ImageStat.Stat(roi_img).mean[0]) * 0.5
+        hist = roi_img.histogram()
+        total_px = max(1, roi_img.size[0] * roi_img.size[1])
+        moving_pct = float(sum(hist[12:]) / total_px * 100.0)
+        strong_pct = float(sum(hist[30:]) / total_px * 100.0)
+        hm_img = Image.merge("RGB", (acc.point(lambda v: min(255, int(v * 3.0))), acc.point(lambda v: min(255, max(0, (v - 18) * 3))), acc.point(lambda v: max(0, 80 - v * 2))))
+
+    return hm_img, {
+        "moving_px_pct": round(moving_pct, 2),
+        "strong_px_pct": round(strong_pct, 2),
+        "mean_std": round(mean_std, 2),
+        "low_motion_flag": bool(moving_pct < 5.0 and mean_std < 2.2),
+    }
+
+
+def build_scene_aliveness_strips(
+    video_path: Path,
+    tmp_dir: Path,
+    out_path: Path,
+    transitions: list[dict[str, Any]],
+    duration_s: float,
+    *,
+    exclude_top_pct: float = 0.14,
+    exclude_bottom_pct: float = 0.0,
+    cell_w: int = 280,
+    max_scenes: int = 10,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Extract 4 intra-scene timestamps + temporal std motion heatmap for every scene >= 1.8 s."""
+    segments: list[tuple[str, float, float]] = []
+    if transitions:
+        starts = [0.0] + [float(tr["t_start_s"]) for tr in transitions]
+        ends = [float(tr["t_start_s"]) for tr in transitions] + [duration_s]
+        trans_durs = [0.0] + [float(tr.get("trans_s") or 0.0) for tr in transitions]
+        for i, (a, b) in enumerate(zip(starts, ends)):
+            pad_in = max(0.35, trans_durs[i] + 0.15) if i > 0 else 0.35
+            pad_out = 0.45 if i < len(starts) - 1 else 0.25
+            sa = min(b, a + pad_in)
+            sb = max(sa, b - pad_out)
+            if sb - sa >= 1.4:
+                sid = (
+                    transitions[i - 1].get("scene_id")
+                    if (i > 0 and transitions[i - 1].get("scene_id"))
+                    else f"S{i + 1}"
+                )
+                segments.append((str(sid), sa, sb))
+    else:
+        # Single-shot or undetected slow dissolve: inspect 3 equal segments across the film
+        chunk = max(1.8, duration_s / 3.0)
+        cur = 0.25
+        idx = 1
+        while cur + 1.4 <= duration_s and idx <= 3:
+            nxt = min(duration_s - 0.20, cur + chunk)
+            segments.append((f"SEG{idx}", cur, nxt))
+            cur = nxt
+            idx += 1
+
+    if not segments:
+        segments = [("FULL", 0.0, max(0.2, duration_s - 0.1))]
+    if len(segments) > max_scenes:
+        pick = sorted({0, len(segments) - 1, *[int(round(i * (len(segments) - 1) / (max_scenes - 1))) for i in range(max_scenes)]})
+        segments = [segments[i] for i in pick]
+
+    pad = 8
+    label_h = 24
+    banner_h = 34
+    cols = 5
+    f = _font(12)
+    f_title = _font(14)
+
+    probe_im = _fit_width(_extract_frame(video_path, 0.0, tmp_dir, "al_probe", duration_s), cell_w)
+    cell_h = probe_im.size[1]
+    sheet_w = pad + cols * (cell_w + pad)
+    row_h = banner_h + label_h + cell_h + pad
+    sheet_h = pad + len(segments) * row_h
+    sheet = Image.new("RGB", (sheet_w, sheet_h), (12, 13, 17))
+    draw = ImageDraw.Draw(sheet)
+    stats_list: list[dict[str, Any]] = []
+
+    for ri, (label, sa, sb) in enumerate(segments):
+        times = [sa + (sb - sa) * k / 3.0 for k in range(4)]
+        raw_frames = [_extract_frame(video_path, t, tmp_dir, f"al_{ri}_{k}", duration_s) for k, t in enumerate(times)]
+        small_frames = [_fit_width(im, cell_w) for im in raw_frames]
+        hm_img, st = _compute_motion_heatmap_and_stats(
+            small_frames, exclude_top_pct=exclude_top_pct, exclude_bottom_pct=exclude_bottom_pct
+        )
+        stat_entry: dict[str, Any] = {
+            "label": label,
+            "t_start_s": round(sa, 3),
+            "t_end_s": round(sb, 3),
+            **st,
+        }
+        stats_list.append(stat_entry)
+
+        flag_txt = " · LOW_MOTION (check intentional Ma vs. frozen diorama)" if st["low_motion_flag"] else ""
+        title = (
+            f"{label} · {_fmt_time(sa)}–{_fmt_time(sb)} · "
+            f"moving={st['moving_px_pct']:.1f}% · strong={st['strong_px_pct']:.1f}% · std={st['mean_std']:.2f}{flag_txt}"
+        )
+        ry = pad + ri * row_h
+        banner_bg = (68, 38, 28) if st["low_motion_flag"] else (32, 42, 54)
+        draw.rectangle((pad, ry, sheet_w - pad, ry + banner_h - 4), fill=banner_bg)
+        draw.text((pad + 8, ry + 7), title, font=f_title, fill=(245, 247, 250))
+
+        for ci, (im, t) in enumerate(zip(small_frames, times)):
+            x = pad + ci * (cell_w + pad)
+            y = ry + banner_h
+            _draw_label_bar(draw, x, y, cell_w, f"T{ci + 1} · {_fmt_time(t)}", f)
+            sheet.paste(im, (x, y + label_h))
+
+        hx = pad + 4 * (cell_w + pad)
+        hy = ry + banner_h
+        _draw_label_bar(draw, hx, hy, cell_w, f"HEATMAP · {st['moving_px_pct']:.1f}% (>6)", f, fg=(255, 215, 110))
+        sheet.paste(hm_img, (hx, hy + label_h))
+
+    sheet.save(out_path, "PNG", optimize=True)
+    meta = {
+        "path": str(out_path),
+        "scenes": len(segments),
+        "exclude_top_pct": exclude_top_pct,
+        "exclude_bottom_pct": exclude_bottom_pct,
+        "cell_w": cell_w,
+        "width": sheet_w,
+        "height": sheet_h,
+    }
+    return meta, stats_list
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Build mute-first review strips for film-critic VQQA.")
     parser.add_argument("--input", required=True, help="Path to MP4/MOV video file")
@@ -433,6 +598,9 @@ def main() -> int:
     parser.add_argument("--film-json", default=None, help="Optional CelStudio film.json for exact cut boundaries")
     parser.add_argument("--cuts", default=None, help="Optional comma-separated cut timestamps in seconds (e.g. 7.0,14.0)")
     parser.add_argument("--motion-samples", type=int, default=12, help="Frames in 01_motion_strip.png (default 12)")
+    parser.add_argument("--skip-aliveness", action="store_true", help="Skip 04_scene_aliveness_strips.png generation")
+    parser.add_argument("--exclude-top-pct", type=float, default=0.14, help="Top caption fraction excluded from motion stats (default 0.14)")
+    parser.add_argument("--exclude-bottom-pct", type=float, default=0.0, help="Bottom subtitle fraction excluded from motion stats (default 0.0)")
     args = parser.parse_args()
 
     video_path = Path(args.input).expanduser().resolve()
@@ -485,15 +653,29 @@ def main() -> int:
         mobile_meta = build_mobile_360_strip(
             video_path, tmp_dir, out_dir / "03_mobile_360px_strip.png", transitions, duration_s
         )
+        aliveness_meta = None
+        aliveness_stats: list[dict[str, Any]] = []
+        if not args.skip_aliveness:
+            aliveness_meta, aliveness_stats = build_scene_aliveness_strips(
+                video_path,
+                tmp_dir,
+                out_dir / "04_scene_aliveness_strips.png",
+                transitions,
+                duration_s,
+                exclude_top_pct=args.exclude_top_pct,
+                exclude_bottom_pct=args.exclude_bottom_pct,
+            )
 
     summary = {
         "probe": probe,
         "film_json_used": str(film_json_path) if film_json_path else None,
         "transitions": transitions,
+        "scene_aliveness": aliveness_stats,
         "outputs": {
             "motion_strip": motion_meta,
             "transition_strips": trans_meta,
             "mobile_360px_strip": mobile_meta,
+            "scene_aliveness_strips": aliveness_meta,
         },
     }
     summary_path = out_dir / "probe_summary.json"
