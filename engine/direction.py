@@ -16,6 +16,7 @@ DIRECTION_VERSION = "1.0"
 DIRECTION_VERSION_V2 = "2.0"
 SUPPORTED_DIRECTION_VERSIONS = {"1.0", "1.1", "2.0"}
 SUPPORTED_RENDER_PROFILES = {"proxy", "master"}
+SUPPORTED_PACING_MODES = {"beat_synced", "scene_timed"}
 PROXY_FPS = 15
 PROXY_DIMENSIONS: dict[str, tuple[int, int]] = {
     "9:16": (540, 960),
@@ -317,6 +318,85 @@ def _validate_visual_glue(vg_cfg: Any, errors: list[str]) -> dict[str, Any] | No
             f"visual_glue.grade_preset ukendt: '{grade}' (brug en af {sorted(SUPPORTED_VISUAL_GLUE_GRADES)})."
         )
     norm["grade_preset"] = grade
+    return norm
+
+
+def _validate_audio_mix(cfg: Any, errors: list[str]) -> dict[str, Any] | None:
+    if cfg is None:
+        return None
+    if not isinstance(cfg, dict):
+        errors.append("'audio_mix' skal være et objekt.")
+        return None
+    norm = copy.deepcopy(cfg)
+
+    mt = norm.get("music_track")
+    if mt is not None:
+        if not isinstance(mt, dict):
+            errors.append("audio_mix.music_track skal være et objekt.")
+        else:
+            m_norm = copy.deepcopy(mt)
+            if not str(m_norm.get("path") or "").strip():
+                errors.append("audio_mix.music_track.path er påkrævet.")
+            m_norm["volume_db"] = float(m_norm.get("volume_db", -6.0) if m_norm.get("volume_db") is not None else -6.0)
+            m_norm["fade_in_sec"] = max(0.0, float(m_norm.get("fade_in_sec", 0.5) if m_norm.get("fade_in_sec") is not None else 0.5))
+            m_norm["fade_out_sec"] = max(0.0, float(m_norm.get("fade_out_sec", 1.0) if m_norm.get("fade_out_sec") is not None else 1.0))
+            in_s = float(m_norm.get("in_sec", 0.0) if m_norm.get("in_sec") is not None else 0.0)
+            if in_s < 0.0:
+                errors.append(f"audio_mix.music_track.in_sec ({in_s}) skal være >= 0.0.")
+            m_norm["in_sec"] = in_s
+            norm["music_track"] = m_norm
+
+    vo = norm.get("voiceover_track")
+    if vo is not None:
+        if not isinstance(vo, dict):
+            errors.append("audio_mix.voiceover_track skal være et objekt.")
+        else:
+            v_norm = copy.deepcopy(vo)
+            if not str(v_norm.get("path") or "").strip():
+                errors.append("audio_mix.voiceover_track.path er påkrævet.")
+            v_norm["volume_db"] = float(v_norm.get("volume_db", 0.0) if v_norm.get("volume_db") is not None else 0.0)
+            st_s = float(v_norm.get("start_sec", 0.0) if v_norm.get("start_sec") is not None else 0.0)
+            if st_s < 0.0:
+                errors.append(f"audio_mix.voiceover_track.start_sec ({st_s}) skal være >= 0.0.")
+            v_norm["start_sec"] = st_s
+            v_norm["fade_in_sec"] = max(0.0, float(v_norm.get("fade_in_sec", 0.05) if v_norm.get("fade_in_sec") is not None else 0.05))
+            v_norm["fade_out_sec"] = max(0.0, float(v_norm.get("fade_out_sec", 0.1) if v_norm.get("fade_out_sec") is not None else 0.1))
+            norm["voiceover_track"] = v_norm
+
+    norm["keep_clip_ambient"] = bool(norm.get("keep_clip_ambient", False))
+    norm["ambient_gain_db"] = float(norm.get("ambient_gain_db", -8.0) if norm.get("ambient_gain_db") is not None else -8.0)
+
+    duck = norm.get("ducking")
+    if duck is None:
+        norm["ducking"] = {
+            "enabled": True,
+            "threshold_db": -28.0,
+            "reduction_db": -12.0,
+            "attack_ms": 80,
+            "release_ms": 450,
+        }
+    elif not isinstance(duck, dict):
+        errors.append("audio_mix.ducking skal være et objekt.")
+    else:
+        d_norm = copy.deepcopy(duck)
+        d_norm["enabled"] = bool(d_norm.get("enabled", True))
+        thr = float(d_norm.get("threshold_db", -28.0) if d_norm.get("threshold_db") is not None else -28.0)
+        if thr < -60.0 or thr > 0.0:
+            errors.append(f"audio_mix.ducking.threshold_db ({thr}) skal ligge i [-60.0, 0.0].")
+        red = float(d_norm.get("reduction_db", -12.0) if d_norm.get("reduction_db") is not None else -12.0)
+        if red > 0.0:
+            errors.append(f"audio_mix.ducking.reduction_db ({red}) skal være <= 0.0.")
+        att = float(d_norm.get("attack_ms", 80) if d_norm.get("attack_ms") is not None else 80)
+        rel = float(d_norm.get("release_ms", 450) if d_norm.get("release_ms") is not None else 450)
+        if att <= 0.0:
+            errors.append(f"audio_mix.ducking.attack_ms ({att}) skal være > 0.")
+        if rel <= 0.0:
+            errors.append(f"audio_mix.ducking.release_ms ({rel}) skal være > 0.")
+        d_norm["threshold_db"] = thr
+        d_norm["reduction_db"] = red
+        d_norm["attack_ms"] = att
+        d_norm["release_ms"] = rel
+        norm["ducking"] = d_norm
     return norm
 
 
@@ -719,6 +799,12 @@ def validate_direction(direction_or_path: dict[str, Any] | str | Path) -> dict[s
         errors.append(str(exc))
         render_profile = "master"
 
+    pacing_mode = str(raw.get("pacing_mode") or "beat_synced").strip().lower()
+    if pacing_mode not in SUPPORTED_PACING_MODES:
+        errors.append(
+            f"Ukendt pacing_mode '{pacing_mode}' (brug en af {sorted(SUPPORTED_PACING_MODES)})."
+        )
+
     max_hero = int(raw.get("max_hero_transforms", 6))
     if max_hero < 0 or max_hero > 32:
         errors.append("max_hero_transforms skal ligge i intervallet 0..32.")
@@ -898,6 +984,7 @@ def validate_direction(direction_or_path: dict[str, Any] | str | Path) -> dict[s
 
     lyrics_norm = _validate_lyrics_cfg(raw.get("lyrics"), errors)
     visual_glue_norm = _validate_visual_glue(raw.get("visual_glue"), errors)
+    audio_mix_norm = _validate_audio_mix(raw.get("audio_mix"), errors)
 
     if errors:
         raise ValueError("Ugyldig MusicVideoDirection:\n - " + "\n - ".join(errors))
@@ -909,6 +996,7 @@ def validate_direction(direction_or_path: dict[str, Any] | str | Path) -> dict[s
         "aspect": aspect,
         "fps": fps,
         "render_profile": render_profile,
+        "pacing_mode": pacing_mode,
         "handle_pre_ms": max(0, int(raw.get("handle_pre_ms", 250))),
         "handle_post_ms": max(0, int(raw.get("handle_post_ms", 500))),
         "max_hero_transforms": max_hero,
@@ -924,6 +1012,8 @@ def validate_direction(direction_or_path: dict[str, Any] | str | Path) -> dict[s
         out_doc["lyrics"] = lyrics_norm
     if visual_glue_norm is not None:
         out_doc["visual_glue"] = visual_glue_norm
+    if audio_mix_norm is not None:
+        out_doc["audio_mix"] = audio_mix_norm
     return out_doc
 
 
@@ -954,10 +1044,10 @@ def _match_act_for_segment(
 
 def resolve_shot_plan(
     direction: dict[str, Any],
-    beat_map: dict[str, Any],
+    beat_map: dict[str, Any] | None = None,
     fallback_images: list[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Merge beat_map.segments + acts defaults + explicit shot overrides into concrete shot specs."""
+    """Merge beat_map.segments (optional under scene_timed/explicit durations) + acts defaults + shot overrides."""
     d = validate_direction(direction)
     acts = d["acts"]
     acts_by_id = {a["id"]: a for a in acts}
@@ -966,9 +1056,42 @@ def resolve_shot_plan(
         for sh in d["shots"]
         if sh.get("segment_index") is not None
     }
-    sections = list(beat_map.get("sections") or [])
-    bsegs = list(beat_map.get("segments") or [])
+    bmap = beat_map if isinstance(beat_map, dict) else {}
+    sections = list(bmap.get("sections") or [])
+    bsegs = list(bmap.get("segments") or [])
     imgs = list(fallback_images or [])
+
+    if not bsegs:
+        has_explicit_durs = any(
+            sh.get("duration_sec") is not None or sh.get("duration_ms") is not None
+            for sh in d["shots"]
+        )
+        if d.get("pacing_mode", "beat_synced") == "beat_synced" and not has_explicit_durs:
+            raise ValueError(
+                "resolve_shot_plan kræver beat_map med segments når pacing_mode='beat_synced' "
+                "og ingen shots angiver duration_sec/duration_ms."
+            )
+        cursor_s = 0.0
+        n_shots = max(1, len(d["shots"]))
+        synthesized: list[dict[str, Any]] = []
+        for si in range(n_shots):
+            sh = d["shots"][si] if si < len(d["shots"]) else {}
+            if sh.get("duration_sec") is not None:
+                dur_s = max(0.3, float(sh["duration_sec"]))
+            elif sh.get("duration_ms") is not None:
+                dur_s = max(0.3, float(sh["duration_ms"]) / 1000.0)
+            elif sh.get("trim_end_sec") is not None:
+                dur_s = max(0.3, float(sh["trim_end_sec"]) - float(sh.get("trim_start_sec", 0.0) or 0.0))
+            else:
+                dur_s = 3.0
+            synthesized.append({
+                "start_sec": round(cursor_s, 4),
+                "end_sec": round(cursor_s + dur_s, 4),
+                "energy_tier": str(sh.get("energy_tier") or "rising"),
+                "section_label": str(sh.get("section_label") or sh.get("act_id") or "scene"),
+            })
+            cursor_s += dur_s
+        bsegs = synthesized
 
     def _section_index_at(t_sec: float) -> int:
         for si, sec in enumerate(sections):
@@ -986,6 +1109,16 @@ def resolve_shot_plan(
         sec_idx = _section_index_at(s0)
 
         explicit = shots_by_idx.get(idx) or (d["shots"][idx] if idx < len(d["shots"]) and d["shots"][idx].get("segment_index") is None else {})
+        if d.get("pacing_mode") == "scene_timed":
+            if explicit.get("duration_sec") is not None:
+                dur_ms = max(300, int(round(float(explicit["duration_sec"]) * 1000.0)))
+                s1 = s0 + dur_ms / 1000.0
+            elif explicit.get("duration_ms") is not None:
+                dur_ms = max(300, int(round(float(explicit["duration_ms"]))))
+                s1 = s0 + dur_ms / 1000.0
+            elif explicit.get("trim_end_sec") is not None and not bmap.get("segments"):
+                dur_ms = max(300, int(round(max(0.3, float(explicit["trim_end_sec"]) - float(explicit.get("trim_start_sec", 0.0) or 0.0)) * 1000.0)))
+                s1 = s0 + dur_ms / 1000.0
         act = (
             acts_by_id.get(str(explicit["act_id"]))
             if explicit.get("act_id")
@@ -1040,8 +1173,8 @@ def resolve_shot_plan(
             "beat_start_sec": round(s0, 4),
             "beat_end_sec": round(s1, 4),
             "active_duration_ms": dur_ms,
-            "duration_sec": explicit.get("duration_sec"),
-            "duration_ms": explicit.get("duration_ms"),
+            "duration_sec": float(explicit["duration_sec"]) if explicit.get("duration_sec") is not None else round(dur_ms / 1000.0, 4),
+            "duration_ms": int(explicit["duration_ms"]) if explicit.get("duration_ms") is not None else int(dur_ms),
             "source_type": src_type,
             "source_video": src_video,
             "trim_start_sec": float(explicit.get("trim_start_sec", 0.0) or 0.0),

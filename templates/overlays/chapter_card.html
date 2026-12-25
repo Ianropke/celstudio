@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Chapter Card — Offline Studio Overlay</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: transparent !important;
+      font-family: "CormorantGaramond-Variable", "ArchivoBlack-Regular", Georgia, serif;
+      -webkit-font-smoothing: antialiased;
+    }
+    #stage {
+      position: relative;
+      width: 100%;
+      height: 100%;
+      background: transparent;
+    }
+    #card {
+      position: absolute;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      text-align: center;
+      border-radius: 16px;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      will-change: transform, opacity;
+      box-shadow: 0 6px 16px rgba(0, 0, 0, 0.30);
+    }
+    #chapter-num {
+      font-family: "IBMPlexMono-Regular", "IBMPlexMono-Bold", monospace;
+      font-weight: 600;
+      letter-spacing: 0.24em;
+      text-transform: uppercase;
+    }
+    #divider {
+      height: 2px;
+      border-radius: 999px;
+      opacity: 0.85;
+    }
+    #title {
+      margin: 0;
+      font-family: "CormorantGaramond-Variable", "ArchivoBlack-Regular", Georgia, serif;
+      font-weight: 700;
+      line-height: 1.06;
+      letter-spacing: -0.01em;
+    }
+    #subtitle {
+      font-family: "IBMPlexMono-Regular", "Inter-Variable", sans-serif;
+      font-weight: 400;
+      line-height: 1.35;
+      opacity: 0.86;
+      letter-spacing: 0.03em;
+    }
+  </style>
+</head>
+<body>
+  <div id="stage">
+    <div id="card">
+      <div id="chapter-num"></div>
+      <div id="divider"></div>
+      <h1 id="title"></h1>
+      <div id="subtitle"></div>
+    </div>
+  </div>
+  <script>
+    (function () {
+      function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+      function easeOutCubic(t) { return 1 - Math.pow(1 - clamp(t, 0, 1), 3); }
+
+      window.__STUDIO_RENDER_FRAME__ = function (ctx) {
+        const w = Number(ctx.width || 1080);
+        const h = Number(ctx.height || 1920);
+        const aspect = String(ctx.aspect || (h > w && Math.abs(w / h - 0.8) < 0.05 ? "4:5" : (h > w ? "9:16" : (w === h ? "1:1" : "16:9"))));
+        const progress = clamp(Number(ctx.progress != null ? ctx.progress : 0.5), 0, 1);
+        const props = ctx.props || {};
+
+        const chapterNumber = props.chapter_number != null ? String(props.chapter_number) : (props.chapterNumber != null ? String(props.chapterNumber) : "CHAPTER I");
+        const titleText = props.title != null ? String(props.title) : "ARRIVAL";
+        const subtitleText = props.subtitle != null ? String(props.subtitle) : "";
+        const accent = String(props.accentColor || "#E8B968");
+        const surface = String(props.surfaceColor || "rgba(13, 16, 22, 0.86)");
+        const text = String(props.textColor || "#F7F3EA");
+        const baseOpacity = props.opacity != null ? clamp(Number(props.opacity), 0, 1) : 1;
+        const staticAtStart = Boolean(props.staticAtStart);
+
+        const is9x16 = aspect === "9:16";
+        const scale = Math.min(w, h) / 1080;
+
+        const rawYr = props.y_ratio != null ? Number(props.y_ratio) : (props.yRatio != null ? Number(props.yRatio) : 0.45);
+        const yRatio = is9x16 ? clamp(rawYr, 0.25, 0.68) : clamp(rawYr, 0.15, 0.85);
+
+        const card = document.getElementById("card");
+        const chapEl = document.getElementById("chapter-num");
+        const divEl = document.getElementById("divider");
+        const titleEl = document.getElementById("title");
+        const subEl = document.getElementById("subtitle");
+
+        card.style.backgroundColor = surface;
+        card.style.color = text;
+        card.style.borderRadius = Math.round(16 * scale) + "px";
+        card.style.padding = Math.round(28 * scale) + "px " + Math.round(32 * scale) + "px";
+
+        chapEl.textContent = chapterNumber;
+        chapEl.style.color = accent;
+        chapEl.style.fontSize = Math.max(11, Math.round(16 * scale)) + "px";
+        chapEl.style.display = chapterNumber ? "block" : "none";
+
+        divEl.style.backgroundColor = accent;
+        divEl.style.width = Math.round(52 * scale) + "px";
+        divEl.style.margin = Math.round(12 * scale) + "px 0";
+
+        titleEl.textContent = titleText;
+        titleEl.style.fontSize = Math.max(24, Math.round(52 * scale)) + "px";
+
+        if (subtitleText) {
+          subEl.style.display = "block";
+          subEl.textContent = subtitleText;
+          subEl.style.fontSize = Math.max(12, Math.round(18 * scale)) + "px";
+          subEl.style.marginTop = Math.round(10 * scale) + "px";
+        } else {
+          subEl.style.display = "none";
+        }
+
+        // Strict universal_ig_2026 horizontal bounds for 9:16: x in [0.070, 0.865]
+        if (is9x16) {
+          card.style.left = Math.round(w * 0.080) + "px";
+          card.style.width = Math.round(w * 0.770) + "px";
+        } else {
+          card.style.left = Math.round(w * 0.140) + "px";
+          card.style.width = Math.round(w * 0.720) + "px";
+        }
+        card.style.top = Math.round(h * yRatio) + "px";
+
+        let vis = 1;
+        let slideY = 0;
+        if (!staticAtStart) {
+          const enter = easeOutCubic(clamp(progress / 0.16, 0, 1));
+          const exit = progress > 0.88 ? 1 - easeOutCubic(clamp((progress - 0.88) / 0.12, 0, 1)) : 1;
+          vis = clamp(enter * exit, 0, 1);
+          slideY = Math.round((1 - enter) * 14 * scale);
+        }
+        card.style.opacity = (vis * baseOpacity).toFixed(4);
+        card.style.transform = "translate3d(0, calc(-50% + " + slideY + "px), 0)";
+        return { ok: true, frame: ctx.frame, progress: progress };
+      };
+      window.__CEL_RENDER_FRAME__ = window.__STUDIO_RENDER_FRAME__;
+    })();
+  </script>
+</body>
+</html>

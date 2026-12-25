@@ -2003,6 +2003,8 @@ def render_film_mp4(
     strip_audio: bool = False,
     fps: int | None = None,
     render_profile: str | None = None,
+    dual_export: bool = False,
+    silent_out_mp4: str | None = None,
 ) -> dict:
     """Deterministic 24/25/30 fps (or 15 fps proxy) frame-by-frame render directly into FFmpeg H.264 MP4."""
     film = dict(film)
@@ -2118,17 +2120,19 @@ def render_film_mp4(
                 render_scale=ov_rs_w,
             )
 
-    # Multi-track audio mixdown (music + film/scene SFX + J/L-cut scene stems)
+    # Multi-track audio mixdown (music + film/scene SFX + J/L-cut scene stems + direction.audio_mix)
     tmp_audio_dir = tempfile.TemporaryDirectory()
+    mix_wav_path: str | None = None
     try:
-        mix_wav_path = build_film_audio_mix(
-            root,
-            film,
-            resolved_clips,
-            total_ms,
-            os.path.join(tmp_audio_dir.name, "mix.wav"),
-            scene_only=bool(scene_id),
-        )
+        if not strip_audio:
+            mix_wav_path = build_film_audio_mix(
+                root,
+                film,
+                resolved_clips,
+                total_ms,
+                os.path.join(tmp_audio_dir.name, "mix.wav"),
+                scene_only=bool(scene_id),
+            )
     except Exception:
         tmp_audio_dir.cleanup()
         raise
@@ -2231,7 +2235,13 @@ def render_film_mp4(
                     with concurrent.futures.ProcessPoolExecutor(max_workers=int(n_workers), mp_context=mp_ctx) as pool:
                         for frame_list in pool.map(_render_film_chunk_worker, tasks):
                             for raw_bytes in frame_list:
-                                proc.stdin.write(raw_bytes)
+                                try:
+                                    proc.stdin.write(raw_bytes)
+                                except BrokenPipeError:
+                                    break
+                            else:
+                                continue
+                            break
             except Exception:
                 use_parallel = False
 
@@ -2240,9 +2250,15 @@ def render_film_mp4(
                 raw_bytes = _render_frame_from_spans(
                     renderers, resolved_clips, clip_spans, bridge_cache, root, fidx, W, H, fps, show_easter_eggs, gpu_accel=gpu_accel, show_subtitles=show_subtitles, render_profile=eff_profile, target_fps=fps
                 )
-                proc.stdin.write(raw_bytes)
+                try:
+                    proc.stdin.write(raw_bytes)
+                except BrokenPipeError:
+                    break
 
-        proc.stdin.close()
+        try:
+            proc.stdin.close()
+        except BrokenPipeError:
+            pass
         stderr = proc.stderr.read().decode("utf-8", "ignore") if proc.stderr else ""
         rc = proc.wait(timeout=180)
         if rc != 0 or not os.path.exists(out_mp4_path):
@@ -2254,8 +2270,23 @@ def render_film_mp4(
         except Exception:
             pass
 
+    silent_path_res: str | None = None
+    if dual_export and not strip_audio:
+        stem, ext = os.path.splitext(out_mp4_path)
+        target_sil = os.path.abspath(silent_out_mp4) if silent_out_mp4 else f"{stem}_lydloes{ext or '.mp4'}"
+        os.makedirs(os.path.dirname(target_sil), exist_ok=True)
+        sil_proc = subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-i", out_mp4_path, "-c:v", "copy", "-an", "-movflags", "+faststart", target_sil],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        if sil_proc.returncode != 0 or not os.path.exists(target_sil):
+            raise RuntimeError(f"Silent dual-export remux failed: {sil_proc.stderr.strip()}")
+        silent_path_res = target_sil
+
     m_info = get_metal_info(root)
-    return {
+    res_dict = {
         "ok": True,
         "path": out_mp4_path,
         "renderProfile": eff_profile,
@@ -2269,6 +2300,10 @@ def render_film_mp4(
         "durationMs": total_ms,
         "sizeBytes": os.path.getsize(out_mp4_path),
     }
+    if silent_path_res is not None:
+        res_dict["silentOutMp4"] = silent_path_res
+        res_dict["silent_out_mp4"] = silent_path_res
+    return res_dict
 
 
 def render_scene_frame(root, scene, t_ms, width=640, show_easter_eggs=True, gpu_accel=True, show_subtitles=True, hide_layer_ids=None, hide_roles=None):

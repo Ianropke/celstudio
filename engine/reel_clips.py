@@ -397,6 +397,7 @@ def build_reel_clips(
     film_clips: list[dict[str, Any]] = []
     manifest_clips: list[dict[str, Any]] = []
     scene_ids: list[str] = []
+    scene_docs: list[dict[str, Any]] = []
 
     for spec in resolved_specs:
         idx = int(spec["index"])
@@ -508,6 +509,7 @@ def build_reel_clips(
         }
         atomic_write_json(sdir / "scene.json", scene_doc)
         scene_ids.append(sid)
+        scene_docs.append(scene_doc)
         film_clips.append({
             "id": f"c_{idx + 1:02d}",
             "sceneId": sid,
@@ -645,9 +647,9 @@ def build_music_video_clips(
     fps_val = validate_fps(dir_doc["fps"], default=30)
     W, H = MASTER_DIMENSIONS.get(aspect, ASPECT_DIMS[aspect])
     eff_w, eff_h, eff_fps = resolve_render_target(aspect, fps_val, eff_profile, master_dims=(W, H))
-    pre_ms = max(0, int(dir_doc.get("handle_pre_ms", 250)))
-    post_ms = max(0, int(dir_doc.get("handle_post_ms", 500)))
-    if pre_ms + post_ms < 500:
+    pre_ms = max(0, int(dir_doc.get("handle_pre_ms", 0 if dir_doc.get("pacing_mode") == "scene_timed" else 250)))
+    post_ms = max(0, int(dir_doc.get("handle_post_ms", 0 if dir_doc.get("pacing_mode") == "scene_timed" else 500)))
+    if dir_doc.get("pacing_mode", "beat_synced") != "scene_timed" and (pre_ms + post_ms < 500):
         post_ms = 500 - pre_ms
 
     bmap: dict[str, Any] | None = beat_map
@@ -657,7 +659,13 @@ def build_music_video_clips(
             bp = Path(root) / bp
         bmap = json.loads(bp.read_text(encoding="utf-8"))
     if bmap is None:
-        raise ValueError("build_music_video_clips kræver enten beat_map eller beat_map_path.")
+        has_shot_durs = any(
+            sh.get("duration_sec") is not None or sh.get("duration_ms") is not None
+            for sh in (dir_doc.get("shots") or [])
+        )
+        if dir_doc.get("pacing_mode", "beat_synced") == "beat_synced" and not has_shot_durs:
+            raise ValueError("build_music_video_clips kræver enten beat_map eller beat_map_path når pacing_mode='beat_synced'.")
+        bmap = {}
 
     fallback_imgs: list[str] = []
     if media_paths or media_dir:
@@ -695,6 +703,7 @@ def build_music_video_clips(
     film_clips: list[dict[str, Any]] = []
     manifest_clips: list[dict[str, Any]] = []
     scene_ids: list[str] = []
+    scene_docs: list[dict[str, Any]] = []
 
     # Pre-warm all unique subject_planes in two isolated neural subprocess phases (BiRefNet -> LaMa)
     # so zero ONNX sessions remain alive before Chrome CDP / Metal / FFmpeg start.
@@ -796,14 +805,20 @@ def build_music_video_clips(
         if dir_doc.get("visual_glue"):
             fx["visualGlue"] = copy.deepcopy(dir_doc["visual_glue"])
 
+        amix_cfg = dir_doc.get("audio_mix") if isinstance(dir_doc.get("audio_mix"), dict) else None
+        keep_clip_amb = bool(amix_cfg.get("keep_clip_ambient", False)) if amix_cfg else False
+        amb_gain_db = float(amix_cfg.get("ambient_gain_db", -8.0)) if amix_cfg else -8.0
+        keep_clip_aud = bool(spec_eff.get("keep_source_audio") or keep_clip_amb)
+
         scene_audio_cfg: dict[str, Any] | None = None
-        if spec_eff.get("keep_source_audio") and spec_eff.get("source_video"):
+        if keep_clip_aud and spec_eff.get("source_video"):
             raw_v = str(spec_eff["source_video"])
             abs_v = raw_v if os.path.isabs(raw_v) else os.path.join(root, raw_v)
             scene_audio_cfg = {
                 "file": os.path.abspath(abs_v) if os.path.exists(abs_v) else raw_v,
                 "inMs": max(0, int(round(float(spec_eff.get("trim_start_sec", 0.0) or 0.0) * 1000.0))),
-                "gainDb": 0.0,
+                "gainDb": 0.0 if spec_eff.get("keep_source_audio") else amb_gain_db,
+                "keepSourceAudio": True,
             }
 
         scene_doc: dict[str, Any] = {
@@ -831,6 +846,7 @@ def build_music_video_clips(
             scene_doc["audio"] = scene_audio_cfg
         atomic_write_json(sdir / "scene.json", scene_doc)
         scene_ids.append(sid)
+        scene_docs.append(scene_doc)
         film_clip_entry: dict[str, Any] = {
             "id": f"c_{idx + 1:02d}",
             "sceneId": sid,
@@ -840,7 +856,9 @@ def build_music_video_clips(
         }
         if scene_audio_cfg is not None:
             film_clip_entry["sceneAudioFile"] = scene_audio_cfg["file"]
-            film_clip_entry["sceneAudioInMs"] = scene_audio_cfg["inMs"]
+            film_clip_entry["sceneAudioOffsetMs"] = scene_audio_cfg["inMs"]
+            film_clip_entry["sceneAudioGainDb"] = scene_audio_cfg["gainDb"]
+            film_clip_entry["keepSourceAudio"] = True
         film_clips.append(film_clip_entry)
 
         mp4_path: str | None = None
@@ -865,7 +883,7 @@ def build_music_video_clips(
                 hw_accel=hw_accel,
                 gpu_accel=gpu_accel,
                 workers=workers,
-                strip_audio=not bool(spec_eff.get("keep_source_audio", False)),
+                strip_audio=not keep_clip_aud,
                 fps=fps_val,
                 render_profile=eff_profile,
             )
@@ -908,11 +926,14 @@ def build_music_video_clips(
         "height": H,
         "fps": fps_val,
         "render_profile": eff_profile,
+        "pacing_mode": dir_doc.get("pacing_mode", "beat_synced"),
         "directionPath": str(dir_out),
         "clips": film_clips,
         "audio": {},
         "sfxTracks": [],
     }
+    if isinstance(dir_doc.get("audio_mix"), dict):
+        film_doc["audio_mix"] = copy.deepcopy(dir_doc["audio_mix"])
     film_json = root_p / "films" / fid / "film.json"
     atomic_write_json(film_json, film_doc)
 
@@ -925,6 +946,7 @@ def build_music_video_clips(
         "height": eff_h,
         "fps": eff_fps,
         "render_profile": eff_profile,
+        "pacing_mode": dir_doc.get("pacing_mode", "beat_synced"),
         "proxy_skipped_ml": bool(is_proxy),
         "direction_path": str(dir_out),
         "handle_pre_ms": pre_ms,
@@ -944,10 +966,13 @@ def build_music_video_clips(
         "fps": eff_fps,
         "renderProfile": eff_profile,
         "render_profile": eff_profile,
+        "pacingMode": dir_doc.get("pacing_mode", "beat_synced"),
+        "pacing_mode": dir_doc.get("pacing_mode", "beat_synced"),
         "proxySkippedMl": bool(is_proxy),
         "proxy_skipped_ml": bool(is_proxy),
         "clipCount": len(manifest_clips),
         "sceneIds": scene_ids,
+        "scenes": scene_docs,
         "directionPath": str(dir_out),
         "filmJsonPath": str(film_json),
         "manifestPath": str(manifest_path),
