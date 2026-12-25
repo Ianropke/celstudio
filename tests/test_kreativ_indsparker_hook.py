@@ -197,7 +197,100 @@ def test_skill_md_4_track_table_and_rules_versions() -> None:
     print(f"[PASS] 2. SKILL.md ({len(lines)} lines < 150, 4-track table), rules (glob) & agent v11.2.0/v2.8.0")
 
 
+def test_upgraded_agent_architecture_contracts() -> None:
+    skill_txt = (AGENTS_DIR / "skills" / "kreativ-indsparker" / "SKILL.md").read_text(encoding="utf-8")
+    skill_lines = skill_txt.splitlines()
+    assert len(skill_lines) < 150, f"SKILL.md must be < 150 lines, got {len(skill_lines)}"
+
+    # 3-track routing + model routing contract in SKILL.md
+    for token in (
+        "Rute A",
+        "Rute B-Light",
+        "Rute B-Full",
+        "0 swarm-workers",
+        "material_constraints.json",
+        "flash",
+        "flash_lite",
+        "aldrig `inherit`",
+        "film-critic",
+        "RFC 6902",
+        "canary_shot_id",
+        "plan_a",
+        "plan_b",
+        "mode=r&d",
+    ):
+        assert token in skill_txt, f"SKILL.md missing upgraded contract token: {token}"
+
+    # engine-affordances.md declarative Compositing Z-Order & Visual Glue section
+    rule_txt = (AGENTS_DIR / "rules" / "engine-affordances.md").read_text(encoding="utf-8")
+    assert "## 2. Compositing Z-Order & Visual Glue" in rule_txt
+    for token in (
+        "inpainted_bg",
+        "BiRefNet-V2",
+        "HUD_TYPES",
+        "enable_depth",
+        "under_subject",
+        "grade_preset",
+        "none",
+        "grain_amount",
+        "proxy",
+        "target_fps",
+        "post_grade_layers",
+    ):
+        assert token in rule_txt, f"engine-affordances.md missing z-order/visual_glue token: {token}"
+
+    # kreativ-indsparker.md sequential Gate 1.5 + material_constraints.json + canary_shot_id
+    agent_txt = (AGENTS_DIR / "agents" / "kreativ-indsparker.md").read_text(encoding="utf-8")
+    for token in (
+        "Gate 1.5",
+        "@materiale",
+        "material_constraints.json",
+        "RGB/luminans",
+        "matting-risiko",
+        "0 %` lateral parallax",
+        "Blender-egnethed",
+        "Duplikat-covers",
+        "~/StudioLibrary/fonts/",
+        "canary_shot_id",
+        "plan_a",
+        "plan_b",
+        'render_profile="master"',
+        "Rute B-Light",
+        "Rute B-Full",
+        "flash",
+    ):
+        assert token in agent_txt, f"kreativ-indsparker.md missing contract token: {token}"
+
+    # vildskud-ideator.md hard engine lock + material_constraints.json + no R&D in production
+    vild_txt = (AGENTS_DIR / "agents" / "vildskud-ideator.md").read_text(encoding="utf-8")
+    for token in (
+        "material_constraints.json",
+        "engine-affordances.md",
+        "blender-53-api.md",
+        "max_batch_frames ≤ 60",
+        "mode=r&d",
+    ):
+        assert token in vild_txt, f"vildskud-ideator.md missing contract token: {token}"
+    assert "Ingen tidlig motor-censur" not in vild_txt, "vildskud-ideator.md must not retain old uncensored clause"
+    assert "Forbud mod R&D-forslag" in vild_txt
+
+    # benspaends-instruktor.md reads material_constraints.json & targets measured constraints
+    bens_txt = (AGENTS_DIR / "agents" / "benspaends-instruktor.md").read_text(encoding="utf-8")
+    for token in (
+        "material_constraints.json",
+        "0 %` lateral parallax",
+        "matting-risiko",
+        "Blender-egnethed",
+        "~/StudioLibrary/fonts/",
+        "canary_shot_id",
+    ):
+        assert token in bens_txt, f"benspaends-instruktor.md missing contract token: {token}"
+
+    print("[PASS] 3. Upgraded agent architecture contracts (3-track, model routing, Gate 1.5, canary, z-order, engine lock)")
+
+
 if __name__ == "__main__":
     test_hook_allows_travel_and_hybrid_and_denies_invalid_or_unsafe()
     test_skill_md_4_track_table_and_rules_versions()
+    test_upgraded_agent_architecture_contracts()
     print("\nALL KREATIV-INDSPARKER HOOK & SKILL v11.2.0 TESTS PASSED!")

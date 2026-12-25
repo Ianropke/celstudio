@@ -23,7 +23,29 @@ Verificeret direkte mod `~/CelStudio/engine/direction.py` og `~/CutStudio/cutstu
 - **Sangtekster & 2× overlays:** `lyrics_map.json` via `stable-ts[mlx]` forced alignment (eller auto-transskription), offline skrifttyper i `~/StudioLibrary/fonts/`, `render_scale: 2` og `lyrics.mode: "kinetic_line" | "word_pop" | "karaoke_fill"` i `z_band: "under_subject" | "over_subject" | "hud"`.
 - **Valgfri elementer & 3D:** Opt-in `hero_transforms` (`provider: "auto" | "local" | "flow" | "gemini"`, `gemini-nano-banana-3` native RGBA cutout, typisk 2–4 pr. film) og `blender_3d` (`template: "cel_3d_typography" | "style_atome_stage" | "splat_camera_pass"`, `z_band: "under_subject" | "over_subject" | "hud" | "full_clip"`, `max_batch_frames` 1–60, uden `Apply Transform` på splats).
 
-## 2. Instagram 2026 Safe Zones (`universal_ig_2026`)
+## 2. Compositing Z-Order & Visual Glue (verificeret mod kode)
+
+Verificeret direkte mod `engine/layouts.py`, `engine/preview.py` og `engine/compositor.py`:
+
+- **Lag-rækkefølge i `layers[]` (`engine/layouts.py`):** For `full` (med `BiRefNet-V2` + `LaMa`), `framed_4x3` (med planes), `cutout_world` og `pip_stack`:
+  1. Baggrund (`shot_bg` / `framed_bg` / `world_bg` / `pip_base`, dvs. `inpainted_bg` når planes er aktive).
+  2. `z_band: "under_subject"` (`rgba_cutouts`, `overlay_layers`, `typography`).
+  3. Forgrund (`shot_fg` / `framed_fg` / `subject_fg` / `pip_card_*`; ved `framed_4x3` med `breakout: true` tegnes `frame_gate` *før* `breakout_fg`).
+  4. `z_band: "over_subject"` (`rgba_cutouts`, `overlay_layers`, `typography`).
+  5. `z_band: "hud"` (`overlay_layers`, `typography`) og `shot.web_overlays` (default `z_band: "hud"`).
+- **Mellemlag mellem `inpainted_bg` og `BiRefNet-V2`-forgrund (`engine/preview.py`):**
+  - **Ja**, grafik/lys (`image`/`rgba_cutout`, `rgbaSequence`/`blender_3d`, `video`, `interludeCard`) med `z_band: "under_subject"` tegnes mellem `shot_bg` og `shot_fg`.
+  - **Gotcha ved `enable_depth: true` (`depth_im is not None`):** `preview.py` udskyder *alle* `HUD_TYPES` (`subtitle`, `titleCard`, `bubble`, `vectorOverlay`, `webOverlay`) til **efter** `apply_depth_aware_bokeh` og dermed **foran `shot_fg`**. En `webOverlay` i `under_subject` ligger derfor kun reelt bag `shot_fg`, når `enable_depth` er `false`; med depth map skal baggrunds-grafik/lys leveres som ikke-`HUD_TYPES` (`rgba_cutout`, `png_sequence`, `blender_3d`).
+- **Pre-grade vs. post-grade rækkefølge (`engine/preview.py`):**
+  - `_is_post_grade_layer()` respekterer eksplicit `postGrade` på laget. `_make_hybrid_overlay_layers()` og `_make_typography_layers()` sætter `postGrade: (z_band == "hud")`; `under_subject` og `over_subject` er dermed pre-grade, mens `hud` og `shot.web_overlays` (default `post_grade: true`) er post-grade.
+  - Render-pipeline efter `pre_grade_layers`: `ambient` → `speed_lines` → `globalMaterials` → `digital_glitch` → `shapeMask` → `interlude_flash` → (`paperTexture`, `cmykSplit`, `invertAmount`, `filmGrade` via Metal el. CPU) → `visual_glue` → `post_grade_layers`.
+- **`visual_glue` når `grade_preset: "none"` (`engine/compositor.py` & `engine/preview.py`):**
+  - Ingen farvetint, kontrast- eller mætningsændring (`tint = [1.0, 1.0, 1.0]`).
+  - Tidlig return (no-op) sker **kun**, hvis `render_profile == "proxy"` (`proxy_fast=True`) **eller** `grain_amount <= 0.001`.
+  - Ved `render_profile == "master"` og `grain_amount > 0.001` påføres **stadig** temporal korn (2×2 block-upscaled Gaussian noise, `std = grain_amount * 18.0`, seed pr. 40 ms mod 997).
+  - `visual_glue.target_fps`: hvis sat og `< eff_sc_fps - 0.1`, kvantiserer `preview.py` `t_layer` via `quantize_stepped_time(t, target_fps)` for alle pre-grade-lag uden eget `steppedFps` (uafhængigt af `grade_preset`; gælder ikke `is_realism` eller `post_grade_layers`).
+
+## 3. Instagram 2026 Safe Zones (`universal_ig_2026`)
 
 | Zone | Normaliseret (`1080×1920`) | Pixels |
 |---|---|---|
@@ -31,6 +53,6 @@ Verificeret direkte mod `~/CelStudio/engine/direction.py` og `~/CutStudio/cutstu
 | Primær tekst- / lyrics-zone | `y ∈ [0.547, 0.703]` | `y: 1050–1350 px` |
 | Åbnings-hooks | `y ≥ 0.156` | `y ≥ 300 px` |
 
-## 3. R&D-adskillelse
+## 4. R&D-adskillelse
 
-Konceptuelle idéer, effekter eller teknologier der endnu ikke findes på ovenstående liste, samles altid under overskriften `## R&D-forslag (ikke i motor endnu)` i koncept-artifaktet og udelades helt fra `direction.json`.
+Produktionskørsler bruger **udelukkende** verificerede primitives ovenfor (R&D-forslag er forbudt, medmindre brugeren eksplicit skriver `mode=r&d`). Ved `mode=r&d` samles ikke-implementerede idéer under `## R&D-forslag (ikke i motor endnu)` i koncept-artifaktet og udelades helt fra `direction.json`.
