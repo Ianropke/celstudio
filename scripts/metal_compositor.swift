@@ -171,6 +171,9 @@ func applyPostFX(
     }
 
     // 4. Spider-Verse 3-frame CMYK / RGB Channel Shift on GPU
+    // Keep alpha=1.0 on all three channel matrices so CoreImage premultiplication never zeroes G/B,
+    // combine orthogonally via CIMaximumCompositing (max((R,0,0,1),(0,G,0,1),(0,0,B,1)) == (R,G,B,1)),
+    // and clamp cleanly to [0,1] so downstream CIColorInvert never sees alpha > 1.
     let cmykOffset = (params["cmykOffset"] as? NSNumber)?.doubleValue ?? 0.0
     if cmykOffset >= 1.0 {
         let dx = min(14.0, cmykOffset)
@@ -179,8 +182,8 @@ func applyPostFX(
         if let rMat = CIFilter(name: "CIColorMatrix"),
            let gMat = CIFilter(name: "CIColorMatrix"),
            let bMat = CIFilter(name: "CIColorMatrix"),
-           let add1 = CIFilter(name: "CIAdditionCompositing"),
-           let add2 = CIFilter(name: "CIAdditionCompositing") {
+           let max1 = CIFilter(name: "CIMaximumCompositing"),
+           let max2 = CIFilter(name: "CIMaximumCompositing") {
             rMat.setValue(rImg, forKey: kCIInputImageKey)
             rMat.setValue(CIVector(x: 1, y: 0, z: 0, w: 0), forKey: "inputRVector")
             rMat.setValue(CIVector(x: 0, y: 0, z: 0, w: 0), forKey: "inputGVector")
@@ -191,21 +194,29 @@ func applyPostFX(
             gMat.setValue(CIVector(x: 0, y: 0, z: 0, w: 0), forKey: "inputRVector")
             gMat.setValue(CIVector(x: 0, y: 1, z: 0, w: 0), forKey: "inputGVector")
             gMat.setValue(CIVector(x: 0, y: 0, z: 0, w: 0), forKey: "inputBVector")
-            gMat.setValue(CIVector(x: 0, y: 0, z: 0, w: 0), forKey: "inputAVector")
+            gMat.setValue(CIVector(x: 0, y: 0, z: 0, w: 1), forKey: "inputAVector")
 
             bMat.setValue(bImg, forKey: kCIInputImageKey)
             bMat.setValue(CIVector(x: 0, y: 0, z: 0, w: 0), forKey: "inputRVector")
             bMat.setValue(CIVector(x: 0, y: 0, z: 0, w: 0), forKey: "inputGVector")
             bMat.setValue(CIVector(x: 0, y: 0, z: 1, w: 0), forKey: "inputBVector")
-            bMat.setValue(CIVector(x: 0, y: 0, z: 0, w: 0), forKey: "inputAVector")
+            bMat.setValue(CIVector(x: 0, y: 0, z: 0, w: 1), forKey: "inputAVector")
 
             if let rr = rMat.outputImage, let gg = gMat.outputImage, let bb = bMat.outputImage {
-                add1.setValue(rr, forKey: kCIInputImageKey)
-                add1.setValue(gg, forKey: kCIInputBackgroundImageKey)
-                if let rg = add1.outputImage {
-                    add2.setValue(bb, forKey: kCIInputImageKey)
-                    add2.setValue(rg, forKey: kCIInputBackgroundImageKey)
-                    if let out = add2.outputImage?.cropped(to: extent) {
+                max1.setValue(rr, forKey: kCIInputImageKey)
+                max1.setValue(gg, forKey: kCIInputBackgroundImageKey)
+                if let rg = max1.outputImage {
+                    max2.setValue(bb, forKey: kCIInputImageKey)
+                    max2.setValue(rg, forKey: kCIInputBackgroundImageKey)
+                    if var out = max2.outputImage?.cropped(to: extent) {
+                        if let clamp = CIFilter(name: "CIColorClamp") {
+                            clamp.setValue(out, forKey: kCIInputImageKey)
+                            clamp.setValue(CIVector(x: 0, y: 0, z: 0, w: 0), forKey: "inputMinComponents")
+                            clamp.setValue(CIVector(x: 1, y: 1, z: 1, w: 1), forKey: "inputMaxComponents")
+                            if let clamped = clamp.outputImage?.cropped(to: extent) {
+                                out = clamped
+                            }
+                        }
                         img = out
                     }
                 }

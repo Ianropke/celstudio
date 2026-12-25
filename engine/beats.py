@@ -356,8 +356,29 @@ def _compute_spectral_onset_and_bands(
     }
 
 
-def _detect_kick_snare_hits(spec: dict, analyzed_ms: int) -> tuple[list[float], list[float]]:
-    """Detect low-band (kick/808) and mid-high-band (snare/clap) transient hits in pure NumPy."""
+# v11 adaptive snare detection thresholds (local z-score on mid_high_flux, independent of low_share)
+SNARE_MIN_FLUX = 0.16
+SNARE_MIN_RATIO = 1.6
+SNARE_GRID_TOL_SEC = 0.07
+SNARE_Z_BACKBEAT = 1.5
+SNARE_Z_ON_GRID = 2.4
+SNARE_Z_OFF_GRID = 4.6
+SNARE_Z_NO_GRID = 2.2
+
+
+def _detect_kick_snare_hits(
+    spec: dict,
+    analyzed_ms: int,
+    *,
+    beats_sec: list[float] | None = None,
+    downbeats_sec: list[float] | None = None,
+) -> tuple[list[float], list[float]]:
+    """Detect low-band (kick/808) and mid-high-band (snare/clap) transient hits in pure NumPy.
+
+    Snare detection uses local adaptive normalization (sliding median/MAD z-score) on mid_high_flux
+    independent of low_share so heavy fuzz bass/rock mixes never drown out snare recall, with subtle
+    backbeat (beats 2 & 4) weighting when a beat grid is available.
+    """
     frame_ms = float(spec.get("frame_ms") or 11.61)
     low_flux = spec["low_flux"]
     mh_flux = spec.get("mid_high_flux")
@@ -371,24 +392,23 @@ def _detect_kick_snare_hits(spec: dict, analyzed_ms: int) -> tuple[list[float], 
     min_sep = max(1, int(round(160.0 / max(1.0, frame_ms))))
     total_env = np.maximum(1e-6, low_env + mid_env + high_env)
     low_share = low_env / total_env
-    mh_share = (mid_env + high_env) / total_env
 
-    def _pick(flux: np.ndarray, share: np.ndarray, other_flux: np.ndarray, share_min: float, ratio_min: float) -> list[float]:
-        med = float(np.median(flux))
-        mad = float(np.median(np.abs(flux - med)))
+    def _pick_kicks() -> list[float]:
+        med = float(np.median(low_flux))
+        mad = float(np.median(np.abs(low_flux - med)))
         thresh = max(0.32, med + 2.0 * mad)
         peaks: list[tuple[int, float]] = []
         for i in range(1, n - 1):
-            v = float(flux[i])
-            if v < thresh or v < float(flux[i - 1]) or v < float(flux[i + 1]):
+            v = float(low_flux[i])
+            if v < thresh or v < float(low_flux[i - 1]) or v < float(low_flux[i + 1]):
                 continue
             lo = max(0, i - 1)
             hi = min(n, i + 2)
-            local_share = float(np.max(share[lo:hi]))
-            other_local = float(np.max(other_flux[lo:hi]))
-            if local_share < share_min:
+            local_share = float(np.max(low_share[lo:hi]))
+            other_local = float(np.max(mh_flux[lo:hi]))
+            if local_share < 0.45:
                 continue
-            if other_local > 0.15 and v < other_local * ratio_min:
+            if other_local > 0.15 and v < other_local * 0.80:
                 continue
             if not peaks or (i - peaks[-1][0]) >= min_sep:
                 peaks.append((i, v))
@@ -396,9 +416,77 @@ def _detect_kick_snare_hits(spec: dict, analyzed_ms: int) -> tuple[list[float], 
                 peaks[-1] = (i, v)
         return [round((i * frame_ms) / 1000.0, 3) for i, _ in peaks if (i * frame_ms) <= analyzed_ms]
 
-    kicks = _pick(low_flux, low_share, mh_flux, share_min=0.45, ratio_min=0.80)
-    snares = _pick(mh_flux, mh_share, low_flux, share_min=0.42, ratio_min=0.75)
-    return kicks, snares
+    def _pick_snares() -> list[float]:
+        # v11: local adaptive normalization (sliding mean/std z-score + median-ratio) on mid_high_flux,
+        # computed independently of low_share so distorted fuzz bass can never mask snare/clap transients.
+        mh_env = (0.55 * mid_env + 0.45 * high_env).astype(np.float32)
+        mh_env_p95 = float(np.percentile(mh_env, 95)) if mh_env.size else 0.0
+        if mh_env_p95 <= 1e-6:
+            return []
+
+        win_half = max(12, int(round(400.0 / max(1.0, frame_ms))))
+        mhf = mh_flux.astype(np.float64)
+        csum = np.concatenate(([0.0], np.cumsum(mhf)))
+        csum2 = np.concatenate(([0.0], np.cumsum(mhf * mhf)))
+        idx = np.arange(n)
+        w_lo = np.maximum(0, idx - win_half)
+        w_hi = np.minimum(n, idx + win_half + 1)
+        w_cnt = np.maximum(1, w_hi - w_lo).astype(np.float64)
+        l_mean = (csum[w_hi] - csum[w_lo]) / w_cnt
+        l_std = np.sqrt(np.maximum(0.0, (csum2[w_hi] - csum2[w_lo]) / w_cnt - l_mean * l_mean))
+        g_med = float(np.median(mhf))
+        std_floor = max(0.06, 1.4826 * float(np.median(np.abs(mhf - g_med))))
+        local_z = (mhf - l_mean) / np.maximum(l_std, std_floor)
+        local_ratio = mhf / np.maximum(l_mean, 0.04)
+
+        grid = [float(b) for b in (beats_sec or [])]
+        db_list = [float(d) for d in (downbeats_sec or [])]
+        backbeats: list[float] = []
+        for bi, bt in enumerate(grid):
+            prev_dbs = [d for d in db_list if d <= bt + 0.04]
+            if prev_dbs:
+                pos = (sum(1 for b in grid if prev_dbs[-1] - 0.04 <= b <= bt + 0.04) - 1) % 4
+                if pos in (1, 3):
+                    backbeats.append(bt)
+            elif not db_list and bi % 2 == 1:
+                backbeats.append(bt)
+        grid_arr = np.asarray(grid, dtype=np.float64)
+        bb_arr = np.asarray(backbeats, dtype=np.float64)
+
+        snare_min_sep = max(min_sep, int(round(200.0 / max(1.0, frame_ms))))
+        peaks: list[tuple[int, float]] = []
+        for i in range(1, n - 1):
+            v = float(mh_flux[i])
+            if v < SNARE_MIN_FLUX or v < float(mh_flux[i - 1]) or v < float(mh_flux[i + 1]):
+                continue
+            if float(mh_env[i]) < mh_env_p95 * 0.12:
+                continue
+            z_val = float(local_z[i])
+            if float(local_ratio[i]) < SNARE_MIN_RATIO:
+                continue
+            t_sec = (i * frame_ms) / 1000.0
+            if grid_arr.size:
+                on_grid = bool(np.min(np.abs(grid_arr - t_sec)) <= SNARE_GRID_TOL_SEC)
+                on_backbeat = bool(bb_arr.size and np.min(np.abs(bb_arr - t_sec)) <= SNARE_GRID_TOL_SEC)
+                if on_backbeat:
+                    z_need = SNARE_Z_BACKBEAT
+                elif on_grid:
+                    z_need = SNARE_Z_ON_GRID
+                else:
+                    z_need = SNARE_Z_OFF_GRID
+                score = z_val * (1.15 if on_backbeat else 1.0)
+            else:
+                z_need = SNARE_Z_NO_GRID
+                score = z_val
+            if z_val < z_need:
+                continue
+            if not peaks or (i - peaks[-1][0]) >= snare_min_sep:
+                peaks.append((i, score))
+            elif score > peaks[-1][1]:
+                peaks[-1] = (i, score)
+        return [round((i * frame_ms) / 1000.0, 3) for i, _ in peaks if (i * frame_ms) <= analyzed_ms]
+
+    return _pick_kicks(), _pick_snares()
 
 
 def _detect_musical_anchor(
@@ -706,7 +794,9 @@ def build_beat_map(
     mid_env = spec["mid_env"]
     high_env = spec["high_env"]
     frame_sec = spec["frame_ms"] / 1000.0
-    kick_hits_sec, snare_hits_sec = _detect_kick_snare_hits(spec, analyzed_ms)
+    kick_hits_sec, snare_hits_sec = _detect_kick_snare_hits(
+        spec, analyzed_ms, beats_sec=beats_sec, downbeats_sec=downbeats_sec
+    )
 
     raw_b_rms: list[float] = []
     raw_b_flux: list[float] = []
