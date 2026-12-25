@@ -1,0 +1,65 @@
+---
+name: film-review
+description: >-
+  Independent, mute-first film review and QA audit workflow for already-created videos,
+  MP4 exports, animatics, film drafts, LinkedIn 4:5 shorts, Reels, or still-plate packs
+  (from CelStudio, CutStudio, Google Flow, or external tools). Extracts transition,
+  motion, and 360 px mobile strips and delegates the verdict strictly to the read-only
+  film-critic subagent. Don't use for planning or building a new film from scratch
+  (use celstudio-animation-director) or for single standalone photos/static slide decks.
+---
+
+# Film Review (Independent Mute-First Audit)
+
+Review any finished or in-progress film **without builder bias** by extracting deterministic visual strips and delegating the verdict strictly to the read-only `film-critic` subagent against `rules/film-invariants.md`.
+
+---
+
+## Mandatory 4-Step Review Workflow
+
+### 1. Determine Input Type & Prepare Visual Evidence
+- **Video / MP4 / MOV** (Gate 1.5 Animatic, Gate 3, or any finished film):
+  Run the strip extractor using CelStudio's Python venv (has Pillow installed):
+  ```bash
+  /Users/ianropke/CelStudio/.venv/bin/python \
+    /Users/ianropke/.agents/skills/film-review/scripts/build_review_strips.py \
+    --input "<path/to/video.mp4>" \
+    --out-dir "<scratch_dir>/film_review"
+  ```
+  - Optional flags:
+    - `--film-json "<path/to/film.json>"` (exact clip start timestamps, transition types, and `transitionMs`; auto-detected if a sibling `film.json` sits next to the video).
+    - `--cuts "7.0,14.0,21.0"` (manual transition start timestamps in seconds if scene detection misses slow dissolves).
+    - `--motion-samples 12` (default `12` evenly spaced frames across the full duration).
+  - Outputs:
+    - `01_motion_strip.png` (4-column full-film motion, cel acting, ambient life & *Ma* sampling)
+    - `02_transition_strips.png` (5-column per cut: `PRE-CLEAR -300ms`, `START 0%`, `MID 50%`, `END 100%`, `POST +350ms`)
+    - `03_mobile_360px_strip.png` (exact **360 px** native mobile-width cells for caption legibility, tangents & mute ABT check)
+    - `probe_summary.json` (resolution, fps, duration, codec, color space, audio/volumedetect, detected transitions)
+- **Still Plates Only** (Gate 1 pre-animation check):
+  Collect the exact image file paths (plus `storyboard.json` if present). Skip video extraction.
+
+### 2. Reference Check (Optional, On-Demand)
+Keep reviews fast. Only read these guides if you need threshold details for interpreting findings:
+- Topology, tangents, 4:5 depth & 360 px caption limits: [04-4x5-composition-and-reality-qa.md](../celstudio-animation-director/references/04-4x5-composition-and-reality-qa.md)
+- Transitions, exponential zoom & pre-clear timing: [02-continuity-and-transitions.md](../celstudio-animation-director/references/02-continuity-and-transitions.md)
+
+### 3. Mandatory Independent Delegation (`film-critic`)
+Invoke `invoke_subagent` with:
+- `TypeName`: `"film-critic"`
+- `Role`: `"Independent Film Critic"`
+- `Prompt`: State which gate is audited (`Gate 1`, `Gate 1.5`, or `Gate 3 / Finished Film`), provide the **absolute paths** to:
+  - `01_motion_strip.png`, `02_transition_strips.png`, `03_mobile_360px_strip.png`, `probe_summary.json` (for video), **OR** the still image paths (for Gate 1),
+  - `storyboard.json` if present (otherwise note that ABT/shape grammar must be judged strictly from the visible frames).
+  - Do **NOT** leak creation prompts, intentions, or claims that technical QA passed — let `film-critic` judge only the rendered pixels.
+
+**Hard rule:** Never self-approve or skip `film-critic`.
+
+### 4. Report & Hold
+Present `film-critic`'s output faithfully:
+1. Overall Gate Verdict (`BLOCK` or `APPROVE`),
+2. Mute-first 1-sentence ABT read,
+3. Check Matrix `(a)`–`(e)` with exact timestamps/coordinates,
+4. Blocking Defects & minimal surgical repair suggestions.
+- If `film-critic` flags an apparent teleport/popping defect between sparse contact-sheet samples, you may extract a tight dense frame strip from the rendered MP4 around those exact timestamps to confirm or refute the finding before applying repairs (always report both `film-critic`'s raw verdict and the dense-frame evidence faithfully).
+
+Do **not** modify any film, scene, or video file until the user approves which fixes to apply.

@@ -56,3 +56,12 @@ Verificeret direkte mod `engine/layouts.py`, `engine/preview.py` og `engine/comp
 ## 4. R&D-adskillelse
 
 Produktionskørsler bruger **udelukkende** verificerede primitives ovenfor (R&D-forslag er forbudt, medmindre brugeren eksplicit skriver `mode=r&d`). Ved `mode=r&d` samles ikke-implementerede idéer under `## R&D-forslag (ikke i motor endnu)` i koncept-artifaktet og udelades helt fra `direction.json`.
+
+## 5. Custom Compositor, Pre-Master Matting & Teardown (Gotchas)
+
+- **Én sandhedskilde for overgangstider:** Læs altid `transition_out.duration_frames` direkte fra `direction.json` og send `transInSec` ind i HTML-overlays (`inDelay = transInSec + 0.33 s`). Hardcod aldrig `0.75 s` eller fast `inDelay` (forårsager tekstlæk midt i `iris_circle`-overgange).
+- **Hard-clip efter `pan_x`/`scale`:** Klip altid portræt-/cover-lag til `universal_ig_2026` (`x: 60–950 px`, `y: 294–1065 px` v. `1080×1920`) *efter* skalering og panorering, så ingen kant lækker ind i Instagrams højre 130 px ikonkolonne.
+- **Blender cache-key-match:** Slå kun pre-renderede Blender-frames op via eksakt `compute_blender_cache_key(...)` — **aldrig** kun via `totalFrames` (ellers risikeres stale cache ved `y_ratio`/tekst-patches). Slet gamle cache-mapper ved re-render.
+- **Chrome CDP teardown:** Brug altid CelStudios indbyggede `engine.web_overlay._CDPSession` (aldrig ad-hoc Chrome-launchere) for at undgå efterladte headless Chrome-processer; verificér `0` lingering `Blender`/`Chrome`-processer efter render.
+- **Pre-master `BiRefNet-V2`-gate (alle `portrait_25d`):** Kør *alle* `portrait_25d`-portrætter gennem `BiRefNet-V2` i én sekventiel batch → inspicér samlet `cutout_check_sheet` via `read_file` **før** fuld `master`. Solidifér/crop semitransparente huller i lyst tøj mod lys baggrund (`plate_rgb` i indre silhouette-maske), og skift fail-closed svage/tangent-ramte cutouts til `framed_4x3` arkiv-ramme frem for at tvinge dem igennem.
+- **WCAG AA på små overlays (`18–20 px`):** Verificér ≥ 4,5:1 nominal hex-kontrast på sekundær tekst/outro/top-bar (fx `#B5381A` på creme `#F1E8D5` og `#F26D4B` på `#141414` i stedet for ren `#D94B27`).
