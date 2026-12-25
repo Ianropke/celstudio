@@ -112,8 +112,8 @@ def test_subject_planes_and_materials():
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         p = _make_portrait(root / "p.png", (40, 120, 190), (225, 65, 55))
-        pl1 = extract_subject_planes(p, root=root, enable_depth=False)
-        pl2 = extract_subject_planes(p, root=root, enable_depth=False)
+        pl1 = extract_subject_planes(p, root=root, quality="fast", enable_depth=False)
+        pl2 = extract_subject_planes(p, root=root, quality="fast", enable_depth=False)
         assert pl1["ok"] and not pl1["cacheHit"] and pl2["cacheHit"]
         bg_c = np.asarray(Image.open(pl1["bgCleanPath"]))[550, 270]
         assert bg_c[2] > bg_c[0], f"BG inpaint failed to remove subject: {bg_c}"

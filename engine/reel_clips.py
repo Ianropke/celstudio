@@ -666,6 +666,22 @@ def build_music_video_clips(
     manifest_clips: list[dict[str, Any]] = []
     scene_ids: list[str] = []
 
+    # Pre-warm all unique subject_planes in two isolated neural subprocess phases (BiRefNet -> LaMa)
+    # so zero ONNX sessions remain alive before Chrome CDP / Metal / FFmpeg start.
+    plane_imgs: list[str] = []
+    for spec in shot_plan:
+        if not spec.get("needs_subject_planes"):
+            continue
+        href = spec.get("hero_ref")
+        imgs_s = ([hero_map[href]] + list(spec.get("images") or [])[1:]) if (href and href in hero_map) else list(spec.get("images") or [])
+        if imgs_s:
+            p0 = imgs_s[0] if os.path.isabs(imgs_s[0]) else os.path.join(root, imgs_s[0])
+            if os.path.isfile(p0) and os.path.abspath(p0) not in plane_imgs:
+                plane_imgs.append(os.path.abspath(p0))
+    if plane_imgs:
+        from engine.subject_planes import extract_subject_planes_batch
+        extract_subject_planes_batch(plane_imgs, root=root, mode="person", quality="high", enable_depth=False)
+
     for spec in shot_plan:
         idx = int(spec["index"])
         sid = f"{fid}_mv{idx + 1:02d}"
