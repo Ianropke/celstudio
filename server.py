@@ -765,31 +765,6 @@ class CelStudioHandler(BaseHTTPRequestHandler):
             if os.path.isfile(fpath):
                 ctype, _ = mimetypes.guess_type(fpath)
                 return self._send_bytes(open(fpath, "rb").read(), ctype or "application/octet-stream")
-            # POST /api/blueprints/build — Generate multi-scene film & project from a curated blueprint
-            if path == "/api/blueprints/build":
-                m_paths = None
-                if body.get("mediaPaths"):
-                    m_paths = [self._resolve_safe_workspace_path(p) for p in body["mediaPaths"]]
-                m_dir = self._resolve_safe_workspace_path(body["mediaDir"]) if body.get("mediaDir") else None
-                aud_p = self._resolve_safe_workspace_path(body["audioPath"]) if body.get("audioPath") else None
-                res = build_film_from_blueprint(
-                    ROOT,
-                    film_id=body.get("filmId") or body.get("title") or "blueprint_film",
-                    title=body.get("title") or "Untitled Blueprint Film",
-                    blueprint=body.get("blueprint") or "travel_watercolor",
-                    media_paths=m_paths,
-                    media_dir=m_dir,
-                    aspect=str(body.get("aspect") or "9:16"),
-                    audio_path=aud_p,
-                    voiceover_text=body.get("voiceoverText"),
-                    voice=str(body.get("voice") or "Daniel"),
-                    language=str(body.get("language") or "en"),
-                    initial_prompt=body.get("initialPrompt") or body.get("prompt"),
-                    enable_neural_depth=bool(body.get("enableNeuralDepth", True)),
-                    max_clips=int(body.get("maxClips", 12)),
-                    fps=validate_fps(body.get("fps"), default=30),
-                )
-                return self._send_json(res, 201)
 
             return self._send_json({"error": "Not found"}, 404)
 
@@ -1778,32 +1753,6 @@ class CelStudioHandler(BaseHTTPRequestHandler):
                         cur[key] = validate_fps(body[key]) if key == "fps" else body[key]
                 write_json(fjson, cur)
                 return self._send_json({"ok": True, "film": cur})
-
-            # POST /api/blueprints/build — Generate multi-scene film & project from a curated blueprint
-            if path == "/api/blueprints/build":
-                m_paths = None
-                if body.get("mediaPaths"):
-                    m_paths = [self._resolve_safe_workspace_path(p) for p in body["mediaPaths"]]
-                m_dir = self._resolve_safe_workspace_path(body["mediaDir"]) if body.get("mediaDir") else None
-                aud_p = self._resolve_safe_workspace_path(body["audioPath"]) if body.get("audioPath") else None
-                res = build_film_from_blueprint(
-                    ROOT,
-                    film_id=body.get("filmId") or body.get("title") or "blueprint_film",
-                    title=body.get("title") or "Untitled Blueprint Film",
-                    blueprint=body.get("blueprint") or "travel_watercolor",
-                    media_paths=m_paths,
-                    media_dir=m_dir,
-                    aspect=str(body.get("aspect") or "9:16"),
-                    audio_path=aud_p,
-                    voiceover_text=body.get("voiceoverText"),
-                    voice=str(body.get("voice") or "Daniel"),
-                    language=str(body.get("language") or "en"),
-                    initial_prompt=body.get("initialPrompt") or body.get("prompt"),
-                    enable_neural_depth=bool(body.get("enableNeuralDepth", True)),
-                    max_clips=int(body.get("maxClips", 12)),
-                    fps=validate_fps(body.get("fps"), default=30),
-                )
-                return self._send_json(res, 201)
 
             return self._send_json({"error": "Not found"}, 404)
         except Exception as exc:
