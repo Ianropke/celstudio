@@ -1,6 +1,29 @@
-# CelStudio v9.1 — Film Blueprints, Neural Depth, Metal GPU & Mac DMG Release (0 kr.)
+# CelStudio — Lokalt 2D/3D-Animations-, Musikvideo-, Rejsefilm- & VFX-Værksted (0 kr.)
 
-CelStudio er et selvstændigt, lokalt 2D-animations- og filmværksted bygget til både **visuel direktion i browseren** og **fuld AI-styret animation via MCP (`mcp_server.py` v9.1.0, 48 værktøjer)** — 100 % lokalt på macOS med genbrugelige **Film Blueprints**, Apple Silicon Metal GPU, CoreML Depth Anything V2, Whisper.cpp, Apple Vision, VideoToolbox H.264, NumPy, Pillow og FFmpeg uden betalte runtime-API'er.
+CelStudio er et selvstændigt, lokalt filmværksted på Apple Silicon (8 GB RAM-budget) bygget til både **visuel direktion i browseren (`server.py`)** og **AI-styret produktion via MCP (`mcp_server.py`: 5 kompakte værktøjer som standard, 65+ fulde værktøjer med `STUDIO_MCP_PROFILE=full`)** — 100 % lokalt uden betalte runtime-API'er.
+
+## Hurtigstart & Hands-Off Kommandoer
+
+- **Tjek miljøet før start (Preflight):**
+  ```bash
+  python scripts/preflight.py
+  ```
+- **Fra materiale til udkast (genoptagelig multi-variant proxy-pipeline med automatisk QA):**
+  ```bash
+  python scripts/draft_film.py sommer_udkast --media-dir /sti/til/fotos --audio /sti/til/sang.mp3
+  ```
+- **Kør test-suiten (auto-discovery + eksplicit skip-rapport):**
+  ```bash
+  python scripts/run_tests.py
+  ```
+
+## Nyeste kapabiliteter (v11.2 – v11.3+)
+
+- **Hands-Off Draft Pipeline (`engine/draft_pipeline.py`, `scripts/draft_film.py`, MCP `draft_film_variants`):** Scouter en mediemappe read-only (`photo_scout`), analyserer valgfri musik (`beats`), bygger 1–3 blueprint-varianter (`travel_watercolor`, `comic_reel`, `event_trailer`), renderer hurtige proxy-MP4'er (540p, `workers=2`) med atomisk genoptagelse (`draft_state.json`) og kører automatisk post-render QA.
+- **Deterministisk Post-Render QA (`engine/render_qa.py`, MCP `qa_rendered_video` & `render_cel_project(..., runQa=True)`):** Fanger sorte frames (`blackdetect`), frosne frames (`freezedetect`), lydniveau/klipning (`ebur128` LUFS + True Peak), mulige afskårne ansigter og fletter `validate_scene_qa` safe-zone-tjek ind før du ser filmen.
+- **Miljø-Preflight (`engine/preflight.py`, `scripts/preflight.py`, MCP `studio_preflight`):** Verificerer Python, FFmpeg/VideoToolbox, Blender, Chrome, Swift-helpers, CoreML/Whisper-modeller, ledig diskplads og anbefalet worker-antal på 8 GB Apple Silicon.
+- **v11.3 Photorealistic 3D VFX Pipeline (`engine/vfx_*.py`, `docs/agents/rules/photoreal_vfx_invariants.md`, `docs/agents/skills/celstudio-photoreal-vfx/SKILL.md`):** Deterministisk VFR→CFR ingest, BiRefNet-V2 + Depth Anything V2 mattes, rotation-first camera matchmove, Blender Cycles Metal multi-pass EXR og lineær float32-compositing.
+- **v11.2 Compact MCP, Proxy Render Profile & Hybrid Direction (`engine/direction.py`, `engine/blender_bridge.py`):** 5 kompakte MCP-værktøjer (`STUDIO_MCP_PROFILE=compact`), hurtig `render_profile="proxy"` (540p/15fps + Blender Workbench), samt `world-grounding` MCP (`mcp/world_grounding/`).
 
 ## 1-klik opstart på Mac (M1 / M2 / M3 / M4)
 
