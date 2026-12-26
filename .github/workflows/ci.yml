@@ -21,7 +21,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
-          brew install ffmpeg || true
+          brew install ffmpeg resvg || true
 
       - name: Run Ruff bug checks (E9, F811, F821)
         run: ruff check .

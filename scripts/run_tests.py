@@ -32,6 +32,7 @@ TESTS_DIR = ROOT / "tests"
 # Explicit external requirements per test file.
 # Unlisted test_*.py files are treated as core (must run everywhere, including CI).
 TEST_REQS: dict[str, tuple[str, ...]] = {
+    "test_v101_vector_linkedin_4x5.py": ("resvg",),
     "test_v103_history_and_web_overlays.py": ("chrome",),
     "test_v105_music_video_engine.py": ("chrome", "metal"),
     "test_v106_graphic_primitives.py": ("chrome",),
@@ -84,6 +85,7 @@ def detect_capabilities() -> dict[str, bool]:
         "blender": _has_blender(),
         "chrome": _has_chrome(),
         "metal": _has_metal(),
+        "resvg": shutil.which("resvg") is not None,
         "studio_lib": (Path.home() / "StudioLibrary").is_dir(),
         "desktop_fixtures": (Path.home() / "Desktop" / "v106_felttest" / "_work" / "beat_map.json").is_file(),
         "mlx_lyrics": _has_module("stable_whisper") and _has_module("mlx_whisper"),
