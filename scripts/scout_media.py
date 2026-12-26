@@ -51,15 +51,6 @@ def _dms_to_deg(dms, ref: str | None) -> float | None:
     return round(deg, 6)
 
 
-def classify_gps(lat: float | None, lon: float | None) -> str:
-    if lat is None or lon is None:
-        return "unknown"
-    for name, lat_min, lat_max, lon_min, lon_max in LOCATION_BOXES:
-        if lat_min <= lat <= lat_max and lon_min <= lon <= lon_max:
-            return name
-    return "unknown"
-
-
 def _inspect_image(path: str) -> dict:
     info = {
         "width": None,
