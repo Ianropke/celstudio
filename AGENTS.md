@@ -31,6 +31,7 @@ Gælder for alle AI-agenter og udviklingssessioner i dette repo (`github.com/Ian
 - Kør `ruff check .` (fejlregler: `E9`, `F811`, `F821`) og relevante tests før enhver PR.
 - Tjek `git status` før commit og fjern midlertidige testartefakter (fx `tests/qa_*.png`, `.scene_history/`).
 - Ved nye MCP-værktøjer eller versionsbump: grep `tests/` for `len(tools)` og `.appversion`, så eksisterende assertions ikke brydes uforvarende.
+- Ved ændringer i `engine/direction.py`, nye studio-værktøjer (`preflight`, `draft_pipeline`, `render_qa`) eller opdateringer i `film-critic.md`: tjek paritet i `.agents/rules/engine-affordances.md` og `.agents/skills/kreativ-indsparker/`, og kør `~/CelStudio/.venv/bin/python tests/test_kreativ_indsparker_hook.py`.
 - Kun gratis værktøjer.
 
 ## Hvornår brugeren kontaktes
