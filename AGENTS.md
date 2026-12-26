@@ -6,6 +6,7 @@ Gælder for alle AI-agenter og udviklingssessioner i dette repo (`github.com/Ian
 
 1. **Branch → PR → Merge (ingen venten på manuel godkendelse):**
    - Arbejd altid på en feature-/fix-branch (aldrig direkte på `main`).
+   - Tjek altid `git rev-parse --abbrev-ref HEAD` før `git commit`/`git push`, da parallelle sessioner kan ændre HEAD.
    - Opret en pull request, vent til alle påkrævede checks er grønne, og merge selv.
 2. **Beskyttet `main`:**
    - `main` er beskyttet af branch protection — intet må merges uden grøn CI (`test-suite`).
@@ -23,9 +24,13 @@ Gælder for alle AI-agenter og udviklingssessioner i dette repo (`github.com/Ian
 
 ## Python & værktøjsstandard
 
+- **Repo vs. runtime:** Git-repoet ligger i `~/dev/celstudio`. `~/CelStudio` er live-runtime uden `.git`.
 - Fast Python-version: `.python-version` (`3.14`), matchende `~/CelStudio/.venv` og CI.
+- Brug `~/CelStudio/.venv/bin/python` lokalt — ikke bar `python3` (Homebrew PATH kan pege på nyere version).
 - Afhængigheder og lint-regler ligger i `pyproject.toml`.
 - Kør `ruff check .` (fejlregler: `E9`, `F811`, `F821`) og relevante tests før enhver PR.
+- Tjek `git status` før commit og fjern midlertidige testartefakter (fx `tests/qa_*.png`, `.scene_history/`).
+- Ved nye MCP-værktøjer eller versionsbump: grep `tests/` for `len(tools)` og `.appversion`, så eksisterende assertions ikke brydes uforvarende.
 - Kun gratis værktøjer.
 
 ## Hvornår brugeren kontaktes
