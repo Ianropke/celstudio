@@ -37,6 +37,7 @@ SUPPORTED_TEMPLATES = {
     "cel_3d_typography": "cel_3d_typography.py",
     "style_atome_stage": "style_atome_stage.py",
     "splat_camera_pass": "splat_camera_pass.py",
+    "pbr_vfx_scene": "pbr_vfx_scene.py",
 }
 
 
@@ -152,6 +153,8 @@ def compute_blender_cache_key(
     lyrics_slice: dict[str, Any] | None = None,
     render_profile: str = "master",
     render_engine: str = "BLENDER_EEVEE",
+    output_format: str = "PNG",
+    frame_list: list[int] | None = None,
 ) -> str:
     h = hashlib.sha256()
     h.update(BLENDER_CACHE_VERSION.encode("utf-8"))
@@ -159,7 +162,7 @@ def compute_blender_cache_key(
     h.update(blender_version.encode("utf-8"))
     h.update(b"\x00")
     h.update(template_path.read_bytes())
-    payload = {
+    payload: dict[str, Any] = {
         "width": int(width),
         "height": int(height),
         "fps": int(fps),
@@ -171,6 +174,10 @@ def compute_blender_cache_key(
         "beatSlice": beat_slice,
         "lyricsSlice": lyrics_slice,
     }
+    if str(output_format).upper() != "PNG":
+        payload["outputFormat"] = str(output_format).upper()
+    if frame_list is not None:
+        payload["frameList"] = [int(f) for f in frame_list]
     h.update(b"\x00")
     h.update(json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
     return h.hexdigest()[:24]
@@ -407,10 +414,20 @@ def render_blender_clip(
     blender_bin: str | Path | None = None,
     max_cache_bytes: int = DEFAULT_BLENDER_CACHE_MAX_BYTES,
     render_profile: str = "master",
+    render_engine: str | None = None,
+    output_format: str = "PNG",
+    frame_list: list[int] | None = None,
+    cycles_device: str = "METAL",
+    batch_timeout_sec: int | None = None,
 ) -> dict[str, Any]:
-    """Render a deterministic 3D clip or native RGBA overlay sequence via headless Blender 5.3."""
+    """Render a deterministic 3D clip, RGBA sequence, or multi-pass Cycles Metal EXR set via headless Blender 5.3."""
     eff_profile = normalize_render_profile(render_profile)
-    eff_engine = "BLENDER_WORKBENCH" if eff_profile == "proxy" else "BLENDER_EEVEE"
+    if render_engine is not None and str(render_engine).strip():
+        eff_engine = str(render_engine).strip().upper()
+    else:
+        eff_engine = "BLENDER_WORKBENCH" if eff_profile == "proxy" else "BLENDER_EEVEE"
+    eff_fmt = str(output_format or "PNG").strip().upper()
+    is_exr_multipass = eff_fmt in ("OPEN_EXR", "EXR")
     binfo = get_blender_info(blender_bin)
     script_path = resolve_template_script(template)
     tpl_name = script_path.stem
@@ -418,18 +435,26 @@ def render_blender_clip(
     fps_i = max(1, int(round(float(fps or 30))))
     dur_s = max(1.0 / fps_i, float(duration_sec))
     total_frames = max(1, int(round(dur_s * fps_i)))
-    batch_lim = max(1, min(MAX_FRAMES_PER_BATCH, int(max_batch_frames or MAX_FRAMES_PER_BATCH)))
+    eff_frame_list = sorted({int(f) for f in frame_list}) if frame_list is not None else None
+    if eff_frame_list is not None:
+        total_frames = len(eff_frame_list)
+    default_batch_cap = 15 if eff_engine == "CYCLES" else MAX_FRAMES_PER_BATCH
+    batch_lim = max(1, min(MAX_FRAMES_PER_BATCH, int(max_batch_frames or default_batch_cap)))
+    if eff_engine == "CYCLES" and max_batch_frames == MAX_FRAMES_PER_BATCH:
+        batch_lim = 15
+    eff_timeout = int(batch_timeout_sec) if batch_timeout_sec else (600 if eff_engine == "CYCLES" else 240)
 
     eff_params = dict(params or {})
 
     if transparent_rgba is None:
-        eff_rgba = (tpl_name == "cel_3d_typography") or (
+        eff_rgba = (tpl_name in ("cel_3d_typography", "pbr_vfx_scene")) or (
             tpl_name == "style_atome_stage" and bool(eff_params.get("hide_floor", False))
         )
     else:
         eff_rgba = bool(transparent_rgba)
 
-    eff_keep_frames = eff_rgba if keep_rgba_frames is None else bool(keep_rgba_frames)
+    eff_keep_frames = (eff_rgba or is_exr_multipass) if keep_rgba_frames is None else bool(keep_rgba_frames)
+    eff_encode = False if is_exr_multipass else bool(encode_video)
 
     if beat_map is None and beat_map_path is not None:
         bp = Path(beat_map_path).expanduser()
@@ -456,6 +481,8 @@ def render_blender_clip(
         lyrics_slice=lyrics_slice,
         render_profile=eff_profile,
         render_engine=eff_engine,
+        output_format=eff_fmt,
+        frame_list=eff_frame_list,
     )
 
     if cache_dir is not None:
@@ -469,12 +496,18 @@ def render_blender_clip(
     meta_path = entry_dir / "meta.json"
     default_vid = entry_dir / ("output_rgba.mov" if eff_rgba else "output_bt709.mp4")
     frames_dir = entry_dir / "frames"
+    passes_dir = entry_dir / "passes"
 
     if meta_path.is_file():
         try:
             cached = json.loads(meta_path.read_text(encoding="utf-8"))
-            vid_ok = (not encode_video) or (cached.get("videoPath") and Path(cached["videoPath"]).is_file())
-            fr_ok = (not eff_keep_frames) or (frames_dir.is_dir() and (frames_dir / "frame_0001.png").is_file())
+            if is_exr_multipass:
+                chk_f = eff_frame_list[0] if eff_frame_list else 1
+                fr_ok = (passes_dir / "beauty" / f"frame_{chk_f:04d}.exr").is_file()
+                vid_ok = True
+            else:
+                vid_ok = (not eff_encode) or (cached.get("videoPath") and Path(cached["videoPath"]).is_file())
+                fr_ok = (not eff_keep_frames) or (frames_dir.is_dir() and (frames_dir / "frame_0001.png").is_file())
             if cached.get("cacheKey") == cache_key and cached.get("ok") and vid_ok and fr_ok:
                 os.utime(entry_dir, None)
                 cached["cacheHit"] = True
@@ -489,6 +522,8 @@ def render_blender_clip(
 
     entry_dir.mkdir(parents=True, exist_ok=True)
     frames_dir.mkdir(parents=True, exist_ok=True)
+    if is_exr_multipass:
+        passes_dir.mkdir(parents=True, exist_ok=True)
     swap_before = _get_swap_used_mb()
     t_total0 = time.perf_counter()
 
@@ -496,6 +531,8 @@ def render_blender_clip(
         "template": tpl_name,
         "render_profile": eff_profile,
         "render_engine": eff_engine,
+        "cycles_device": str(cycles_device or "METAL").upper(),
+        "output_format": eff_fmt,
         "width": W,
         "height": H,
         "fps": fps_i,
@@ -503,6 +540,7 @@ def render_blender_clip(
         "duration_sec": round(dur_s, 4),
         "transparent_rgba": eff_rgba,
         "output_dir": str(frames_dir),
+        "passes_dir": str(passes_dir),
         "fonts_dir": str(Path.home() / "StudioLibrary" / "fonts"),
         "params": eff_params,
         "beat_map": beat_slice,
@@ -511,32 +549,53 @@ def render_blender_clip(
 
     batches: list[dict[str, Any]] = []
     with heavy_compute_guard(f"blender_53:{tpl_name}"):
-        f_cur = 1
-        while f_cur <= total_frames:
-            f_end = min(total_frames, f_cur + batch_lim - 1)
-            b_res = _run_blender_batch(binfo["binary"], script_path, job_payload, f_cur, f_end)
-            batches.append(b_res)
-            f_cur = f_end + 1
+        if eff_frame_list is not None:
+            for s_idx in range(0, len(eff_frame_list), batch_lim):
+                chunk = eff_frame_list[s_idx : s_idx + batch_lim]
+                sub_payload = dict(job_payload, frame_list=chunk)
+                b_res = _run_blender_batch(
+                    binfo["binary"], script_path, sub_payload, chunk[0], chunk[-1], timeout_sec=eff_timeout
+                )
+                b_res["frameCount"] = len(chunk)
+                batches.append(b_res)
+        else:
+            f_cur = 1
+            while f_cur <= total_frames:
+                f_end = min(total_frames, f_cur + batch_lim - 1)
+                b_res = _run_blender_batch(
+                    binfo["binary"], script_path, job_payload, f_cur, f_end, timeout_sec=eff_timeout
+                )
+                batches.append(b_res)
+                f_cur = f_end + 1
 
-    # Verify all frames exist
-    first_png = frames_dir / "frame_0001.png"
-    last_png = frames_dir / f"frame_{total_frames:04d}.png"
-    if not first_png.is_file() or not last_png.is_file():
-        raise RuntimeError(f"Blender producerede ikke forventede PNG-frames ({first_png.name}..{last_png.name}).")
-
+    # Verify outputs
     rgba_val: dict[str, Any] | None = None
-    if eff_rgba:
-        check_indices = sorted({1, max(1, total_frames // 2), total_frames})
-        for ci in check_indices:
-            with Image.open(frames_dir / f"frame_{ci:04d}.png") as im:
-                rv = validate_transparent_rgba(im)
-                if not rv["valid"]:
-                    raise RuntimeError(f"Blender RGBA-validering fejlede på frame {ci}: {rv}")
-                if ci == 1:
-                    rgba_val = rv
+    first_png = frames_dir / "frame_0001.png"
+    if is_exr_multipass:
+        chk_first = eff_frame_list[0] if eff_frame_list else 1
+        chk_last = eff_frame_list[-1] if eff_frame_list else total_frames
+        first_exr = passes_dir / "beauty" / f"frame_{chk_first:04d}.exr"
+        last_exr = passes_dir / "beauty" / f"frame_{chk_last:04d}.exr"
+        if not first_exr.is_file() or not last_exr.is_file():
+            raise RuntimeError(
+                f"Blender Cycles producerede ikke forventede EXR-passes ({first_exr}..{last_exr})."
+            )
+    else:
+        last_png = frames_dir / f"frame_{total_frames:04d}.png"
+        if not first_png.is_file() or not last_png.is_file():
+            raise RuntimeError(f"Blender producerede ikke forventede PNG-frames ({first_png.name}..{last_png.name}).")
+        if eff_rgba:
+            check_indices = sorted({1, max(1, total_frames // 2), total_frames})
+            for ci in check_indices:
+                with Image.open(frames_dir / f"frame_{ci:04d}.png") as im:
+                    rv = validate_transparent_rgba(im)
+                    if not rv["valid"]:
+                        raise RuntimeError(f"Blender RGBA-validering fejlede på frame {ci}: {rv}")
+                    if ci == 1:
+                        rgba_val = rv
 
     video_path: str | None = None
-    if encode_video:
+    if eff_encode:
         _encode_sequence_ffmpeg(frames_dir, default_vid, fps_i, transparent_rgba=eff_rgba, render_profile=eff_profile)
         video_path = str(default_vid)
         if out_path is not None:
@@ -546,7 +605,7 @@ def render_blender_clip(
             video_path = str(dst)
 
     # Clean temporary PNG sequences when not needed for direct RGBA compositing
-    if not eff_keep_frames and frames_dir.is_dir():
+    if not eff_keep_frames and not is_exr_multipass and frames_dir.is_dir():
         shutil.rmtree(frames_dir, ignore_errors=True)
 
     swap_after = _get_swap_used_mb()
@@ -563,6 +622,7 @@ def render_blender_clip(
         "blenderBinary": binfo["binary"],
         "renderProfile": eff_profile,
         "engine": eff_engine,
+        "outputFormat": eff_fmt,
         "width": W,
         "height": H,
         "fps": fps_i,
@@ -571,8 +631,9 @@ def render_blender_clip(
         "transparentRgba": eff_rgba,
         "rgbaValidation": rgba_val,
         "videoPath": video_path,
-        "framesDir": str(frames_dir) if eff_keep_frames else None,
-        "firstFramePath": str(first_png) if eff_keep_frames and first_png.is_file() else None,
+        "framesDir": str(frames_dir) if (eff_keep_frames and not is_exr_multipass) else None,
+        "passesDir": str(passes_dir) if is_exr_multipass else None,
+        "firstFramePath": str(first_png) if (eff_keep_frames and not is_exr_multipass and first_png.is_file()) else None,
         "batchCount": len(batches),
         "maxBatchFrames": batch_lim,
         "batches": batches,
