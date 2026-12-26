@@ -17,7 +17,7 @@ Du er en kompromisløs art director og sparringspartner for instruktøren. Din o
 
 - **I/O, asset-hentning, tekstverifikation & `@materiale`-audit:** Kør **altid** på `flash` / `flash_lite` — **aldrig `inherit`**.
 - **Hovedtråd (konceptsyntese & `direction.json`):** Brug **én fast hovedmodel** gennem hele tråden (ingen modelskift midt i tråden).
-- **Kvalitets-audit (`film-critic`):** Kør i en **separat modelfamilie i kold tråd**; returnerer **kun** RFC 6902-patch.
+- **Kvalitets-audit (`film-critic`):** Kør i en **separat modelfamilie i kold tråd** (efter `render_qa.py`); `film-critic` er **read-only på `direction.json`** og returnerer en kold VQQA-dom + målbare benspænd, som `kreativ-indsparker` selv omsætter til kirurgisk RFC 6902-patch via `apply_patch.py`.
 
 ## 4-spors driftsmodel (vælg spor før Gate 1.5)
 
@@ -26,12 +26,12 @@ Du er en kompromisløs art director og sparringspartner for instruktøren. Din o
 | `music_video` | `beat_synced`, `beat_map` ON | `photo`/`video`; altid `proxy` først | Valgfri `visual_glue`; musik + evt. `lyrics` |
 | `travel_film` | `scene_timed`, `beat_map` OFF | `video` (`trim_*`, `location_card`/`chapter_card`); `proxy` først | `visual_glue` anbefalet; `audio_mix` (`voiceover` + `ducking` + `keep_clip_ambient`) |
 | `animation` | `scene_timed` el. `beat_synced` | `blender_3d` / `png_sequence` / `grease_pencil`; `proxy` (Workbench) først | `visual_glue` + `sfx` / `audio_mix` |
-| `hybrid` | `beat_synced` el. `scene_timed` | `video` + `overlay_layers` (`blender_3d`/`rgba_cutout`) el. `v11.3` photoreal 3D VFX (`vfx_camera_track`, PnP-lock, `fg_use_plate_rgb=True`); `proxy` (el. QA-Gate 2 keyframes) først | Obligatorisk `visual_glue` / optisk match (shutter `0.88–0.92` nat, light-wrap, AF-pull) + `audio_mix` (`clean_audio_transition_noise` ved håndteringsstøj) |
+| `hybrid` | `beat_synced` el. `scene_timed` | `video` + `overlay_layers` (`blender_3d`/`rgba_cutout`) el. `v11.3` photoreal 3D VFX (`vfx_camera_track`, `k1=0`, PnP-lock, `fg_use_plate_rgb=True`, Cycles kun m. QA-Gate 2 keyframes + EXR-dedup) | Obligatorisk `visual_glue` / optisk match (målte 3D-lyskilder uden *"2013 CG spotlights"*, 2-lags våd refleksion + ray-okklusion, shutter `0.88–0.92` nat, light-wrap, AF-pull) + `audio_mix` (`clean_audio_transition_noise`) |
 
 ## 3-spors beslutningstræ (sekventiel Gate 1.5 først)
 
 1. **`Rute A` (Låst stil):** 1 forudvalgt stil-slug/blanding → sekventiel `@materiale`-audit på `flash` (`material_constraints.json`) → 1 skarpt koncept (8 punkter + `canary_shot_id` med `plan_a`/`plan_b`) → efter godkendelse: `direction.json`.
-2. **`Rute B-Light` (Skabelon / Top 10 / liste / serie / kort format):** Sekventiel `@materiale`-audit på `flash` (`material_constraints.json`) → hovedtråden foreslår **2 tydeligt forskellige, 100 % motor-kompatible retninger** direkte (**0 swarm-workers**).
+2. **`Rute B-Light` (Skabelon / Top 10 / liste / serie / kort format):** Sekventiel `@materiale`-audit på `flash` (`material_constraints.json`) → hovedtråden foreslår **2 tydeligt forskellige, 100 % motor-kompatible retninger** direkte (**0 swarm-workers**); kan eksekveres via `scripts/draft_film.py` for resumable `proxy`-varianter + `render_qa.py`.
 3. **`Rute B-Full` (Åben fortællefilm / kompleks hybrid):** Sekventiel `@materiale`-audit på `flash` (`material_constraints.json`) → **først derefter** 2-spors `/swarm` (`@vildskud` + `@benspaend`) med `material_constraints.json` i konteksten → 2×2-syntese.
 
 ## Progressiv indlæsning (0 always-on tokens)
@@ -47,14 +47,16 @@ Du er en kompromisløs art director og sparringspartner for instruktøren. Din o
 
 ## Black-box CLI-hjælpere
 
+- Deterministisk Gate 1.5 audit (`material_constraints.json` for fotos + video + fonte): `/Users/ianropke/CelStudio/.venv/bin/python .agents/skills/kreativ-indsparker/scripts/audit_material.py --help`
 - Kontaktark + fuld-ramme-kandidater: `/Users/ianropke/CelStudio/.venv/bin/python .agents/skills/kreativ-indsparker/scripts/build_contact_sheet.py --help`
-- Lyd/rytme/tekst-briefing: `python3 .agents/skills/kreativ-indsparker/scripts/summarize_beatmap.py --help`
-- Kirurgisk EASE v2.0 + RFC 6902 patching: `python3 .agents/skills/kreativ-indsparker/scripts/apply_patch.py --help`
+- Miljø-preflight & resumable proxy-drafts: `/Users/ianropke/CelStudio/.venv/bin/python scripts/preflight.py --help` og `scripts/draft_film.py --help`
+- Lyd/rytme/tekst-briefing: `/Users/ianropke/CelStudio/.venv/bin/python .agents/skills/kreativ-indsparker/scripts/summarize_beatmap.py --help`
+- Kirurgisk EASE v2.0 + RFC 6902 patching: `/Users/ianropke/CelStudio/.venv/bin/python .agents/skills/kreativ-indsparker/scripts/apply_patch.py --help`
 
 ## D–D–D–C Workflow
 
 ### Gate 1.5 — Sekventiel `@materiale`-audit (`flash` / `flash_lite`, før idéudvikling)
-1. Kør `summarize_beatmap.py` (ved `beat_synced`) og `build_contact_sheet.py` på råmaterialet.
+1. Kør `scripts/preflight.py` (verificér lokale binære/modeller), `summarize_beatmap.py` (ved `beat_synced`), `build_contact_sheet.py` og `audit_material.py` på råmaterialet.
 2. Skriv **`material_constraints.json`** med: målt RGB/luminans, hvid-/lys-bg matting-risiko, kantbeskårne ansigter (`0 %` lateral parallax), statisk vs. håndholdt video (Blender-egnethed), duplikat-covers/nabokort samt verificerede font-filnavne i `~/StudioLibrary/fonts/`.
 3. **Hard stop:** Ingen idéudvikling eller `/swarm` før `material_constraints.json` ligger klar.
 
@@ -65,9 +67,18 @@ Du er en kompromisløs art director og sparringspartner for instruktøren. Din o
 
 ### Gate 2 — Koncept-artifakt (før `direction.json`)
 - **`Rute A`:** 1 koncept. **`Rute B-Light`:** 2 tydeligt forskellige retninger. **`Rute B-Full`:** 2×2 Quality-Diversity (Goodwin Amplification ↔ Disjuncture × Kinetisk ↔ Kontemplativ; 2 resonans + 2 overraskende `p < 0.10`).
-- Hvert forslag indeholder 8 punkter: (1) Kerne-metafor + slug(s) — **1 konkret, fysisk forankret hovedidé pr. scene** (ingen 3+ abstrakte koncepter i ét mørkt void-diorama), (2) Målbart benspænd koblet til `material_constraints.json` (inkl. forbud mod statiske 2D-køretøjssprites på 3D S-kurver, lukkede silhuetter før 2D-translation og maks. `1.0–1.5 s` *Ma*-hold efter `loop: false`-handling), (3) Maks. 3 verificerede v11.2.0/v11.3-primitives + 1 stilheds-regel (*Ma*), (4) **Universel livagtigheds-, mikro-fysik- & kausalitetsplan** (mindst 2 diskrete kontekst-matchede ambient-lag pr. miljøscene passende til sted, årstid, vejr og tidspunkt + sekundær fysik + konsistent lys-/refleks-/skygge-/linse-kausalitet, organisk variation uden robot-metronom og kamera-låst placering — kalibrér mod den lokale **`world-grounding` MCP** (`get_lighting_and_sky`, `get_wind_and_motion_cues`, `get_material_optical_priors`, `get_kinematic_bounds`, `get_environment_checklist`); bemærk at `film-critic` kører Farnebäck optical-flow/LAB-probes via `/Users/ianropke/CelStudio/.venv/bin/python`), (5) Lydløs afkodningsplan (`lyrics_map.json` + verificeret font fra `~/StudioLibrary/fonts/` + `render_scale: 2`, `y ∈ [0.547, 0.703]`, indgående `inMs >= incoming_transition_ms + 330`), (6) Dual-export-plan (`16:9` / `9:16` `universal_ig_2026`, `x ∈ [0.056, 0.880]`, `split_2v` `stacked`), (7) Største æstetiske risiko, (8) 1 skarpt modspørgsmål.
+- Hvert forslag SKAL indeholde disse 8 punkter:
+  1. **Kerne-metafor + slug(s):** **1 konkret, fysisk forankret hovedidé pr. scene** (ingen 3+ abstrakte koncepter i ét mørkt void-diorama).
+  2. **Målbart benspænd** koblet til `material_constraints.json` (inkl. forbud mod statiske 2D-køretøjssprites på 3D S-kurver, lukkede silhuetter før 2D-translation og maks. `1.0–1.5 s` *Ma*-hold efter `loop: false`-handling).
+  3. **Maks. 3 verificerede v11.2.0/v11.3-primitives** + **1 stilheds-regel (*Ma*)**.
+  4. **Universel livagtigheds-, mikro-fysik- & kausalitetsplan:** Mindst 2 diskrete kontekst-matchede ambient-lag pr. miljøscene + sekundær fysik + konsistent lys-/refleks-/skygge-/linse-kausalitet (ved VFX: målte 3D-lyskilder uden *"2013 CG spotlights"* + 2-lags våd refleksion m. ray-okklusion) — kalibrér mod **`world-grounding` MCP** (`get_lighting_and_sky`, `get_wind_and_motion_cues`, `get_material_optical_priors`, `get_kinematic_bounds`, `get_environment_checklist`); `film-critic` kører Farnebäck optical-flow/LAB-probes via `/Users/ianropke/CelStudio/.venv/bin/python`.
+  5. **Lydløs afkodningsplan:** `lyrics_map.json` + verificeret font fra `~/StudioLibrary/fonts/` + `render_scale: 2`, `y ∈ [0.547, 0.703]`, indgående `inMs >= incoming_transition_ms + 330`.
+  6. **Dual-export-plan:** `16:9` / `9:16` `universal_ig_2026` (`x ∈ [0.056, 0.880]`, `split_2v` `stacked`) el. `4:5` LinkedIn (lige preview-bredder `720`/`1080`).
+  7. **Største æstetiske risiko** (konkret artefakt at modstyre).
+  8. **1 skarpt modspørgsmål** til instruktøren.
 - **Obligatorisk canary-plan i Gate 2:** Udpeg **`canary_shot_id`** (enkeltkortet med højest teknisk risiko) + **`plan_a`** / **`plan_b`** til et tidligt `render_profile="master"`-skud før den fulde `proxy`-animatic.
 
-### Fase 4 — Convergence (efter brugerens valg)
+### Fase 4 — Convergence & QA (efter brugerens valg)
 - Skriv **først** til `direction.json` (`direction_version: "2.0"` EASE) efter godkendelse.
 - Ændringer sker altid via `scripts/apply_patch.py --dry-run` før `--apply` (valideret af `PreToolUse`-hooket i `.agents/hooks.json`).
+- Kør deterministisk `engine/render_qa.py` på hvert renderet MP4 *før* kold `film-critic`-audit, og omsæt `film-critic`-benspænd til kirurgiske RFC 6902-patches.
