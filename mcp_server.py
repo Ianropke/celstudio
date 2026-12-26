@@ -2061,7 +2061,61 @@ def tool_render_cel_project(args: dict) -> dict:
         dual_export=bool(args.get("dualExport", False)),
         silent_out_mp4=args.get("silentOutPath"),
     )
+    if args.get("runQa") and isinstance(rf, dict) and rf.get("path"):
+        from engine.render_qa import run_render_qa
+        rf["qa"] = run_render_qa(rf["path"], root=ROOT, film_id=args.get("filmId"), scene_id=args.get("sceneId"))
     return _ok_text(json.dumps(rf, ensure_ascii=False, indent=2))
+
+
+def tool_studio_preflight(args: dict) -> dict:
+    from engine.preflight import run_preflight
+    res = run_preflight(root=ROOT, min_free_gb=float(args.get("minFreeGb", 2.0)))
+    return _ok_text(json.dumps(res, ensure_ascii=False, indent=2))
+
+
+def tool_qa_rendered_video(args: dict) -> dict:
+    from engine.render_qa import run_render_qa
+    mp4 = args.get("mp4Path") or args.get("path")
+    if not mp4:
+        raise ValueError("mp4Path er påkrævet.")
+    res = run_render_qa(
+        mp4,
+        root=ROOT,
+        scene_id=args.get("sceneId"),
+        film_id=args.get("filmId"),
+        black_min_dur=float(args.get("blackMinDur", 0.25)),
+        freeze_min_dur=float(args.get("freezeMinDur", 1.5)),
+        sample_frames=int(args.get("sampleFrames", 6)),
+    )
+    return _ok_text(json.dumps(res, ensure_ascii=False, indent=2))
+
+
+def tool_draft_film_variants(args: dict) -> dict:
+    from engine.draft_pipeline import draft_pipeline_status, run_draft_pipeline
+    draft_id = str(args.get("draftId") or args.get("title") or "draft")
+    if args.get("statusOnly"):
+        res = draft_pipeline_status(ROOT, draft_id)
+        return _ok_text(json.dumps(res, ensure_ascii=False, indent=2))
+    res = run_draft_pipeline(
+        root=ROOT,
+        draft_id=draft_id,
+        media_dir=args.get("mediaDir"),
+        media_paths=args.get("mediaPaths"),
+        title=str(args.get("title") or draft_id),
+        audio_path=args.get("audioPath"),
+        variants=args.get("variants"),
+        aspect=str(args.get("aspect") or "9:16"),
+        fps=int(args.get("fps") or 24),
+        max_clips=int(args.get("maxClips") or 8),
+        render_profile=str(args.get("renderProfile") or "proxy"),
+        enable_neural_depth=bool(args.get("enableNeuralDepth", False)),
+        workers=int(args.get("workers") or 2),
+        hw_accel=bool(args.get("hwAccel", True)),
+        gpu_accel=bool(args.get("gpuAccel", False)),
+        resume=bool(args.get("resume", True)),
+        run_qa=bool(args.get("runQa", True)),
+    )
+    return _ok_text(json.dumps(res, ensure_ascii=False, indent=2))
 
 
 TOOLS = [
@@ -2462,6 +2516,33 @@ TOOLS = [
          "keepRgbaFrames": {"type": "boolean"},
          "maxBatchFrames": {"type": "integer", "default": 60},
          "renderProfile": {"type": "string", "enum": ["proxy", "master"], "default": "master"}}}, tool_render_blender_clip),
+    ("studio_preflight", "Kør preflight-tjek af Python, FFmpeg/VideoToolbox, Blender, Chrome, Swift-helpers, modeller, diskplads og 8 GB RAM-budget.",
+     {"type": "object", "properties": {
+         "minFreeGb": {"type": "number", "default": 2.0}}}, tool_studio_preflight),
+    ("qa_rendered_video", "Kør deterministisk post-render QA på en MP4 (sorte/frosne frames, LUFS/True Peak lydniveau, visuel framing og safe-zones).",
+     {"type": "object", "required": ["mp4Path"], "properties": {
+         "mp4Path": {"type": "string"},
+         "sceneId": {"type": "string"},
+         "filmId": {"type": "string"},
+         "blackMinDur": {"type": "number", "default": 0.25},
+         "freezeMinDur": {"type": "number", "default": 1.5},
+         "sampleFrames": {"type": "integer", "default": 6}}}, tool_qa_rendered_video),
+    ("draft_film_variants", "Genoptagelig 'fra materiale til udkast'-pipeline: scouter medier read-only, bygger 1–3 blueprint-varianter, renderer proxy-MP4 og kører automatisk post-render QA.",
+     {"type": "object", "required": ["draftId"], "properties": {
+         "draftId": {"type": "string"},
+         "mediaDir": {"type": "string"},
+         "mediaPaths": {"type": "array", "items": {"type": "string"}},
+         "title": {"type": "string"},
+         "audioPath": {"type": "string"},
+         "variants": {"type": "array", "items": {"type": "string"}},
+         "aspect": {"type": "string", "enum": ["9:16", "4:5", "1:1", "16:9"], "default": "9:16"},
+         "fps": {"type": "integer", "enum": list(ALLOWED_FPS), "default": 24},
+         "maxClips": {"type": "integer", "default": 8},
+         "renderProfile": {"type": "string", "enum": ["proxy", "master"], "default": "proxy"},
+         "workers": {"type": "integer", "default": 2},
+         "resume": {"type": "boolean", "default": True},
+         "runQa": {"type": "boolean", "default": True},
+         "statusOnly": {"type": "boolean", "default": False}}}, tool_draft_film_variants),
 ]
 
 FULL_TOOLS = TOOLS
@@ -2500,7 +2581,8 @@ COMPACT_TOOLS = [
          "renderClips": {"type": "boolean"}, "renderFilm": {"type": "boolean"},
          "dualExport": {"type": "boolean", "default": False}, "stripAudio": {"type": "boolean"},
          "outDir": {"type": "string"}, "outPath": {"type": "string"}, "silentOutPath": {"type": "string"},
-         "workers": {"type": "integer"}, "hwAccel": {"type": "boolean"}, "gpuAccel": {"type": "boolean"}}}, tool_render_cel_project),
+         "workers": {"type": "integer"}, "hwAccel": {"type": "boolean"}, "gpuAccel": {"type": "boolean"},
+         "runQa": {"type": "boolean", "default": False}}}, tool_render_cel_project),
 ]
 
 TOOL_MAP = {name: fn for name, _, _, fn in [*FULL_TOOLS, *COMPACT_TOOLS]}
