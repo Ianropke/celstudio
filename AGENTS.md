@@ -1,0 +1,37 @@
+# CelStudio Agent Rules (`AGENTS.md`)
+
+Gælder for alle AI-agenter og udviklingssessioner i dette repo (`github.com/Ianropke/celstudio`).
+
+## Hands-off arbejdsgang
+
+1. **Branch → PR → Merge (ingen venten på manuel godkendelse):**
+   - Arbejd altid på en feature-/fix-branch (aldrig direkte på `main`).
+   - Opret en pull request, vent til alle påkrævede checks er grønne, og merge selv.
+2. **Beskyttet `main`:**
+   - `main` er beskyttet af branch protection — intet må merges uden grøn CI (`test-suite`).
+   - Brug ikke force-push til `main` og omgå ikke branch protection.
+3. **Lokale tests før merge for det, CI ikke kan køre:**
+   - CI (`scripts/run_tests.py --ci`) rapporterer tydeligt enhver sprunget test (`SKIP`) og tæller den **aldrig** som bestået.
+   - Tests, der kræver Blender, `StudioLibrary`, Desktop-fixtures, `onnxruntime`, `cv2` eller `mlx`, skal køres lokalt på Apple Silicon før merge (`~/CelStudio/.venv/bin/python scripts/run_tests.py`). Kan de ikke køre, må der ikke merges.
+4. **Ingen svækkelse af sikkerhedsnettet:**
+   - Det er forbudt at slette, springe over eller svække tests, `ruff`-regler (`pyproject.toml`) eller CI-checks for at få grønt.
+5. **Rollback ved fejl på `main`:**
+   - Går `main` i stykker efter en merge, rul ændringen tilbage med det samme (`git revert` via PR eller direkte rollback) før nyt arbejde.
+6. **Små commits & regressionstests:**
+   - Én commit = ét formål.
+   - Hver ny fejl skal have en målrettet regressionstest (eller et lint-tjek, hvis fejlen kan fanges statisk).
+
+## Python & værktøjsstandard
+
+- Fast Python-version: `.python-version` (`3.14`), matchende `~/CelStudio/.venv` og CI.
+- Afhængigheder og lint-regler ligger i `pyproject.toml`.
+- Kør `ruff check .` (fejlregler: `E9`, `F811`, `F821`) og relevante tests før enhver PR.
+- Kun gratis værktøjer.
+
+## Hvornår brugeren kontaktes
+
+Arbejd autonomt, og kontakt kun ejeren hvis:
+- noget koster penge,
+- data, medier eller ikke-committet arbejde kan gå tabt,
+- `scripts/sync_studio.sh` skal køres, eller en rettelse rammer CutStudio,
+- tre forsøg i træk ikke giver grønt.
