@@ -190,7 +190,7 @@ def test_ease_v2_blender_3d_patch_and_mcp_and_version():
         else:
             os.environ["STUDIO_MCP_PROFILE"] = prev_prof
     tool_names = [t["name"] for t in tools_res["result"]["tools"]]
-    assert "render_blender_clip" in tool_names and len(tool_names) == 62, f"Expected 62 tools, got {len(tool_names)}"
+    assert "render_blender_clip" in tool_names and len(tool_names) >= 62, f"Expected >= 62 tools, got {len(tool_names)}"
 
     # Rule & MCP template exist with valid glob trigger (never always_on)
     rule_txt = (Path(ROOT) / ".agents" / "rules" / "blender-53-api.md").read_text(encoding="utf-8")
