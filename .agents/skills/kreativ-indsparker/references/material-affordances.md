@@ -1,4 +1,4 @@
-# Material Affordances — CelStudio v11.1.0 / CutStudio v2.7.1
+# Material Affordances — CelStudio v11.2.0 / CutStudio v2.8.0
 
 Kobling mellem verificerede primitives, filmhistorisk slægtskab, styrker, typiske artefakter og konkrete benspænd.
 
@@ -19,3 +19,8 @@ Kobling mellem verificerede primitives, filmhistorisk slægtskab, styrker, typis
 | `style_atome_stage` (Blender 5.3) | Ligne Claire, grafisk arkitektur | Ren 3D-kamerabane på 60-frame batch | GPv3 LineArt kan være tynd uden tuning | Brug som kort 1–2 s mellemspil med stærk farvekontrast |
 | `lyrics_overlay` (`render_scale: 2`) | Kinetisk lyrikvideo, lydløs IG | Knivskarp typografi i `universal_ig_2026` | Kollision med Reels-UI eller hurtig CPS | Brug `stable-ts[mlx]` forced align + scrim + lokal font i `y ∈ [0.547, 0.703]` |
 | `StutterEvent` + `whip_left` | Hip-hop/rock montage | Fysisk slagkraft på droppet | Kvalmende gentagelse | Maks. 2 stutters og 1–2 whip-pans pr. 25 s |
+| `visual_glue` (`grade_preset`, `grain_amount`, `target_fps`) | 16mm/35mm-print, samlet optik | Binder heterogene fotos/video/3D sammen i ét univers | Støj/flimmer på `proxy` el. dobbelt-grade på HUD | Brug `grade_preset: "none"` + let `grain_amount` (0.12–0.20) ved blandede kilder; hold HUD i `postGrade` |
+| `audio_mix` (`voiceover` + `ducking` + `keep_clip_ambient`) | Dokumentar, rejsefilm | Klar tale over musik uden at dræbe rumlyd | Pumpende kompressor eller håndterings-thumps | Sæt `threshold_db: -28`, `reduction_db: -12`, `keep_clip_ambient: true` + `clean_audio_transition_noise` |
+| `location_card` / `chapter_card` | Redaktionel rejsefilm, A24-kapitler | Offline, konsistent geografi og kapitelrytme | UI-kollision eller tekstlæk i overgange | Hold i `universal_ig_2026` og sæt indgående `inMs >= incoming_transition_ms + 330` |
+| `overlay_layers` (`under_subject`/`over_subject`/`hud`) | Hybrid 2.5D + 3D-grafik | Præcis z-order med `normal`/`screen`/`multiply`/`overlay`/`lighten` | `HUD_TYPES` skubbes foran FG ved `enable_depth: true` | Lever baggrundsgrafik som `rgba_cutout`/`png_sequence`/`blender_3d` (aldrig `webOverlay`) når depth er aktiv |
+| `v11.3` Photoreal 3D VFX (Cycles + PnP) | Live-action VFX-integration | Fysisk forankret 3D i håndholdt/nat-video | *"2013 CG spotlights"*, matte-halo, flydende refleksion | `k1=0` + landmark-PnP, målte 3D-lyskilder, `fg_use_plate_rgb=True`, 2-lags våd refleksion m. ray-okklusion, QA-Gate 2 keyframes |

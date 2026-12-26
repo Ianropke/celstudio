@@ -1,4 +1,4 @@
-# Style Index — 26 Visuelle Stilarter (CelStudio v11.1.0 + CutStudio v2.7.1)
+# Style Index — 26 Visuelle Stilarter (CelStudio v11.2.0 + CutStudio v2.8.0)
 
 Kompakt opslagsindeks over 26 film-, typografi-, print-, foto- og glitch-stilarter.
 **Progressiv indlæsning:** Læs altid kun denne fil først, og indlæs derefter kun de 1–2 relevante domænefiler (`01`–`05`). Brug kun verificerede `direction.py`-primitives (`halftone_mono`, `duotone_accent`, `xerox`, `frame_echo`, `digital_glitch`, `pixel_sort` m.fl. — aldrig ikke-byggede filtre).

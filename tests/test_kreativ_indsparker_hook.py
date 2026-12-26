@@ -15,14 +15,18 @@ AGENTS_DIR = ROOT / ".agents"
 HOOK_REL = "./skills/kreativ-indsparker/scripts/validate_direction_hook.py"
 
 
-def _run_hook(payload_text: str) -> dict[str, Any]:
+def _run_hook(payload_text: str, env_override: dict[str, str] | None = None) -> dict[str, Any]:
+    env = os.environ.copy()
+    if env_override:
+        env.update(env_override)
     proc = subprocess.run(
-        ["python3", HOOK_REL],
+        [sys.executable, HOOK_REL],
         cwd=str(AGENTS_DIR),
         input=payload_text,
         capture_output=True,
         text=True,
         timeout=15,
+        env=env,
     )
     assert proc.returncode == 0, f"Hook must ALWAYS exit 0 (fail-closed), got {proc.returncode}: {proc.stderr}"
     out_line = proc.stdout.strip().splitlines()[-1]
@@ -289,8 +293,127 @@ def test_upgraded_agent_architecture_contracts() -> None:
     print("[PASS] 3. Upgraded agent architecture contracts (3-track, model routing, Gate 1.5, canary, z-order, engine lock)")
 
 
+def test_p0_p1_contracts_and_extended_hook_and_audit_material() -> None:
+    import tempfile
+    from PIL import Image
+
+    # 1) P0 contract parity checks (no handover contradiction, no fake blend_mode 'add', Cycles VFX exception)
+    skill_txt = (AGENTS_DIR / "skills" / "kreativ-indsparker" / "SKILL.md").read_text(encoding="utf-8")
+    agent_txt = (AGENTS_DIR / "agents" / "kreativ-indsparker.md").read_text(encoding="utf-8")
+    rule_txt = (AGENTS_DIR / "rules" / "engine-affordances.md").read_text(encoding="utf-8")
+    blender_txt = (AGENTS_DIR / "rules" / "blender-53-api.md").read_text(encoding="utf-8")
+    vild_txt = (AGENTS_DIR / "agents" / "vildskud-ideator.md").read_text(encoding="utf-8")
+    bens_txt = (AGENTS_DIR / "agents" / "benspaends-instruktor.md").read_text(encoding="utf-8")
+    style_idx = (AGENTS_DIR / "skills" / "kreativ-indsparker" / "references" / "style-index.md").read_text(encoding="utf-8")
+    mat_aff = (AGENTS_DIR / "skills" / "kreativ-indsparker" / "references" / "material-affordances.md").read_text(encoding="utf-8")
+
+    assert "returnerer **kun** RFC 6902-patch" not in skill_txt
+    assert "returnerer kun RFC 6902-patch" not in agent_txt
+    assert "read-only på `direction.json`" in skill_txt
+    assert "read-only på `direction.json`" in agent_txt
+    assert "normal | screen | add | multiply" not in rule_txt
+    assert "normal | screen | multiply | overlay | lighten" in rule_txt
+    assert "Cycles exception" in blender_txt
+    assert "Cycles kun ved `hybrid` photoreal VFX" in vild_txt
+    assert "målte 3D-lyskilder" in skill_txt and "målte 3D-lyskilder" in agent_txt and "målte 3D-lyskilder" in bens_txt
+    assert "preflight.py" in skill_txt and "draft_film.py" in skill_txt and "render_qa.py" in skill_txt
+    assert "audit_material.py" in skill_txt and "audit_material.py" in agent_txt
+    assert "v11.2.0" in style_idx and "v2.8.0" in style_idx
+    assert "v11.2.0" in mat_aff and "v2.8.0" in mat_aff and "visual_glue" in mat_aff
+
+    # 2) Extended PreToolUse hook checks: 4:5 safe zone, max_batch_frames <= 60, verified fonts
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = Path(tmpdir)
+        fonts_dir = tmp / "fonts"
+        fonts_dir.mkdir()
+        (fonts_dir / "Anton-Regular.ttf").write_bytes(b"fake-ttf")
+
+        base_45 = {
+            "direction_version": "2.0",
+            "film_id": "metro_45",
+            "aspect": "4:5",
+            "fps": 24,
+            "render_profile": "proxy",
+            "pacing_mode": "scene_timed",
+            "acts": [{"id": "a1"}],
+            "events": {
+                "s01": {
+                    "act_id": "a1",
+                    "duration_sec": 2.0,
+                    "source_type": "photo",
+                    "blender_3d": {
+                        "template": "cel_3d_typography",
+                        "params": {"max_batch_frames": 60, "font": "Anton-Regular.ttf"},
+                    },
+                    "web_overlays": [
+                        {"template": "builtin://location_card", "props": {"location": "KBH", "x_ratio": 0.50, "y_ratio": 0.50, "font": "Anton-Regular.ttf"}}
+                    ],
+                }
+            },
+            "event_order": ["s01"],
+        }
+        r_ok = _run_hook(_write_direction_call(base_45), env_override={"CELSTUDIO_FONTS_DIR": str(fonts_dir)})
+        assert r_ok["decision"] == "allow", f"Valid 4:5 doc denied: {r_ok}"
+
+        # 4:5 safe-zone violation -> deny
+        bad_45 = json.loads(json.dumps(base_45))
+        bad_45["events"]["s01"]["web_overlays"][0]["props"]["x_ratio"] = 0.99
+        r_bad_45 = _run_hook(_write_direction_call(bad_45), env_override={"CELSTUDIO_FONTS_DIR": str(fonts_dir)})
+        assert r_bad_45["decision"] == "deny", f"Expected deny for 4:5 x_ratio=0.99: {r_bad_45}"
+
+        # max_batch_frames > 60 -> deny
+        bad_batch = json.loads(json.dumps(base_45))
+        bad_batch["events"]["s01"]["blender_3d"]["params"]["max_batch_frames"] = 90
+        r_bad_batch = _run_hook(_write_direction_call(bad_batch), env_override={"CELSTUDIO_FONTS_DIR": str(fonts_dir)})
+        assert r_bad_batch["decision"] == "deny", f"Expected deny for max_batch_frames=90: {r_bad_batch}"
+
+        # Missing font in StudioLibrary/fonts -> deny
+        bad_font = json.loads(json.dumps(base_45))
+        bad_font["events"]["s01"]["web_overlays"][0]["props"]["font"] = "HallucinatedFont.ttf"
+        r_bad_font = _run_hook(_write_direction_call(bad_font), env_override={"CELSTUDIO_FONTS_DIR": str(fonts_dir)})
+        assert r_bad_font["decision"] == "deny", f"Expected deny for missing font: {r_bad_font}"
+
+        # 3) Deterministic audit_material.py test on synthetic light-bg + duplicate images
+        media_dir = tmp / "media"
+        media_dir.mkdir()
+        # Two identical light-bg images (white border, dark center) -> triggers light_bg_matting_risk & duplicate pair
+        img_light = Image.new("RGB", (200, 200), (245, 245, 245))
+        for x in range(60, 140):
+            for y in range(60, 140):
+                img_light.putpixel((x, y), (30, 40, 50))
+        img_light.save(media_dir / "01_cover.png")
+        img_light.save(media_dir / "02_cover_dup.png")
+
+        # Distinct dark image
+        img_dark = Image.new("RGB", (200, 200), (20, 25, 35))
+        img_dark.save(media_dir / "03_night.png")
+
+        out_json = tmp / "material_constraints.json"
+        audit_script = AGENTS_DIR / "skills" / "kreativ-indsparker" / "scripts" / "audit_material.py"
+        proc = subprocess.run(
+            [sys.executable, str(audit_script), str(media_dir), "--out", str(out_json), "--fonts-dir", str(fonts_dir)],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        assert proc.returncode == 0, f"audit_material.py failed: {proc.stderr}"
+        mc = json.loads(out_json.read_text(encoding="utf-8"))
+        assert mc["schema"] == "material_constraints/1.0"
+        assert mc["scanned_counts"]["images"] == 3
+        assert "01_cover.png" in mc["light_bg_matting_risk_files"]
+        assert "03_night.png" not in mc["light_bg_matting_risk_files"]
+        assert len(mc["duplicate_or_near_duplicate_pairs"]) >= 1
+        assert mc["duplicate_or_near_duplicate_pairs"][0]["adjacent"] is True
+        assert mc["verified_fonts"] == ["Anton-Regular.ttf"]
+        assert mc["rgb_luminance_summary"]["luma_mean"] is not None
+
+    print("[PASS] 4. P0/P1 contract parity, extended hook (4:5, max_batch_frames, fonts) & audit_material.py")
+
+
 if __name__ == "__main__":
     test_hook_allows_travel_and_hybrid_and_denies_invalid_or_unsafe()
     test_skill_md_4_track_table_and_rules_versions()
     test_upgraded_agent_architecture_contracts()
+    test_p0_p1_contracts_and_extended_hook_and_audit_material()
     print("\nALL KREATIV-INDSPARKER HOOK & SKILL v11.2.0 TESTS PASSED!")

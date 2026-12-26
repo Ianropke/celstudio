@@ -7,10 +7,10 @@ globs: "**/*blender*.py, **/*.blend"
 
 Apply these non-negotiable rules whenever authoring or modifying Blender Python scripts or `.blend` scenes in CelStudio/CutStudio:
 
-1. **Render Engine (`BLENDER_EEVEE` only as default):**
-   - Always set `scene.render.engine = "BLENDER_EEVEE"` (or `"BLENDER_WORKBENCH"` for flat graphic passes).
+1. **Render Engine (`BLENDER_EEVEE` default; Cycles kun ved photoreal live-action VFX):**
+   - Always set `scene.render.engine = "BLENDER_EEVEE"` (or `"BLENDER_WORKBENCH"` for flat graphic/proxy passes) for stylized 3D, typography, and graphic overlays.
    - **Never** use the removed `"BLENDER_EEVEE_NEXT"` identifier.
-   - **Never** default to Cycles on Apple Silicon 8 GB Unified Memory.
+   - **Cycles exception (`hybrid` photoreal VFX only):** Cycles is permitted strictly for live-action 3D VFX integration (`photoreal_vfx_invariants.md`, e.g. night shutter `0.88–0.92`, physical wet specular) — and **only** with mandatory QA-Gate 2 (5–6 keyframes + 1:1 closeup before batch render), static-camera EXR deduplication, and `max_batch_frames <= 60` under M1 8 GB RAM limits.
 
 2. **Removed APIs & 5.3 Pass Names:**
    - **Never** import `bgl` (removed in Blender 4+/5.x); use `gpu` if custom drawing is ever needed.
