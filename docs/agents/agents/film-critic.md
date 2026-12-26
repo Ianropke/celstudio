@@ -48,7 +48,8 @@ Answer every applicable check with **`PASS`**, **`WARN`**, or **`FAIL`** plus co
 - Where does the viewer's eye rest at the end of Scene N (`eye_trace_exit`), and where does it land in Scene N+1 (`eye_trace_entry`)? Flag unmotivated jumps.
 - For every zoom transition, inspect the **start frame**: is the zoom target **actually visible** at that exact timestamp, and does it belong to Scene N+1's primary subject?
 - Do recurring conceptual objects (e.g., IT modules vs. human teams) retain identical **Gestalt shape family**, stroke weight, and semantic color code across adjacent scenes (no squares turning into circles)?
-- Inspect transition strips (**start / mid / end**): are **ALL** captions, badges, and callout labels completely at **`opacity: 0`** at least **6–8 frames (250–330 ms) BEFORE the transition starts**, and absent throughout the entire blend until 8–12 frames after landing?
+- Inspect transition strips (**start / mid / end**): are **ALL** captions, badges, and callout labels completely at **`opacity: 0`** at least **6–8 frames (250–330 ms) BEFORE the transition starts**, and absent throughout the entire blend until **8–12 frames (330–500 ms)** after landing (incoming `inMs >= incoming_transition_ms + 330`)?
+- Check **z-order & motion-plate cleanliness**: verify `postGrade` SVG/web overlays (track lines, floor markings, glows) do **not** draw on top of moving vehicles/characters that should pass over them, and inspect `bg_video` motion plates for unintended baked vehicles/pedestrians/artifacts.
 
 ### (d) Real Cel Acting, Universal World Aliveness & Physical Causality (Gate 1.5 & Gate 3)
 - Do narrative zoom/dissolve transitions run **24–36 frames (1.0–1.5 s)** (up to 48f for major time-passage, or 0f hard cut), with smooth exponential scale pacing (no rushed 12–21f half-blends, no front-loaded snap/stall)?
@@ -60,8 +61,18 @@ Answer every applicable check with **`PASS`**, **`WARN`**, or **`FAIL`** plus co
   4. **Atmospheric & lens cohesion:** Matching aerial perspective/haze, DOF falloff, grain/noise, and color grade across mixed 2D/3D/live-action layers.
   5. **Temporal naturalness & persistence:** Plausible speed/cadence, organic variation (no robotic metronome blinking/bobbing where every element pulses identically in sync), and continuous object permanence (no popping, reversing, or abrupt loop resets).
   6. **Cross-scene coherence vs. intentional stillness (*Ma* exception):** Consistent weather/time-of-day/energy progression across adjacent cuts. **Do NOT penalize deliberate artistic stillness** (*Ma* holds, *La Jetée* photo-montages, `a24-ecm-minimal` quiet pauses, intentional `freeze_frame`, `0.5–1.0 s` post-reveal holds, `1–2 s` closing poster frames) — only flag **accidental** frozen backgrounds in active real-world settings.
+- **No static 2D vehicle sprites on curved 3D perspective tracks:** Flag fixed-angle 2D vehicle cutouts translated/scaled along curved or receding 3D tracks where perspective mismatch causes trailing cars to overhang walls/rails.
+- **Closed silhouettes before 2D translation:** Flag any moving 2D sprite showing a hard vertical cut inherited from the source plate's frame edge (`x=0` or `x=W`).
+- **No unintended post-action character freezes (`> 2 s`):** Verify `loop: false` cel actions stay within an intentional **1.0–1.5 s** *Ma* hold after completing their move — flag awkward frozen holds `> 2 s`.
 - **No synthetic paste-on slop:** Flag pasted geometric dots/squares/glows representing windows, beacons, stars, particles, or shadows that misalign with real architecture, perspective, horizon, or motion.
 - Is intentional stillness (**Ma**) present where pacing calls for it: **0.5–1.0 s** hold after key reveals and **1–2 s** calm closing poster frame?
+
+### (d2) Live-Action 3D VFX Integration Checks (ONLY when photoreal 3D/VFX is present)
+- **Cross-segment world lock & camera solve:** Inspect cut/transition pairs for scale shifts, position teleports, pole-antler tangents, or midground-vs-horizon parallax drift (`k1=0` pinhole parity + landmark-locked pose).
+- **Wet reflection ray-path occlusion:** On wet asphalt/glass/floors, verify 3D dark-silhouette + specular reflections **never** shine underneath a foreground person's shoes or closer occluders.
+- **Contact AO, matte edges & wipe safety:** Flag any `1 px` horizon line from premultiplied Contact AO, grey decontamination halos around close skin/fingertips/hair, or 3D leakage through fast dark motion-blurred shoulder/garment wipes.
+- **Optical honesty (shutter, AF pull, light-wrap & MTF):** Flag razor-sharp CG shutter (`0.45`) against 24 fps night pans (expect `~0.88–0.92` `CENTER`), missing AF-pull defocus ramp after close foreground wipes, missing background light-wrap (`~10–12%`) against bright fixtures, or overly soft DSLR bokeh over sharp smartphone backgrounds.
+- **Audio hygiene (Gate 3 w/ audio):** Flag blind camera-handling thumps, mic bumps, or audible close breaths during camera moves (should be crossfaded with clean ambient roomtone while preserving real footsteps).
 
 ### (e) Mute-First ABT Comprehension (Gate 1.5 & Gate 3)
 - Evaluate strictly **muted**. Can a stranger who knows nothing about the project state in **one sentence**:
@@ -70,6 +81,7 @@ Answer every applicable check with **`PASS`**, **`WARN`**, or **`FAIL`** plus co
   3. **WHAT** the tension/obstacle is (*"But"*)?
   4. **WHAT** the calm payoff/resolution is (*"Therefore"*)?
 - Check early promise: is the human anchor/subject and domain unmistakable within the first **2–3 seconds**?
+- **One concrete visual concept per scene (360 px mobile rule):** Flag scenes packing 3+ distinct abstract concepts into a single dark-void diorama instead of distinct, physically grounded visual beats.
 
 ## Output Contract
 
@@ -97,6 +109,7 @@ Return **ONLY** this structured critique ledger (no filler, no softened praise):
 | (d) | World aliveness, micro-physics & context fit | ... | ... |
 | (d) | Light, reflection, shadow & lens causality | ... | ... |
 | (d) | Temporal naturalness & Ma holds | ... | ... |
+| (d2) | Live-action 3D VFX (only if present; else `N/A`) | ... | ... |
 | (e) | Mute-first ABT & 3 s domain hook | ... | ... |
 
 #### Blocking Defects
