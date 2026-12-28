@@ -14,6 +14,7 @@ from PIL import Image
 from engine.motion import eval_keyframes_v8
 from engine.preview import SceneRenderer, _resolve_asset_path
 from engine.rig_landmarks import resolve_layer_anchor_world
+from engine.scene_store import load_scene_for_edit, save_scene
 from engine.web_overlay import probe_web_overlay_qa
 from engine.studio_fabric import ALLOWED_FPS, resolve_library_uri
 
@@ -248,12 +249,10 @@ def build_puppet_rig(
     base_x: float,
     base_y: float,
     parts: list[dict],
+    force: bool = False,
 ) -> dict:
     """Create a hierarchical articulated 2D cutout rig (pivots + parent links + contactShadow/breathing/lineBoil)."""
-    sp = os.path.join(root, "scenes", scene_id, "scene.json")
-    if not os.path.exists(sp):
-        raise FileNotFoundError(f"Scene not found: {scene_id}")
-    sc = json.load(open(sp, encoding="utf-8"))
+    sp, sc = load_scene_for_edit(root, scene_id, force=force)
     layers = [l for l in sc.get("layers", []) if not str(l.get("id", "")).startswith(f"{rig_id}__")]
 
     created_ids = []
@@ -299,8 +298,7 @@ def build_puppet_rig(
         created_ids.append(lid)
 
     sc["layers"] = layers
-    with open(sp, "w", encoding="utf-8") as f:
-        json.dump(sc, f, indent=2, ensure_ascii=False)
+    save_scene(root, sp, sc, reason=f"puppet_rig:{rig_id}", force=force)
 
     return {"ok": True, "sceneId": scene_id, "rigId": rig_id, "layersCreated": created_ids}
 

@@ -5,6 +5,7 @@ import os
 
 from engine.motion import eval_keyframes_v8
 from engine.rig_landmarks import resolve_layer_anchor_world
+from engine.scene_store import load_scene_for_edit, save_scene
 
 
 ACTING_PRESETS = (
@@ -36,13 +37,11 @@ def apply_acting_preset(
     start_ms: float = 0.0,
     duration_ms: float = 1600.0,
     opts: dict | None = None,
+    force: bool = False,
 ) -> dict:
     """Apply a complete 30 fps acting verb (keyframes + easing + squash + SFX + blink/camera) onto a layer."""
     opts = opts or {}
-    p = os.path.join(root, "scenes", scene_id, "scene.json")
-    if not os.path.exists(p):
-        raise FileNotFoundError(f"Scene not found: {scene_id}")
-    sc = json.load(open(p, encoding="utf-8"))
+    p, sc = load_scene_for_edit(root, scene_id, force=force)
     layer = next((l for l in sc.get("layers", []) if l.get("id") == layer_id), None)
     if not layer:
         raise ValueError(f"Layer '{layer_id}' not found in '{scene_id}'")
@@ -157,7 +156,6 @@ def apply_acting_preset(
         _upsert_kf(kfs, t0, {"x": start_x, "y": cy, "scale": csc, "ease": "linear"})
         _upsert_kf(kfs, t_end, {"x": end_x, "y": cy, "scale": csc, "ease": "linear"})
 
-    with open(p, "w", encoding="utf-8") as f:
-        json.dump(sc, f, indent=2, ensure_ascii=False)
+    save_scene(root, p, sc, reason=f"acting_preset:{kind}", force=force)
 
     return {"ok": True, "sceneId": scene_id, "layerId": layer_id, "preset": kind, "t0": t0, "tEnd": t_end}

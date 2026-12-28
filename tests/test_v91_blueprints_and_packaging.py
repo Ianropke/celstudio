@@ -61,6 +61,7 @@ def test_all_three_blueprints_and_lock_guard():
         res_tr2 = build_film_from_blueprint(
             tmp, film_id="trip_test", title="Should Skip S01", blueprint="travel_watercolor",
             media_dir=str(media_dir), aspect="9:16", enable_neural_depth=False,
+            overwrite=True,
         )
         assert "trip_test_s01" in res_tr2["skippedLockedScenes"]
         s1_after = json.loads((tpath / "scenes" / "trip_test_s01" / "scene.json").read_text(encoding="utf-8"))

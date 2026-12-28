@@ -194,6 +194,7 @@ def build_film_from_blueprint(
     enable_neural_depth: bool = True,
     max_clips: int = 12,
     fps: int = 30,
+    overwrite: bool = False,
 ) -> Dict[str, Any]:
     """Build a complete multi-scene CelStudio v9.1 project & film.json from a curated genre blueprint."""
     fps_val = validate_fps(fps, default=30)
@@ -205,6 +206,17 @@ def build_film_from_blueprint(
     W, H = ASPECT_DIMS[aspect]
     fid = _slug(film_id or title or bp_key)
     title_clean = str(title or fid).strip()
+
+    existing_film_json = Path(root) / "films" / fid / "film.json"
+    if existing_film_json.exists() and not overwrite:
+        raise FileExistsError(f"Film '{fid}' already exists (pass overwrite=True to replace)")
+    if existing_film_json.exists() and overwrite:
+        try:
+            from engine.scene_history import SceneHistoryStore
+            prev_film = json.loads(existing_film_json.read_text(encoding="utf-8"))
+            SceneHistoryStore(root).record_snapshot(f"film_{fid}", prev_film, reason="blueprint_overwrite")
+        except Exception:
+            pass
 
     if media_paths:
         items = _inspect_media_list(list(media_paths))[: max(1, int(max_clips))]

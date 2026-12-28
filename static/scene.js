@@ -2059,6 +2059,35 @@ $('sBtnLock')?.addEventListener('click', async () => {
   }
 });
 
+function syncSceneUiFromState(sc) {
+  if (!sc) return;
+  window.applyFrameAspect($('sceneCanvasFrame'), sCanvas, sc.width, sc.height);
+  if ($('sFormatSelect')) $('sFormatSelect').value = sc.aspect || window.detectAspectKey(sc.width, sc.height);
+  if ($('sDurInput')) $('sDurInput').value = ((Number(sc.durationMs) || 7000) / 1000).toFixed(1);
+  if ($('sScrubSlider')) $('sScrubSlider').max = Number(sc.durationMs) || 7000;
+  if ($('sBtnLock')) {
+    $('sBtnLock').textContent = sc.locked ? '🔒 Locked' : '🔓 Unlocked';
+    $('sBtnLock').classList.toggle('btn-locked', !!sc.locked);
+  }
+  if ($('sTakeSel')) {
+    const sel = $('sTakeSel');
+    const keys = Object.keys(sc.takes || {});
+    sel.innerHTML = (keys.length ? keys : ['A', 'B']).map(k => `<option value="${escapeHtml(k)}">${escapeHtml(k)}</option>`).join('');
+    sel.value = sc.activeTake || 'A';
+  }
+  if ($('sStyleMode')) $('sStyleMode').value = sc.styleMode || (sc.aspect === '9:16' ? 'spiderverse' : 'classic');
+  if ($('sBassPulse')) {
+    const bp = Number(sc.fx?.bassPulse || 0);
+    $('sBassPulse').value = bp;
+    if ($('sBassPulseVal')) $('sBassPulseVal').textContent = `${Math.round(bp * 100)}%`;
+  }
+  if ($('sSpeedLines')) {
+    const sl = Number(sc.fx?.speedLines || 0);
+    $('sSpeedLines').value = sl;
+    if ($('sSpeedLinesVal')) $('sSpeedLinesVal').textContent = `${Math.round(sl * 100)}%`;
+  }
+}
+
 $('sTakeSel')?.addEventListener('change', async e => {
   const sc = sceneState.scene;
   if (!sc) return;
@@ -2068,6 +2097,11 @@ $('sTakeSel')?.addEventListener('change', async e => {
       body: JSON.stringify({ action: 'switch', take: e.target.value }),
     });
     sceneState.scene = res.scene;
+    sceneState.undoStack = [];
+    sceneState.redoStack = [];
+    sceneState.lastUndoKey = null;
+    if (typeof window.syncUndoButtons === 'function') window.syncUndoButtons();
+    syncSceneUiFromState(sceneState.scene);
     await window.preloadSceneResources(sceneState.scene);
     renderLayerStack(); renderMultiTrack(); syncLayerInspector(); syncCameraInspector();
     toast(`Switched to Take ${e.target.value}`);
@@ -2088,11 +2122,13 @@ $('sBtnCloneTake')?.addEventListener('click', async () => {
       body: JSON.stringify({ action: 'clone', from, to }),
     });
     sceneState.scene = res.scene;
-    if ($('sTakeSel')) {
-      const keys = Object.keys(res.scene.takes || {});
-      $('sTakeSel').innerHTML = keys.map(k => `<option value="${escapeHtml(k)}">${escapeHtml(k)}</option>`).join('');
-      $('sTakeSel').value = to;
-    }
+    sceneState.undoStack = [];
+    sceneState.redoStack = [];
+    sceneState.lastUndoKey = null;
+    if (typeof window.syncUndoButtons === 'function') window.syncUndoButtons();
+    syncSceneUiFromState(sceneState.scene);
+    await window.preloadSceneResources(sceneState.scene);
+    renderLayerStack(); renderMultiTrack(); syncLayerInspector(); syncCameraInspector();
     toast(`Cloned Take ${from} -> Take ${to}`);
   } catch (err) {
     toast(err.message);

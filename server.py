@@ -96,6 +96,15 @@ from engine.agent_tools import (
 from engine.audio_mix import configure_film_audio_ducking
 from engine.beats import analyze_audio_beats, analyze_music_sections
 from engine.blueprints import build_film_from_blueprint, list_blueprints
+from engine.scene_store import (
+    SceneLockedError,
+    SceneRevisionConflictError,
+    apply_take_to_scene,
+    load_scene_for_edit,
+    save_scene,
+    snapshot_take_fields,
+    sync_active_take,
+)
 from engine.depth_matte import extract_ink_contours, slice_photo_depth_layers
 from engine.gpu_compositor import benchmark_metal_vs_cpu, get_metal_info
 from engine.lipsync import analyze_lipsync
@@ -964,6 +973,8 @@ class CelStudioHandler(BaseHTTPRequestHandler):
                 name = (body.get("name") or "Ny Karakter").strip()
                 cid = slugify(body.get("id") or name)
                 cdir = safe_join(LIBRARY_DIR, cid)
+                if os.path.exists(os.path.join(cdir, "character.json")):
+                    return self._send_json({"error": f"Character '{cid}' already exists"}, 409)
                 os.makedirs(os.path.join(cdir, "actions"), exist_ok=True)
                 char_data = {
                     "id": cid,
@@ -1194,6 +1205,8 @@ class CelStudioHandler(BaseHTTPRequestHandler):
                 name = (body.get("name") or "New Scene").strip()
                 sid = slugify(body.get("id") or name)
                 sdir = safe_join(SCENES_DIR, sid)
+                if os.path.exists(os.path.join(sdir, "scene.json")):
+                    return self._send_json({"error": f"Scene '{sid}' already exists"}, 409)
                 os.makedirs(os.path.join(sdir, "assets"), exist_ok=True)
                 w, h, asp = resolve_aspect_size(body.get("aspect"), body.get("width"), body.get("height"))
                 dur = int(body.get("durationMs", 8000))
@@ -1237,13 +1250,10 @@ class CelStudioHandler(BaseHTTPRequestHandler):
                     return self._send_json({"error": "Scene is locked. Unlock it before editing takes."}, 423)
                 takes = cur.get("takes") or {}
                 if "A" not in takes:
-                    takes["A"] = {
-                        "camera": cur.get("camera", {}),
-                        "layers": cur.get("layers", []),
-                        "fx": cur.get("fx", {}),
-                        "styleMode": cur.get("styleMode", "spiderverse"),
-                        "durationMs": cur.get("durationMs", 5000),
-                    }
+                    takes["A"] = snapshot_take_fields(cur)
+                cur["takes"] = takes
+                if cur.get("activeTake") in takes:
+                    sync_active_take(cur)
                 action_kind = body.get("action", "switch")
                 if action_kind == "clone":
                     src = validate_take_key(body.get("from", cur.get("activeTake", "A")))
@@ -1252,29 +1262,13 @@ class CelStudioHandler(BaseHTTPRequestHandler):
                         return self._send_json({"error": f"Source take '{src}' not found"}, 404)
                     takes[dst] = json.loads(json.dumps(takes[src]))
                     cur["takes"] = takes
-                    cur["activeTake"] = dst
-                    for k in ("camera", "layers", "fx", "styleMode", "durationMs"):
-                        if k in takes[dst]:
-                            cur[k] = takes[dst][k]
+                    apply_take_to_scene(cur, dst)
                 else:
                     target = validate_take_key(body.get("take", "A"))
                     if target not in takes:
                         return self._send_json({"error": f"Take '{target}' not found"}, 404)
-                    # Save current active take state before switching
-                    prev = validate_take_key(cur.get("activeTake", "A"))
-                    takes[prev] = {
-                        "camera": cur.get("camera", {}),
-                        "layers": cur.get("layers", []),
-                        "fx": cur.get("fx", {}),
-                        "styleMode": cur.get("styleMode", "spiderverse"),
-                        "durationMs": cur.get("durationMs", 5000),
-                    }
-                    cur["takes"] = takes
-                    cur["activeTake"] = target
-                    for k in ("camera", "layers", "fx", "styleMode", "durationMs"):
-                        if k in takes[target]:
-                            cur[k] = takes[target][k]
-                write_json(sjson, cur)
+                    apply_take_to_scene(cur, target)
+                save_scene(ROOT, sjson, cur, reason=f"take_{action_kind}", force=bool(body.get("force")))
                 return self._send_json({"ok": True, "scene": cur, "scenes": list_scenes()})
 
             # POST /api/scenes/<sid>/quick-render — Fast deterministic MP4 render of a single scene
@@ -1309,8 +1303,8 @@ class CelStudioHandler(BaseHTTPRequestHandler):
             if m:
                 sid = slugify(m.group(1))
                 sdir = safe_join(SCENES_DIR, sid)
-                sjson = os.path.join(sdir, "scene.json")
-                scene = read_json(sjson)
+                sjson_p, scene = load_scene_for_edit(ROOT, sid, force=bool(body.get("force")))
+                sjson = str(sjson_p)
                 sw = int(scene.get("width", 1280) or 1280)
                 sh = int(scene.get("height", 720) or 720)
                 assets_dir = os.path.join(sdir, "assets")
@@ -1387,6 +1381,8 @@ class CelStudioHandler(BaseHTTPRequestHandler):
                 name = (body.get("name") or "Ny Film").strip()
                 fid = slugify(body.get("id") or name)
                 fdir = safe_join(FILMS_DIR, fid)
+                if os.path.exists(os.path.join(fdir, "film.json")):
+                    return self._send_json({"error": f"Film '{fid}' already exists"}, 409)
                 os.makedirs(os.path.join(fdir, "audio"), exist_ok=True)
                 w, h, asp = resolve_aspect_size(body.get("aspect", "9:16"), body.get("width"), body.get("height"))
                 fdata = {
@@ -1537,6 +1533,7 @@ class CelStudioHandler(BaseHTTPRequestHandler):
                     ROOT, slugify(body["sceneId"]), slugify(body.get("rigId") or "puppet"),
                     float(body.get("baseX", 540)), float(body.get("baseY", 1200)),
                     body.get("parts") or [],
+                    force=bool(body.get("force")),
                 )
                 return self._send_json(res)
 
@@ -1552,6 +1549,7 @@ class CelStudioHandler(BaseHTTPRequestHandler):
                     start_ms=float(body.get("startMs", 0.0)),
                     duration_ms=float(body.get("durationMs", 1600.0)),
                     opts=body.get("opts") or {},
+                    force=bool(body.get("force")),
                 )
                 return self._send_json(res)
 
@@ -1606,10 +1604,8 @@ class CelStudioHandler(BaseHTTPRequestHandler):
             # POST /api/tools/ink-path — Append animated trim-path ink stroke layer to scene
             if path == "/api/tools/ink-path":
                 sid = slugify(body["sceneId"])
-                sjson = safe_join(SCENES_DIR, sid, "scene.json")
-                if not os.path.exists(sjson):
-                    return self._send_json({"error": "Scene not found"}, 404)
-                sc = read_json(sjson)
+                sjson_p, sc = load_scene_for_edit(ROOT, sid, force=bool(body.get("force")))
+                sjson = str(sjson_p)
                 lid = slugify(body.get("layerId") or f"inkpath_{len(sc.get('layers', [])) + 1}")
                 layer = {
                     "id": lid,
@@ -1631,16 +1627,14 @@ class CelStudioHandler(BaseHTTPRequestHandler):
                 }
                 sc["layers"] = [l for l in sc.get("layers", []) if l.get("id") != lid]
                 sc["layers"].append(layer)
-                write_json(sjson, sc)
+                save_scene(ROOT, sjson, sc, reason="ink_path", force=bool(body.get("force")))
                 return self._send_json({"ok": True, "added": lid, "layer": layer})
 
             # POST /api/tools/freeze-sketch — Freeze video -> watercolor wash -> unfreeze
             if path == "/api/tools/freeze-sketch":
                 sid = slugify(body["sceneId"])
-                sjson = safe_join(SCENES_DIR, sid, "scene.json")
-                if not os.path.exists(sjson):
-                    return self._send_json({"error": "Scene not found"}, 404)
-                sc = read_json(sjson)
+                sjson_p, sc = load_scene_for_edit(ROOT, sid, force=bool(body.get("force")))
+                sjson = str(sjson_p)
                 layer = next((l for l in sc.get("layers", []) if l.get("id") == body["layerId"]), None)
                 if not layer:
                     return self._send_json({"error": "Layer not found"}, 404)
@@ -1655,7 +1649,7 @@ class CelStudioHandler(BaseHTTPRequestHandler):
                     "inkStrength": float(body.get("inkStrength", 0.85)),
                     "warmth": float(body.get("warmth", 0.18)),
                 }
-                write_json(sjson, sc)
+                save_scene(ROOT, sjson, sc, reason="freeze_sketch", force=bool(body.get("force")))
                 return self._send_json({"ok": True, "layerId": layer["id"], "freezeFrame": layer["freezeFrame"]})
 
             # POST /api/feedback/resolve — Mark a pinned comment resolved
@@ -1775,6 +1769,10 @@ class CelStudioHandler(BaseHTTPRequestHandler):
                 return self._send_json(res, 201)
 
             return self._send_json({"error": "Not found"}, 404)
+        except SceneLockedError as exc:
+            return self._send_json({"error": str(exc)}, 423)
+        except (SceneRevisionConflictError, FileExistsError) as exc:
+            return self._send_json({"error": str(exc)}, 409)
         except FileNotFoundError as exc:
             return self._send_json({"error": str(exc)}, 404)
         except ValueError as exc:
@@ -1844,17 +1842,16 @@ class CelStudioHandler(BaseHTTPRequestHandler):
                 for key in (*edit_keys, "locked"):
                     if key in body:
                         cur[key] = validate_fps(body[key]) if key == "fps" else body[key]
-                # Keep activeTake synced inside takes map when takes exist
-                if isinstance(cur.get("takes"), dict) and cur.get("activeTake") in cur["takes"]:
-                    ak = cur["activeTake"]
-                    cur["takes"][ak] = {
-                        "camera": cur.get("camera", {}),
-                        "layers": cur.get("layers", []),
-                        "fx": cur.get("fx", {}),
-                        "styleMode": cur.get("styleMode", "spiderverse"),
-                        "durationMs": cur.get("durationMs", 5000),
-                    }
-                write_json(sjson, cur)
+                base_rev = body.get("baseRevision")
+                save_scene(
+                    ROOT,
+                    sjson,
+                    cur,
+                    reason="ui_save",
+                    force=bool(body.get("force")),
+                    check_lock=is_content_edit,
+                    base_revision=int(base_rev) if base_rev is not None else None,
+                )
                 return self._send_json({"ok": True, "scene": cur})
 
             # PUT /api/films/<fid> — Save Storyboard film clips, transitions, beats & audio settings
@@ -1872,6 +1869,10 @@ class CelStudioHandler(BaseHTTPRequestHandler):
                 return self._send_json({"ok": True, "film": cur})
 
             return self._send_json({"error": "Not found"}, 404)
+        except SceneLockedError as exc:
+            return self._send_json({"error": str(exc)}, 423)
+        except SceneRevisionConflictError as exc:
+            return self._send_json({"error": str(exc)}, 409)
         except ValueError as exc:
             return self._send_json({"error": str(exc)}, 400)
         except Exception as exc:
