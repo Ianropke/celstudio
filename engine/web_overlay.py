@@ -30,6 +30,7 @@ import signal
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.parse
@@ -600,6 +601,7 @@ class _CDPSession:
             "--no-first-run",
             "--no-default-browser-check",
             "--disable-background-networking",
+            *(["--no-sandbox"] if sys.platform.startswith("linux") else []),
             "--disable-gpu-sandbox",
             "--disable-dev-shm-usage",
             "--disable-extensions",

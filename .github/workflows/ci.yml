@@ -7,59 +7,81 @@ on:
     branches: [ main ]
   workflow_dispatch:
 
+concurrency:
+  group: celstudio-ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  test-suite:
+  ci-fast:
+    name: ci-fast
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Classify changed files (docs-only fast path)
+        id: changes
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "docs_only=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            FILES="$(git diff --name-only "origin/${{ github.base_ref }}...HEAD")"
+          else
+            BEFORE="${{ github.event.before }}"
+            if [ -n "$BEFORE" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+              FILES="$(git diff --name-only "$BEFORE..HEAD")"
+            else
+              FILES="$(git diff --name-only HEAD~1..HEAD 2>/dev/null || true)"
+            fi
+          fi
+          echo "Changed files:"
+          echo "$FILES"
+          if [ -z "$FILES" ]; then
+            echo "docs_only=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          NON_DOCS="$(echo "$FILES" | grep -vE '^(docs/|.*\.md$)' || true)"
+          if [ -z "$NON_DOCS" ]; then
+            echo "docs_only=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "docs_only=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version-file: ".python-version"
 
-      - name: Install Python dependencies & FFmpeg
+      - name: Install lint tools (docs-only fast path)
+        if: steps.changes.outputs.docs_only == 'true'
+        run: |
+          python -m pip install --upgrade pip
+          pip install ruff
+
+      - name: Install Python dependencies & FFmpeg (full Linux fast tier)
+        if: steps.changes.outputs.docs_only != 'true'
         run: |
           sudo apt-get update
-          sudo apt-get install -y ffmpeg
+          sudo apt-get install -y --no-install-recommends ffmpeg fonts-dejavu-core
           python -m pip install --upgrade pip
           pip install -e ".[dev,vfx]"
 
       - name: Run Ruff bug checks (E9, F811, F821)
         run: ruff check .
+
+      - name: Shell syntax
+        run: bash -n scripts/sync_studio.sh
+
+      - name: Run agent parity hook test (docs-only fast path)
+        if: steps.changes.outputs.docs_only == 'true'
+        run: python tests/test_kreativ_indsparker_hook.py
 
       - name: Run fast headless CelStudio suite
-        run: python scripts/run_tests.py --fast
-
-  full-macos-suite:
-    if: github.event_name == 'workflow_dispatch'
-    runs-on: macos-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version-file: ".python-version"
-
-      - name: Install Python dependencies & FFmpeg
+        if: steps.changes.outputs.docs_only != 'true'
         run: |
-          python -m pip install --upgrade pip
-          pip install -e ".[dev,vfx]"
-          brew install ffmpeg resvg || true
-
-      - name: Run Ruff bug checks (E9, F811, F821)
-        run: ruff check .
-
-      - name: Compile Apple Silicon Swift helpers
-        run: |
-          mkdir -p bin
-          swiftc -O scripts/vision_segment.swift -o bin/vision_segment -framework Vision -framework CoreImage -framework AppKit
-          swiftc -O scripts/depth_anything.swift -o bin/depth_anything -framework CoreML -framework Vision -framework CoreImage -framework AppKit
-          swiftc -O scripts/metal_compositor.swift -o bin/metal_compositor -framework Metal -framework CoreImage -framework AppKit
-          swiftc -O scripts/image_meta.swift -o bin/image_meta -framework ImageIO -framework Foundation
-
-      - name: Run full CelStudio suite
-        run: python scripts/run_tests.py --full --ci
+          python scripts/run_tests.py --fast
+          pytest -m "not macos_only" tests/test_macos_native.py -v

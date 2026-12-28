@@ -8,16 +8,17 @@ Gælder for alle AI-agenter og udviklingssessioner i dette repo (`github.com/Ian
 - Rør ikke — og foreslå ikke arbejde på — frontend (HTML/CSS/JS), browser-E2E, SSE/UI-live-reload, UI-paneler (historikpanel, renderkø-UI, udkast-player) eller `.app`/DMG-pakning (`build_release_dmg.sh`), medmindre ejeren beder eksplicit om det.
 - Eksisterende UI-kode behandles som frosset legacy: ødelæg ikke eksisterende tests bevidst, men udvid eller vedligehold den ikke.
 - Nye funktioner bygges kun som deterministiske Python/MCP/CLI-tools med fælles MCP-konvolut (`engine/mcp_envelope.py`), mutationer gennem `engine/scene_store.py` og atomiske skrivninger via `studio_fabric.atomic_write_json`.
-- Hold PR'er små og direkte mod `main` (ingen stacked PR'er) og hold `ubuntu-latest` CI (`scripts/run_tests.py --fast`) under et par minutter.
+- Hold PR'er små og direkte mod `main` (ingen stacked PR'er) og hold `ubuntu-latest` Split-CI (`ci-fast`: `scripts/run_tests.py --fast` + `pytest -m "not macos_only"`, mål `< 90 s`; rene `docs/**`/`*.md`-PR'er kører kun hurtigt lint + agent-paritetstjek).
 
 ## Hands-off arbejdsgang
 
 1. **Branch → PR → Merge (ingen venten på manuel godkendelse):**
    - Arbejd altid på en feature-/fix-branch (aldrig direkte på `main`).
    - Tjek altid `git rev-parse --abbrev-ref HEAD` før `git commit`/`git push`, da parallelle sessioner kan ændre HEAD.
-   - Opret en pull request, vent til alle påkrævede checks er grønne, og merge selv.
-2. **Beskyttet `main`:**
-   - `main` er beskyttet af branch protection — intet må merges uden grøn CI (`test-suite`).
+   - Opret en pull request, vent til påkrævet `ci-fast` (`ubuntu-latest`) er grøn, og merge selv.
+2. **Beskyttet `main` & Split-CI:**
+   - `main` er beskyttet af branch protection — intet må merges uden grøn `ci-fast` (`ubuntu-latest`).
+   - Tung Apple Silicon-verifikation (`macos-latest`, Swift-helpers, `-m macos_only` og `--full --ci`) kører ikke-blokerende i `.github/workflows/ci-macos.yml` (`push` på `main`, natlig `schedule` og `workflow_dispatch` med `cancel-in-progress: true`).
    - Brug ikke force-push til `main` og omgå ikke branch protection.
 3. **Lokale tests før merge for det, CI ikke kan køre:**
    - CI (`scripts/run_tests.py --ci`) rapporterer tydeligt enhver sprunget test (`SKIP`) og tæller den **aldrig** som bestået.

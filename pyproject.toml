@@ -30,6 +30,7 @@ mcp-grounding = [
     "astral>=3.2",
 ]
 dev = [
+    "pytest>=8.3",
     "ruff>=0.11",
 ]
 
@@ -45,3 +46,10 @@ extend-exclude = [".venv", "dist", "exports", ".video_cache", ".audio_cache", ".
 [tool.ruff.lint]
 # Start strictly with real bugs: syntax errors, redefined unused names, undefined names.
 select = ["E9", "F811", "F821"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+markers = [
+    "macos_only: tests requiring native macOS frameworks (Apple Vision/Swift, CoreML, Metal, VideoToolbox)",
+]
