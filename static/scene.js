@@ -431,7 +431,7 @@ async function selectScene(sceneId) {
   if ($('sTakeSel')) {
     const sel = $('sTakeSel');
     const keys = Object.keys(sc.takes || {});
-    sel.innerHTML = (keys.length ? keys : ['A', 'B']).map(k => `<option value="${k}">${k}</option>`).join('');
+    sel.innerHTML = (keys.length ? keys : ['A', 'B']).map(k => `<option value="${escapeHtml(k)}">${escapeHtml(k)}</option>`).join('');
     sel.value = sc.activeTake || 'A';
   }
   if ($('sStyleMode')) $('sStyleMode').value = sc.styleMode || (sc.aspect === '9:16' ? 'spiderverse' : 'classic');
@@ -1468,7 +1468,7 @@ function renderSceneList() {
     btn.innerHTML = `
       <div style="min-width:0;">
         <div class="list-item-title">${escapeHtml(s.name)}</div>
-        <div class="list-item-meta">${asp} · ${s.layerCount} lag · ${(s.durationMs / 1000).toFixed(1)}s</div>
+        <div class="list-item-meta">${escapeHtml(asp)} · ${Number(s.layerCount) || 0} lag · ${(s.durationMs / 1000).toFixed(1)}s</div>
       </div>
       ${s.openComments ? `<span class="badge badge-pin">${s.openComments} ✎</span>` : ''}
     `;
@@ -1756,7 +1756,7 @@ function renderActionClipsEditor(layer) {
   (layer.actionClips || []).forEach((cl, idx) => {
     const card = document.createElement('div');
     card.className = 'clip-editor-card';
-    const opts = availActions.map(a => `<option value="${a.id}" ${a.id === cl.actionId ? 'selected' : ''}>${escapeHtml(a.name)}</option>`).join('');
+    const opts = availActions.map(a => `<option value="${escapeHtml(a.id)}" ${a.id === cl.actionId ? 'selected' : ''}>${escapeHtml(a.name)}</option>`).join('');
     card.innerHTML = `
       <div style="display:flex;gap:6px;align-items:center;">
         <select class="select clip-act" style="padding:4px 6px;font-size:12px;">${opts}</select>
@@ -2090,7 +2090,7 @@ $('sBtnCloneTake')?.addEventListener('click', async () => {
     sceneState.scene = res.scene;
     if ($('sTakeSel')) {
       const keys = Object.keys(res.scene.takes || {});
-      $('sTakeSel').innerHTML = keys.map(k => `<option value="${k}">${k}</option>`).join('');
+      $('sTakeSel').innerHTML = keys.map(k => `<option value="${escapeHtml(k)}">${escapeHtml(k)}</option>`).join('');
       $('sTakeSel').value = to;
     }
     toast(`Cloned Take ${from} -> Take ${to}`);
