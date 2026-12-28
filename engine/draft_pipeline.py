@@ -15,6 +15,7 @@ Steps:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -37,11 +38,33 @@ def _state_path(root: Path, draft_id: str) -> Path:
     return root / "films" / "_drafts" / slugify_id(draft_id) / "draft_state.json"
 
 
-def _fresh_state(draft_id: str, variants: list[str], render_profile: str) -> dict[str, Any]:
+def _compute_input_fingerprint(
+    *,
+    media_dir: str | Path | None,
+    media_paths: list[str] | None,
+    audio_path: str | Path | None,
+    aspect: str,
+    fps: int,
+    max_clips: int,
+) -> str:
+    payload = {
+        "media_dir": str(Path(media_dir).expanduser().resolve()) if media_dir else None,
+        "media_paths": [str(Path(p).expanduser().resolve()) for p in (media_paths or [])],
+        "audio_path": str(Path(audio_path).expanduser().resolve()) if audio_path else None,
+        "aspect": str(aspect),
+        "fps": int(fps),
+        "max_clips": int(max_clips),
+    }
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:16]
+
+
+def _fresh_state(draft_id: str, variants: list[str], render_profile: str, input_fingerprint: str = "") -> dict[str, Any]:
     return {
         "schema": DRAFT_SCHEMA,
         "draft_id": draft_id,
         "render_profile": render_profile,
+        "input_fingerprint": input_fingerprint,
         "variants": list(variants),
         "status": "new",
         "runs": 0,
@@ -51,9 +74,22 @@ def _fresh_state(draft_id: str, variants: list[str], render_profile: str) -> dic
     }
 
 
-def _load_state(path: Path, draft_id: str, variants: list[str], render_profile: str) -> dict[str, Any]:
+def _load_state(
+    path: Path,
+    draft_id: str,
+    variants: list[str],
+    render_profile: str,
+    input_fingerprint: str = "",
+) -> dict[str, Any]:
     if path.is_file():
         data = json.loads(path.read_text(encoding="utf-8"))
+        prev_fp = data.get("input_fingerprint") or ""
+        if input_fingerprint and prev_fp and prev_fp != input_fingerprint:
+            raise ValueError(
+                f"Draft '{draft_id}' input changed (fingerprint {prev_fp} != {input_fingerprint}); re-run with resume=False."
+            )
+        if input_fingerprint and not prev_fp:
+            data["input_fingerprint"] = input_fingerprint
         # Ensure any newly requested variants exist in state map
         vr = data.setdefault("variant_results", {})
         for v in variants:
@@ -61,7 +97,7 @@ def _load_state(path: Path, draft_id: str, variants: list[str], render_profile: 
         data["variants"] = list(variants)
         data["render_profile"] = render_profile
         return data
-    return _fresh_state(draft_id, variants, render_profile)
+    return _fresh_state(draft_id, variants, render_profile, input_fingerprint=input_fingerprint)
 
 
 def _save_state(path: Path, state: dict[str, Any]) -> None:
@@ -125,7 +161,19 @@ def run_draft_pipeline(
     draft_dir.mkdir(parents=True, exist_ok=True)
     state_p = _state_path(root_p, did)
 
-    state = _load_state(state_p, did, req_variants, profile) if resume else _fresh_state(did, req_variants, profile)
+    input_fp = _compute_input_fingerprint(
+        media_dir=media_dir,
+        media_paths=media_paths,
+        audio_path=audio_path,
+        aspect=aspect,
+        fps=fps,
+        max_clips=max_clips,
+    )
+    state = (
+        _load_state(state_p, did, req_variants, profile, input_fingerprint=input_fp)
+        if resume
+        else _fresh_state(did, req_variants, profile, input_fingerprint=input_fp)
+    )
     state["runs"] = int(state.get("runs", 0)) + 1
     steps = state["steps"]
 
@@ -282,7 +330,14 @@ def run_draft_pipeline(
     qa_passed_all = True
     for variant in req_variants:
         v_rec = state["variant_results"][variant]
-        if v_rec.get("qa_status") == "done" and isinstance(v_rec.get("qa"), dict):
+        mp4_p = Path(v_rec["mp4_path"])
+        mp4_sig = f"{mp4_p}:{mp4_p.stat().st_size}:{mp4_p.stat().st_mtime_ns}" if mp4_p.is_file() else ""
+        if (
+            v_rec.get("qa_status") == "done"
+            and isinstance(v_rec.get("qa"), dict)
+            and v_rec.get("qa_mp4_sig") == mp4_sig
+            and mp4_sig
+        ):
             if not v_rec["qa"].get("passed", False):
                 qa_passed_all = False
             continue
@@ -297,6 +352,7 @@ def run_draft_pipeline(
             "issues": qa_res["issues"],
             "recommended_fixes": qa_res["recommended_fixes"],
         }
+        v_rec["qa_mp4_sig"] = mp4_sig
         v_rec["qa_status"] = "done"
         if not qa_res["passed"]:
             qa_passed_all = False
