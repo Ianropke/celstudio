@@ -306,7 +306,7 @@ function renderCharCard() {
   Object.entries(c.palette || {}).forEach(([name, hex]) => {
     const chip = document.createElement('span');
     chip.className = 'swatch-chip';
-    chip.innerHTML = `<span class="swatch-dot" style="background:${hex}"></span>${escapeHtml(name)}`;
+    chip.innerHTML = `<span class="swatch-dot" style="background:${escapeHtml(hex)}"></span>${escapeHtml(name)}`;
     pal.appendChild(chip);
   });
 }
@@ -344,7 +344,7 @@ function renderActionList() {
     btn.innerHTML = `
       <div style="min-width:0;">
         <div class="list-item-title">▶ ${escapeHtml(seq.name)}</div>
-        <div class="list-item-meta">${seq.steps.join(' → ')}</div>
+        <div class="list-item-meta">${escapeHtml(seq.steps.join(' → '))}</div>
       </div>
     `;
     btn.addEventListener('click', () => startSequence(seq.steps));
@@ -1706,7 +1706,7 @@ async function checkForUpdate() {
       if (!confirm('Opdatér CelStudio til ' + u.latest + '?\n\n' + (u.notes || '') + '\n\nDine tegninger, scener og film bevares.')) return;
       b.disabled = true; b.textContent = 'Henter…';
       try {
-        await api('/api/update/apply', { method: 'POST', body: JSON.stringify({ url: u.url }) });
+        await api('/api/update/apply', { method: 'POST', body: JSON.stringify({}) });
         b.textContent = 'Genstarter…';
         const t0 = Date.now();
         const poll = setInterval(async () => {

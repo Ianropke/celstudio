@@ -292,7 +292,7 @@ function renderFilmList() {
     btn.innerHTML = `
       <div style="min-width:0;">
         <div class="list-item-title">${escapeHtml(f.name)}</div>
-        <div class="list-item-meta">${f.aspect || '9:16'} · ${f.clipCount} klip · ${(f.totalDurationMs / 1000).toFixed(1)}s</div>
+        <div class="list-item-meta">${escapeHtml(f.aspect || '9:16')} · ${Number(f.clipCount) || 0} klip · ${(f.totalDurationMs / 1000).toFixed(1)}s</div>
       </div>
       ${f.hasAudio ? '<span class="badge badge-ok">🎵</span>' : ''}
     `;
@@ -312,7 +312,7 @@ function renderScenePool() {
     row.innerHTML = `
       <div style="min-width:0;">
         <div class="list-item-title" style="font-size:12px;">${escapeHtml(s.name)}</div>
-        <div class="list-item-meta">${asp} · ${(s.durationMs / 1000).toFixed(1)}s</div>
+        <div class="list-item-meta">${escapeHtml(asp)} · ${(s.durationMs / 1000).toFixed(1)}s</div>
       </div>
       <button class="btn btn-xs">+ Tilføj</button>
     `;
@@ -409,13 +409,13 @@ function renderFilmStoryboard() {
     card.className = 'sb-clip' + (idx === filmState.selectedClipIdx ? ' active' : '');
     const dur = Math.max(200, Number(cl.durationMs) || 5000);
     const lockTag = scMeta?.locked ? ' 🔒' : '';
-    const takeTag = scMeta?.activeTake ? ` · Take ${scMeta.activeTake}` : '';
+    const takeTag = scMeta?.activeTake ? ` · Take ${escapeHtml(scMeta.activeTake)}` : '';
     card.style.flexGrow = String(Math.max(1, Math.round(dur / 1000)));
     card.innerHTML = `
       <div class="sb-clip-title">${idx + 1}. ${escapeHtml(scMeta?.name || cl.sceneId)}${lockTag}</div>
       <div class="sb-clip-meta">
         <span>${(dur / 1000).toFixed(1)}s${takeTag}</span>
-        <span>${scMeta?.aspect || ''}</span>
+        <span>${escapeHtml(scMeta?.aspect || '')}</span>
       </div>
     `;
     card.addEventListener('click', () => {

@@ -221,10 +221,25 @@ def slugify(text: str) -> str:
 
 
 def safe_join(base: str, *parts: str) -> str:
-    path = os.path.abspath(os.path.join(base, *parts))
-    if not path.startswith(os.path.abspath(base)):
+    base_real = os.path.realpath(base)
+    path_real = os.path.realpath(os.path.join(base_real, *parts))
+    try:
+        common = os.path.commonpath([base_real, path_real])
+    except ValueError as exc:
+        raise ValueError("Invalid path") from exc
+    if common != base_real:
         raise ValueError("Invalid path")
-    return path
+    return path_real
+
+
+TAKE_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{1,4}$")
+
+
+def validate_take_key(key) -> str:
+    s = str(key or "")
+    if not TAKE_KEY_RE.fullmatch(s):
+        raise ValueError("Ugyldig take-nøgle")
+    return s
 
 
 def read_json(path: str) -> dict:
@@ -271,7 +286,9 @@ def list_characters() -> list[dict]:
 
 # ---------- Opdatering (GitHub Releases) ----------
 UPDATE_REPO = "Ianropke/celstudio"
-USER_DATA_DIRS = ("library/", "scenes/", "films/")
+UPDATE_TAG_RE = re.compile(r"^v\d+\.\d+\.\d+$")
+USER_DATA_DIRS = ("library/", "scenes/", "films/", "raw-media/", "models/", ".venv/")
+USER_DATA_FILES = ("project.json",)
 
 def app_version():
     try:
@@ -289,43 +306,95 @@ def check_update():
         headers={"User-Agent": "CelStudio", "Accept": "application/vnd.github+json"})
     with urllib.request.urlopen(req, timeout=8) as r:
         rel = json.loads(r.read())
-    raw_tag = rel.get("tag_name", "")
+    raw_tag = str(rel.get("tag_name") or "")
     tag = raw_tag.lstrip("v")
     cur = app_version()
     return {"current": cur, "latest": tag, "available": bool(tag) and _vkey(tag) > _vkey(cur),
-            "notes": (rel.get("body") or "")[:1500], "tag": raw_tag,
-            "url": f"https://github.com/{UPDATE_REPO}/archive/refs/tags/{raw_tag}.zip"}
+            "notes": (rel.get("body") or "")[:1500], "tag": raw_tag}
 
-def apply_update(url):
-    import urllib.request, zipfile
-    prefix = f"https://github.com/{UPDATE_REPO}/archive/refs/tags/"
-    if not url.startswith(prefix) or not url.endswith(".zip"):
-        raise ValueError("Ugyldig opdaterings-URL")
-    tag = url[len(prefix):-4]
+def _is_protected_update_path(rel: str) -> bool:
+    norm = rel.replace("\\", "/").lstrip("/")
+    if norm in USER_DATA_FILES:
+        return True
+    if norm.startswith(USER_DATA_DIRS):
+        return True
+    first = norm.split("/", 1)[0]
+    return first in (".venv", "raw-media", "models", "library", "scenes", "films", ".git")
+
+def apply_update():
+    import shutil, tempfile, urllib.request, zipfile
+    if os.path.exists(os.path.join(ROOT, ".git")):
+        raise ValueError("Automatisk opdatering er slået fra i et git-repository")
+    info_rel = check_update()
+    if not info_rel.get("available"):
+        raise ValueError("Ingen ny opdatering tilgængelig")
+    tag = str(info_rel.get("tag") or "")
+    if not UPDATE_TAG_RE.fullmatch(tag):
+        raise ValueError("Ugyldigt release-tag")
+    url = f"https://github.com/{UPDATE_REPO}/archive/refs/tags/{tag}.zip"
     req = urllib.request.Request(url, headers={"User-Agent": "CelStudio"})
     with urllib.request.urlopen(req, timeout=120) as r:
         data = r.read()
-    z = zipfile.ZipFile(io.BytesIO(data))
-    files = []
-    for info in z.infolist():
-        parts = info.filename.split("/")[1:]          # fjern mappen "celstudio-<tag>/"
-        rel = "/".join(parts)
-        if info.is_dir() or not rel or ".." in parts or rel.startswith((".git", "build/")):
-            continue
-        files.append((rel, info))
-    if not any(r == "server.py" for r, _ in files):
-        raise ValueError("Opdateringspakken ser forkert ud")
-    for rel, info in files:
-        if rel.startswith(USER_DATA_DIRS) and os.path.exists(os.path.join(ROOT, rel.split("/")[0])):
-            continue  # rør aldrig brugerdata
-        dest = os.path.join(ROOT, rel)
-        os.makedirs(os.path.dirname(dest), exist_ok=True)
-        with open(dest, "wb") as f:
-            f.write(z.read(info))
-        if rel.endswith(".command") or rel in ("server.py", "mcp_server.py"):
-            os.chmod(dest, 0o755)
-    with open(os.path.join(ROOT, ".appversion"), "w") as f:
+    root_real = os.path.realpath(ROOT)
+    with tempfile.TemporaryDirectory(prefix="celstudio_update_") as tmp_dir:
+        stage_dir = os.path.join(tmp_dir, "stage")
+        backup_dir = os.path.join(tmp_dir, "backup")
+        os.makedirs(stage_dir, exist_ok=True)
+        os.makedirs(backup_dir, exist_ok=True)
+        staged_rels = []
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            for zinfo in z.infolist():
+                parts = zinfo.filename.replace("\\", "/").split("/")[1:]
+                rel = "/".join(parts)
+                if zinfo.is_dir() or not rel or ".." in parts or rel.startswith((".", "build/")) and rel != ".appversion":
+                    continue
+                if parts[0] in ("", ".") or rel.startswith("/"):
+                    continue
+                if _is_protected_update_path(rel):
+                    continue
+                # Skip symlinks in archive
+                if (zinfo.external_attr >> 16) & 0o170000 == 0o120000:
+                    continue
+                dest = safe_join(stage_dir, rel)
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                with open(dest, "wb") as f:
+                    f.write(z.read(zinfo))
+                staged_rels.append(rel)
+        if "server.py" not in staged_rels:
+            raise ValueError("Opdateringspakken mangler server.py")
+        backed_up = []
+        written = []
+        try:
+            for rel in staged_rels:
+                target = safe_join(root_real, rel)
+                if os.path.exists(target):
+                    bak = safe_join(backup_dir, rel)
+                    os.makedirs(os.path.dirname(bak), exist_ok=True)
+                    shutil.copy2(target, bak)
+                    backed_up.append(rel)
+            for rel in staged_rels:
+                src = safe_join(stage_dir, rel)
+                target = safe_join(root_real, rel)
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                shutil.copy2(src, target)
+                if rel.endswith(".command") or rel in ("server.py", "mcp_server.py"):
+                    os.chmod(target, 0o755)
+                written.append(rel)
+        except Exception:
+            for rel in written:
+                bak = safe_join(backup_dir, rel)
+                target = safe_join(root_real, rel)
+                if rel in backed_up and os.path.exists(bak):
+                    shutil.copy2(bak, target)
+                elif os.path.exists(target):
+                    try:
+                        os.unlink(target)
+                    except OSError:
+                        pass
+            raise
+    with open(os.path.join(root_real, ".appversion"), "w", encoding="utf-8") as f:
         f.write(tag.lstrip("v") + "\n")
+    return {"ok": True, "version": tag.lstrip("v")}
 
 def restart_soon():
     import threading
@@ -360,6 +429,51 @@ class CelStudioHandler(BaseHTTPRequestHandler):
         raw = self.rfile.read(length) if length > 0 else b"{}"
         return json.loads(raw.decode("utf-8"))
 
+    def _allowed_hosts(self) -> set[str]:
+        hosts = {"127.0.0.1", "localhost", "::1"}
+        env_host = (os.environ.get("CELSTUDIO_HOST") or "").strip().lower().strip("[]")
+        if env_host:
+            hosts.add(env_host)
+        return hosts
+
+    def _validate_host_header(self) -> bool:
+        raw = (self.headers.get("Host") or "").strip()
+        if not raw:
+            self._send_json({"error": "Forbidden"}, 403)
+            return False
+        parsed = urllib.parse.urlsplit(f"//{raw}")
+        try:
+            port = parsed.port
+        except ValueError:
+            self._send_json({"error": "Forbidden"}, 403)
+            return False
+        host = (parsed.hostname or "").lower()
+        if host not in self._allowed_hosts() or port != self.server.server_port:
+            self._send_json({"error": "Forbidden"}, 403)
+            return False
+        return True
+
+    def _validate_mutation_headers(self, expected_ctype: str) -> bool:
+        if not self._validate_host_header():
+            return False
+        origin = (self.headers.get("Origin") or "").strip()
+        if origin:
+            parsed = urllib.parse.urlsplit(origin)
+            try:
+                port = parsed.port
+            except ValueError:
+                self._send_json({"error": "Forbidden"}, 403)
+                return False
+            host = (parsed.hostname or "").lower()
+            if parsed.scheme != "http" or host not in self._allowed_hosts() or port != self.server.server_port:
+                self._send_json({"error": "Forbidden"}, 403)
+                return False
+        ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if ctype != expected_ctype:
+            self._send_json({"error": f"Unsupported Content-Type (expected {expected_ctype})"}, 415)
+            return False
+        return True
+
     @staticmethod
     def _resolve_safe_workspace_path(rel_or_abs: str) -> str:
         raw = str(rel_or_abs or "").strip()
@@ -368,11 +482,17 @@ class CelStudioHandler(BaseHTTPRequestHandler):
         root_real = os.path.realpath(ROOT)
         cand = raw if os.path.isabs(raw) else os.path.join(root_real, raw)
         resolved = os.path.realpath(cand)
-        if resolved != root_real and not resolved.startswith(root_real + os.sep):
+        try:
+            common = os.path.commonpath([root_real, resolved])
+        except ValueError as exc:
+            raise ValueError(f"Path escapes workspace: {rel_or_abs}") from exc
+        if common != root_real:
             raise ValueError(f"Path escapes workspace: {rel_or_abs}")
         return resolved
 
     def do_GET(self):
+        if not self._validate_host_header():
+            return
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
 
@@ -774,14 +894,15 @@ class CelStudioHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+        expected_ctype = "video/webm" if path == "/api/convert-mp4" else "application/json"
+        if not self._validate_mutation_headers(expected_ctype):
+            return
 
         try:
             if path == "/api/update/apply":
-                length = int(self.headers.get("Content-Length", "0"))
-                body = json.loads(self.rfile.read(length) or b"{}")
-                apply_update(body.get("url", ""))
+                res = apply_update()
                 restart_soon()
-                return self._send_json({"ok": True})
+                return self._send_json(res)
 
             # POST /api/convert-mp4 — Convert recorded WebM blob to Instagram-ready H.264 MP4 via local ffmpeg
             if path == "/api/convert-mp4":
@@ -1125,8 +1246,8 @@ class CelStudioHandler(BaseHTTPRequestHandler):
                     }
                 action_kind = body.get("action", "switch")
                 if action_kind == "clone":
-                    src = body.get("from", cur.get("activeTake", "A"))
-                    dst = body.get("to", "B" if src == "A" else "A")
+                    src = validate_take_key(body.get("from", cur.get("activeTake", "A")))
+                    dst = validate_take_key(body.get("to", "B" if src == "A" else "A"))
                     if src not in takes:
                         return self._send_json({"error": f"Source take '{src}' not found"}, 404)
                     takes[dst] = json.loads(json.dumps(takes[src]))
@@ -1136,11 +1257,11 @@ class CelStudioHandler(BaseHTTPRequestHandler):
                         if k in takes[dst]:
                             cur[k] = takes[dst][k]
                 else:
-                    target = body.get("take", "A")
+                    target = validate_take_key(body.get("take", "A"))
                     if target not in takes:
                         return self._send_json({"error": f"Take '{target}' not found"}, 404)
                     # Save current active take state before switching
-                    prev = cur.get("activeTake", "A")
+                    prev = validate_take_key(cur.get("activeTake", "A"))
                     takes[prev] = {
                         "camera": cur.get("camera", {}),
                         "layers": cur.get("layers", []),
@@ -1383,9 +1504,7 @@ class CelStudioHandler(BaseHTTPRequestHandler):
             if path == "/api/tools/import-chroma":
                 if not has_ffmpeg():
                     return self._send_json({"error": "ffmpeg mangler på din Mac"}, 400)
-                vp = body.get("videoPath", "")
-                if not os.path.isabs(vp):
-                    vp = safe_join(ROOT, vp)
+                vp = self._resolve_safe_workspace_path(body.get("videoPath", ""))
                 res = import_chroma_action(
                     ROOT, vp, slugify(body["charId"]), slugify(body["actionId"]),
                     fps=int(body.get("fps", 24)),
@@ -1396,19 +1515,19 @@ class CelStudioHandler(BaseHTTPRequestHandler):
 
             # POST /api/tools/extract-anchor — Scene N -> N+1 continuity anchor + lighting profile
             if path == "/api/tools/extract-anchor":
+                raw_out = body.get("outPath")
+                out_p = self._resolve_safe_workspace_path(raw_out) if raw_out else None
                 res = extract_scene_anchor(
                     ROOT, slugify(body["sceneId"]),
                     at=body.get("at", "end"),
-                    out_path=body.get("outPath"),
+                    out_path=out_p,
                     width=body.get("width"),
                 )
                 return self._send_json(res)
 
             # POST /api/tools/lipsync — Analyze local speech audio & attach mouth layer
             if path == "/api/tools/lipsync":
-                ap = body.get("audioPath", "")
-                if not os.path.isabs(ap):
-                    ap = safe_join(ROOT, ap)
+                ap = self._resolve_safe_workspace_path(body.get("audioPath", ""))
                 res = analyze_lipsync(ap, fps=int(body.get("fps", 24)))
                 return self._send_json({"ok": True, **res})
 
@@ -1423,9 +1542,7 @@ class CelStudioHandler(BaseHTTPRequestHandler):
 
             # POST /api/tools/detect-anchors — Auto-detect anatomical character landmarks
             if path == "/api/tools/detect-anchors":
-                ip = body.get("imagePath", "")
-                if ip and not os.path.isabs(ip):
-                    ip = safe_join(ROOT, ip)
+                ip = self._resolve_safe_workspace_path(body.get("imagePath", ""))
                 return self._send_json(detect_character_anchors(ip))
 
             # POST /api/tools/acting-preset — One-call choreography preset on a layer
@@ -1442,9 +1559,7 @@ class CelStudioHandler(BaseHTTPRequestHandler):
             if path == "/api/tools/track-video":
                 if not has_ffmpeg():
                     return self._send_json({"error": "ffmpeg mangler på din Mac"}, 400)
-                vp = body.get("videoPath", "")
-                if not os.path.isabs(vp):
-                    vp = safe_join(ROOT, vp)
+                vp = self._resolve_safe_workspace_path(body.get("videoPath", ""))
                 res = track_video_point(
                     vp, float(body["xNorm"]), float(body["yNorm"]),
                     target_w=int(body.get("targetW", 1080)),
@@ -1455,22 +1570,19 @@ class CelStudioHandler(BaseHTTPRequestHandler):
 
             # POST /api/tools/depth-slice — Apple Vision 2.5D depth planes + geometry-locked ink
             if path == "/api/tools/depth-slice":
-                ip = body.get("imagePath", "")
-                if ip and not os.path.isabs(ip):
-                    ip = safe_join(ROOT, ip)
-                od = body.get("outDir") or safe_join(LIBRARY_DIR, "depth_slices", slugify(os.path.splitext(os.path.basename(ip))[0]))
-                if not os.path.isabs(od):
-                    od = safe_join(ROOT, od)
+                ip = self._resolve_safe_workspace_path(body.get("imagePath", ""))
+                raw_od = body.get("outDir")
+                od = (
+                    self._resolve_safe_workspace_path(raw_od)
+                    if raw_od
+                    else safe_join(LIBRARY_DIR, "depth_slices", slugify(os.path.splitext(os.path.basename(ip))[0]))
+                )
                 return self._send_json(slice_photo_depth_layers(ip, od, mode=str(body.get("mode", "foreground"))))
 
             # POST /api/tools/extract-ink — Geometry-locked photo ink contour extraction
             if path == "/api/tools/extract-ink":
-                ip = body.get("imagePath", "")
-                op = body.get("outPath", "")
-                if ip and not os.path.isabs(ip):
-                    ip = safe_join(ROOT, ip)
-                if op and not os.path.isabs(op):
-                    op = safe_join(ROOT, op)
+                ip = self._resolve_safe_workspace_path(body.get("imagePath", ""))
+                op = self._resolve_safe_workspace_path(body.get("outPath", ""))
                 ink = extract_ink_contours(ip, strength=float(body.get("strength", 1.0)), transparent_bg=bool(body.get("transparentBg", True)))
                 os.makedirs(os.path.dirname(os.path.abspath(op)), exist_ok=True)
                 ink.save(op, optimize=True)
@@ -1480,9 +1592,7 @@ class CelStudioHandler(BaseHTTPRequestHandler):
             if path == "/api/tools/track-planar":
                 if not has_ffmpeg():
                     return self._send_json({"error": "ffmpeg mangler på din Mac"}, 400)
-                vp = body.get("videoPath", "")
-                if not os.path.isabs(vp):
-                    vp = safe_join(ROOT, vp)
+                vp = self._resolve_safe_workspace_path(body.get("videoPath", ""))
                 res = track_video_planar(
                     vp,
                     (float(body["x1Norm"]), float(body["y1Norm"])),
@@ -1673,6 +1783,8 @@ class CelStudioHandler(BaseHTTPRequestHandler):
             return self._send_json({"error": str(exc)}, 500)
 
     def do_PUT(self):
+        if not self._validate_mutation_headers("application/json"):
+            return
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         try:
@@ -1724,6 +1836,11 @@ class CelStudioHandler(BaseHTTPRequestHandler):
                 if cur.get("locked") is True and is_content_edit and not body.get("force"):
                     return self._send_json({"error": "Scene is locked. Unlock it before editing."}, 423)
 
+                if "activeTake" in body and body["activeTake"] is not None:
+                    validate_take_key(body["activeTake"])
+                if "takes" in body and isinstance(body["takes"], dict):
+                    for tk in body["takes"].keys():
+                        validate_take_key(tk)
                 for key in (*edit_keys, "locked"):
                     if key in body:
                         cur[key] = validate_fps(body[key]) if key == "fps" else body[key]
@@ -1755,6 +1872,8 @@ class CelStudioHandler(BaseHTTPRequestHandler):
                 return self._send_json({"ok": True, "film": cur})
 
             return self._send_json({"error": "Not found"}, 404)
+        except ValueError as exc:
+            return self._send_json({"error": str(exc)}, 400)
         except Exception as exc:
             return self._send_json({"error": str(exc)}, 500)
 
