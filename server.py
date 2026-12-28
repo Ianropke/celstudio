@@ -1862,9 +1862,17 @@ class CelStudioHandler(BaseHTTPRequestHandler):
                 if not os.path.exists(fjson):
                     return self._send_json({"error": "Film not found"}, 404)
                 cur = read_json(fjson)
+                cur_rev = int(cur.get("revision") or 0)
+                base_rev = body.get("baseRevision")
+                if base_rev is not None and int(base_rev) != cur_rev:
+                    return self._send_json(
+                        {"error": f"Film revision conflict: expected {base_rev}, current {cur_rev}"},
+                        409,
+                    )
                 for key in ("name", "width", "height", "aspect", "fps", "bpm", "audio", "beats", "bars", "accents", "clips", "globalEasterEggsVisible"):
                     if key in body:
                         cur[key] = validate_fps(body[key]) if key == "fps" else body[key]
+                cur["revision"] = cur_rev + 1
                 write_json(fjson, cur)
                 return self._send_json({"ok": True, "film": cur})
 
