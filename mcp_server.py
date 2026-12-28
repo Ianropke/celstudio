@@ -90,6 +90,11 @@ from engine.headless_history import (
     list_scene_history as hh_list_scene_history,
     rollback_scene as hh_rollback_scene,
 )
+from engine.render_jobs import (
+    cancel_render as rj_cancel_render,
+    get_render_status as rj_get_render_status,
+    start_render as rj_start_render,
+)
 from engine.scene_store import SceneLockedError, save_scene as store_save_scene
 from engine.studio_fabric import (
     ALLOWED_FPS,
@@ -1420,6 +1425,33 @@ def tool_rollback_scene(args: dict) -> dict:
     ))
 
 
+def tool_start_render(args: dict) -> dict:
+    return _text_res(rj_start_render(
+        ROOT,
+        str(args.get("target_type") or ""),
+        str(args.get("target_id") or ""),
+        profile=str(args.get("profile") or "draft"),
+        params=args.get("params") or None,
+        force=bool(args.get("force", False)),
+    ))
+
+
+def tool_get_render_status(args: dict) -> dict:
+    return _text_res(rj_get_render_status(
+        ROOT,
+        str(args.get("job_id") or ""),
+        tail_lines=args.get("tail_lines", 20),
+    ))
+
+
+def tool_cancel_render(args: dict) -> dict:
+    return _text_res(rj_cancel_render(
+        ROOT,
+        str(args.get("job_id") or ""),
+        force=bool(args.get("force", False)),
+    ))
+
+
 def tool_scene_history(args: dict) -> dict:
     action = str(args.get("action") or "list").strip().lower()
     hist = SceneHistoryStore(ROOT)
@@ -2444,6 +2476,21 @@ TOOLS = [
          "history_id": {"type": "string"},
          "expected_revision": {"type": "integer"},
          "reason": {"type": "string"}}}, tool_rollback_scene),
+    ("start_render", "F3-lite async single-slot render handle (returns job_id in <500ms or status=cached for matching draft fingerprint).",
+     {"type": "object", "required": ["target_type", "target_id"], "properties": {
+         "target_type": {"type": "string", "enum": ["scene", "film", "draft"]},
+         "target_id": {"type": "string"},
+         "profile": {"type": "string", "enum": ["draft", "final"]},
+         "params": {"type": "object"},
+         "force": {"type": "boolean"}}}, tool_start_render),
+    ("get_render_status", "Poll F3-lite async render job status, progress, liveness, and log tail.",
+     {"type": "object", "required": ["job_id"], "properties": {
+         "job_id": {"type": "string"},
+         "tail_lines": {"type": "integer", "minimum": 0, "maximum": 200}}}, tool_get_render_status),
+    ("cancel_render", "Cancel F3-lite async render job process group cleanly and idempotently.",
+     {"type": "object", "required": ["job_id"], "properties": {
+         "job_id": {"type": "string"},
+         "force": {"type": "boolean"}}}, tool_cancel_render),
     ("scene_history", "Ikke-destruktiv scene-historik: list, rollback (reversibel m. pre_rollback-snapshot & HTTP 423-lås), multimodal visual diff (PNG + JSON) og LRU-prune.",
      {"type": "object", "required": ["action"], "properties": {
          "action": {"type": "string", "enum": ["list", "rollback", "diff", "prune"]},
