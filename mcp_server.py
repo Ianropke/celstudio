@@ -93,6 +93,7 @@ from engine.studio_fabric import (
     BridgeSpanStore,
     OverlayTemplateStore,
     StudioLibrary,
+    atomic_write_json,
     evict_lru_dir_cache,
     validate_fps,
 )
@@ -128,11 +129,7 @@ def _read_json(path: str) -> dict:
 
 
 def _write_json(path: str, data: dict) -> None:
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, path)
+    atomic_write_json(Path(path), data)
 
 
 def _load_scene(scene_id: str) -> tuple[str, dict]:

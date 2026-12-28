@@ -97,7 +97,8 @@ def test_goal1_scene_history_rollback_lock_diff_and_prune() -> None:
 
             # Save artifact copy of visual diff for visual inspection
             insp_dir = Path(ROOT) / "tests"
-            shutil.copy2(diff_out, insp_dir / "qa_v103_scene_visual_diff.png")
+            if os.environ.get("CELSTUDIO_KEEP_TEST_ARTIFACTS") == "1":
+                shutil.copy2(diff_out, insp_dir / "qa_v103_scene_visual_diff.png")
 
             # Test HTTP 423 lock enforcement on rollback
             sc_path = Path(tmp) / "scenes" / "demo_hist" / "scene.json"
@@ -272,7 +273,8 @@ def test_goal2_cdp_determinism_cache_offline_hex_qa_and_mp4() -> None:
             (sc_dir / "scene.json").write_text(json.dumps(sc), encoding="utf-8")
 
             rendered_rgb = SceneRenderer(tmp, sc).render(250, out_w=544, gpu_accel=False)
-            rendered_rgb.save(Path(ROOT) / "tests" / "qa_v103_cel_web_overlay_4x5.png")
+            if os.environ.get("CELSTUDIO_KEEP_TEST_ARTIFACTS") == "1":
+                rendered_rgb.save(Path(ROOT) / "tests" / "qa_v103_cel_web_overlay_4x5.png")
 
             # Verify exact accent color (#E03A2E -> (224, 58, 46)) exists in rendered frame with <= 1 LSB drift
             arr = np.asarray(rendered_rgb, dtype=np.int16)

@@ -96,6 +96,7 @@ from engine.agent_tools import (
 from engine.audio_mix import configure_film_audio_ducking
 from engine.beats import analyze_audio_beats, analyze_music_sections
 from engine.blueprints import build_film_from_blueprint, list_blueprints
+from engine.studio_fabric import atomic_write_json
 from engine.scene_store import (
     SceneLockedError,
     SceneRevisionConflictError,
@@ -145,23 +146,26 @@ def list_scenes() -> list[dict]:
         sdir = os.path.join(SCENES_DIR, name)
         sjson = os.path.join(sdir, "scene.json")
         if os.path.isdir(sdir) and os.path.exists(sjson):
-            data = read_json(sjson)
-            w, h, asp = resolve_aspect_size(data.get("aspect"), data.get("width", 1280), data.get("height", 720))
-            open_c = sum(1 for c in data.get("comments", []) if not c.get("resolved"))
-            items.append({
-                "id": data.get("id", name),
-                "name": data.get("name", name),
-                "width": w,
-                "height": h,
-                "aspect": asp,
-                "durationMs": data.get("durationMs", 7000),
-                "layerCount": len(data.get("layers", [])),
-                "openComments": open_c,
-                "locked": bool(data.get("locked", False)),
-                "activeTake": data.get("activeTake", "A"),
-                "takeKeys": list((data.get("takes") or {}).keys()) or ["A"],
-                "styleMode": data.get("styleMode", "spiderverse" if asp == "9:16" else "classic"),
-            })
+            try:
+                data = read_json(sjson)
+                w, h, asp = resolve_aspect_size(data.get("aspect"), data.get("width", 1280), data.get("height", 720))
+                open_c = sum(1 for c in data.get("comments", []) if not c.get("resolved"))
+                items.append({
+                    "id": data.get("id", name),
+                    "name": data.get("name", name),
+                    "width": w,
+                    "height": h,
+                    "aspect": asp,
+                    "durationMs": data.get("durationMs", 7000),
+                    "layerCount": len(data.get("layers", [])),
+                    "openComments": open_c,
+                    "locked": bool(data.get("locked", False)),
+                    "activeTake": data.get("activeTake", "A"),
+                    "takeKeys": list((data.get("takes") or {}).keys()) or ["A"],
+                    "styleMode": data.get("styleMode", "spiderverse" if asp == "9:16" else "classic"),
+                })
+            except Exception as exc:
+                sys.stderr.write(f"[CelStudio] Skipping corrupt scene '{name}': {exc}\n")
     return items
 
 
@@ -207,20 +211,23 @@ def list_films() -> list[dict]:
         fdir = os.path.join(FILMS_DIR, name)
         fjson = os.path.join(fdir, "film.json")
         if os.path.isdir(fdir) and os.path.exists(fjson):
-            data = read_json(fjson)
-            w, h, asp = resolve_aspect_size(data.get("aspect"), data.get("width", 1080), data.get("height", 1920))
-            clips = data.get("clips", [])
-            total_ms = sum(int(c.get("durationMs", 0)) for c in clips)
-            items.append({
-                "id": data.get("id", name),
-                "name": data.get("name", name),
-                "width": w,
-                "height": h,
-                "aspect": asp,
-                "clipCount": len(clips),
-                "totalDurationMs": total_ms,
-                "hasAudio": bool((data.get("audio") or {}).get("file")),
-            })
+            try:
+                data = read_json(fjson)
+                w, h, asp = resolve_aspect_size(data.get("aspect"), data.get("width", 1080), data.get("height", 1920))
+                clips = data.get("clips", [])
+                total_ms = sum(int(c.get("durationMs", 0)) for c in clips)
+                items.append({
+                    "id": data.get("id", name),
+                    "name": data.get("name", name),
+                    "width": w,
+                    "height": h,
+                    "aspect": asp,
+                    "clipCount": len(clips),
+                    "totalDurationMs": total_ms,
+                    "hasAudio": bool((data.get("audio") or {}).get("file")),
+                })
+            except Exception as exc:
+                sys.stderr.write(f"[CelStudio] Skipping corrupt film '{name}': {exc}\n")
     return items
 
 
@@ -256,12 +263,38 @@ def read_json(path: str) -> dict:
         return json.load(f)
 
 
+def _parse_byte_range(header: str | None, total: int):
+    """Parse single HTTP bytes= Range header.
+
+    Returns (start, end), 'unsatisfiable' for HTTP 416, or None to ignore and serve 200.
+    """
+    if not header or not header.startswith("bytes="):
+        return None
+    spec = header[6:].split(",", 1)[0].strip()
+    m = re.fullmatch(r"(\d*)-(\d*)", spec)
+    if not m:
+        return None
+    s_raw, e_raw = m.group(1), m.group(2)
+    if not s_raw and not e_raw:
+        return None
+    if total <= 0:
+        return "unsatisfiable"
+    if not s_raw:
+        suffix = int(e_raw)
+        if suffix <= 0:
+            return "unsatisfiable"
+        return (max(0, total - suffix), total - 1)
+    start = int(s_raw)
+    if start >= total:
+        return "unsatisfiable"
+    end = int(e_raw) if e_raw else total - 1
+    if end < start:
+        return "unsatisfiable"
+    return (start, min(end, total - 1))
+
+
 def write_json(path: str, data: dict):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2, ensure_ascii=False)
-    os.replace(tmp, path)
+    atomic_write_json(Path(path), data)
 
 
 def list_characters() -> list[dict]:
@@ -272,14 +305,22 @@ def list_characters() -> list[dict]:
         cdir = os.path.join(LIBRARY_DIR, name)
         cjson = os.path.join(cdir, "character.json")
         if os.path.isdir(cdir) and os.path.exists(cjson):
-            data = read_json(cjson)
+            try:
+                data = read_json(cjson)
+            except Exception as exc:
+                sys.stderr.write(f"[CelStudio] Skipping corrupt character '{name}': {exc}\n")
+                continue
             actions_dir = os.path.join(cdir, "actions")
             actions = []
             if os.path.isdir(actions_dir):
                 for aname in sorted(os.listdir(actions_dir)):
                     ajson = os.path.join(actions_dir, aname, "action.json")
                     if os.path.exists(ajson):
-                        adata = read_json(ajson)
+                        try:
+                            adata = read_json(ajson)
+                        except Exception as exc:
+                            sys.stderr.write(f"[CelStudio] Skipping corrupt action '{name}/{aname}': {exc}\n")
+                            continue
                         open_comments = sum(1 for c in adata.get("comments", []) if not c.get("resolved"))
                         actions.append({
                             "id": adata.get("id", aname),
@@ -837,11 +878,15 @@ class CelStudioHandler(BaseHTTPRequestHandler):
                 data = open(fpath, "rb").read()
                 total = len(data)
                 rng = self.headers.get("Range")
-                if rng and rng.startswith("bytes="):
-                    parts = rng.replace("bytes=", "").split("-")
-                    start = int(parts[0]) if parts[0] else 0
-                    end = int(parts[1]) if len(parts) > 1 and parts[1] else total - 1
-                    end = min(end, total - 1)
+                byte_range = _parse_byte_range(rng, total)
+                if byte_range == "unsatisfiable":
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{total}")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if byte_range is not None:
+                    start, end = byte_range
                     chunk = data[start : end + 1]
                     self.send_response(206)
                     self.send_header("Content-Type", ctype)

@@ -77,7 +77,7 @@ def test_edge_bleed_and_alpha_merge():
     draw.rectangle([merged.width, 0, merged.width * 2, merged.height], fill=(244, 239, 230))
     qa.paste(merged, (0, 0), merged)
     qa.paste(merged, (merged.width, 0), merged)
-    qa_out = os.path.join(ROOT, "tests", "qa_rife_alpha_halo.png")
+    qa_out = os.path.join(tempfile.gettempdir(), "qa_rife_alpha_halo.png")
     qa.save(qa_out)
     print(f"[PASS] Edge-bleed RGB + Alpha merge (halo_pixels={halo_pixels}, saved {qa_out})")
 

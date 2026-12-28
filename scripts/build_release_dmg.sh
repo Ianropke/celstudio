@@ -35,21 +35,10 @@ swiftc -O "$ROOT/scripts/image_meta.swift" -o "$ROOT/bin/image_meta" \
 chmod +x "$ROOT/bin/"{vision_segment,depth_anything,metal_compositor,image_meta}
 
 if [ "${SKIP_TESTS:-0}" != "1" ]; then
-  echo "==> [2/5] Running all 8 regression test suites"
+  echo "==> [2/5] Running ruff and CelStudio test suite"
   cd "$ROOT"
-  for suite in \
-    tests/test_v3_pipeline.py \
-    tests/test_v7_capabilities.py \
-    tests/test_v8_animation_engine.py \
-    tests/test_v81_mixed_media_and_acting.py \
-    tests/test_v82_photo_sketch_fusion.py \
-    tests/test_v84_studio_platform.py \
-    tests/test_v90_neural_metal_engine.py \
-    tests/test_v91_blueprints_and_packaging.py \
-    tests/test_v92_studio_fabric.py
-  do
-    [ -f "$suite" ] && "$PY_BIN" "$suite"
-  done
+  ruff check .
+  "$PY_BIN" scripts/run_tests.py
 else
   echo "==> [2/5] SKIP_TESTS=1; skipping test suite execution"
 fi
@@ -166,6 +155,9 @@ chmod +x "$APP_DIR/Contents/MacOS/CelStudio"
 rsync -a --delete --exclude '__pycache__' --exclude '*.pyc' "$ROOT/engine/" "$CEL_RES/engine/"
 rsync -a --delete "$ROOT/static/" "$CEL_RES/static/"
 rsync -a --delete --exclude '__pycache__' --exclude '*.pyc' "$ROOT/scripts/" "$CEL_RES/scripts/"
+if [ -d "$ROOT/templates" ]; then
+  rsync -a --delete "$ROOT/templates/" "$CEL_RES/templates/"
+fi
 rsync -a --delete --exclude '__pycache__' --exclude '*.pyc' --exclude '*.png' --exclude '*.mp4' "$ROOT/tests/" "$CEL_RES/tests/"
 for hb in vision_segment depth_anything metal_compositor image_meta; do
   cp -f "$ROOT/bin/$hb" "$CEL_RES/bin/$hb"
