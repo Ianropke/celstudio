@@ -95,6 +95,7 @@ from engine.render_jobs import (
     get_render_status as rj_get_render_status,
     start_render as rj_start_render,
 )
+from engine.seam_qa import audit_film_seams as sqa_audit_film_seams
 from engine.scene_store import SceneLockedError, save_scene as store_save_scene
 from engine.studio_fabric import (
     ALLOWED_FPS,
@@ -1452,6 +1453,17 @@ def tool_cancel_render(args: dict) -> dict:
     ))
 
 
+def tool_audit_film_seams(args: dict) -> dict:
+    return _text_res(sqa_audit_film_seams(
+        ROOT,
+        film_id=args.get("film_id"),
+        video_path=args.get("video_path"),
+        cut_timestamps_sec=args.get("cut_timestamps_sec"),
+        thresholds=args.get("thresholds"),
+        generate_contact_sheet=bool(args.get("generate_contact_sheet", False)),
+    ))
+
+
 def tool_scene_history(args: dict) -> dict:
     action = str(args.get("action") or "list").strip().lower()
     hist = SceneHistoryStore(ROOT)
@@ -2491,6 +2503,13 @@ TOOLS = [
      {"type": "object", "required": ["job_id"], "properties": {
          "job_id": {"type": "string"},
          "force": {"type": "boolean"}}}, tool_cancel_render),
+    ("audit_film_seams", "F1 read-only video seam QA (black runs, BT.709 luma jumps, 1-frame bounces, freeze runs, audio silence/clipping, optional 3-col contact sheet in .cache/qa/).",
+     {"type": "object", "properties": {
+         "film_id": {"type": "string"},
+         "video_path": {"type": "string"},
+         "cut_timestamps_sec": {"type": "array", "items": {"type": "number"}},
+         "thresholds": {"type": "object"},
+         "generate_contact_sheet": {"type": "boolean"}}}, tool_audit_film_seams),
     ("scene_history", "Ikke-destruktiv scene-historik: list, rollback (reversibel m. pre_rollback-snapshot & HTTP 423-lås), multimodal visual diff (PNG + JSON) og LRU-prune.",
      {"type": "object", "required": ["action"], "properties": {
          "action": {"type": "string", "enum": ["list", "rollback", "diff", "prune"]},
