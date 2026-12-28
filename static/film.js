@@ -134,25 +134,39 @@ function scheduleFilmSave() {
   clearTimeout(filmState.saveTimer);
   filmState.saveTimer = setTimeout(async () => {
     try {
-      await api(`/api/films/${filmState.filmId}`, {
+      const payload = {
+        name: filmState.film.name,
+        width: filmState.film.width,
+        height: filmState.film.height,
+        aspect: filmState.film.aspect,
+        fps: filmState.film.fps,
+        audio: filmState.film.audio,
+        beats: filmState.film.beats,
+        clips: filmState.film.clips,
+      };
+      if (typeof filmState.film.revision === 'number') {
+        payload.baseRevision = filmState.film.revision;
+      }
+      const res = await api(`/api/films/${filmState.filmId}`, {
         method: 'PUT',
-        body: JSON.stringify({
-          name: filmState.film.name,
-          width: filmState.film.width,
-          height: filmState.film.height,
-          aspect: filmState.film.aspect,
-          fps: filmState.film.fps,
-          audio: filmState.film.audio,
-          beats: filmState.film.beats,
-          clips: filmState.film.clips,
-        }),
+        body: JSON.stringify(payload),
       });
+      if (res?.film && typeof res.film.revision === 'number') {
+        filmState.film.revision = res.film.revision;
+        filmState.lastSavedRevision = res.film.revision;
+      }
       setSaveStatus('saved');
       const r = await api('/api/films');
       filmState.films = r.films || [];
       renderFilmList();
     } catch (e) {
-      toast('Kunne ikke gemme film: ' + e.message);
+      if (String(e.message || '').includes('revision conflict')) {
+        toast('Filmen blev ændret eksternt (konflikt) — genindlæs for at hente nyeste version.');
+      } else {
+        toast('Kunne ikke gemme film: ' + e.message);
+      }
+    } finally {
+      filmState.saveTimer = null;
     }
   }, 350);
 }
