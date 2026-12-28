@@ -9,7 +9,8 @@ PASSED / FAILED / SKIPPED report.
 Skipped tests are NEVER counted as passed.
 
 Usage:
-  python scripts/run_tests.py          # run all tests supported on this machine
+  python scripts/run_tests.py          # run full suite supported on this machine (--full)
+  python scripts/run_tests.py --fast   # fast headless Python/MCP/CLI tier (<60s target)
   python scripts/run_tests.py --ci     # CI mode: skip only unavailable external deps, report loudly
   python scripts/run_tests.py --list   # list discovered tests and their requirement tags
 """
@@ -44,6 +45,16 @@ TEST_REQS: dict[str, tuple[str, ...]] = {
     "test_v112_proxy_and_compact_mcp.py": ("blender",),
     "test_v112_travel_audio_overlays.py": ("chrome",),
     "test_v113_pbr_vfx_pipeline.py": ("blender", "cv2"),
+}
+
+# Heavy/long-running or Apple-Silicon-only suites excluded from --fast tier.
+HEAVY_TESTS: set[str] = {
+    "test_v3_pipeline.py",
+    "test_v90_neural_metal_engine.py",
+    "test_v100_agentic_comics.py",
+    "test_v104_music_reel_pipeline.py",
+    "test_v110_hero_rgba.py",
+    *TEST_REQS.keys(),
 }
 
 
@@ -139,6 +150,8 @@ def main() -> int:
     parser.add_argument("--ci", action="store_true", help="CI mode: report skipped hardware/external tests explicitly")
     parser.add_argument("--list", action="store_true", help="List discovered tests and requirement tags only")
     parser.add_argument("--core-only", action="store_true", help="Run only core tests with no external requirements")
+    parser.add_argument("--fast", action="store_true", help="Run fast headless Python/MCP/CLI tier only (target <60s)")
+    parser.add_argument("--full", action="store_true", help="Run full suite supported on this machine (default)")
     args = parser.parse_args()
 
     caps = detect_capabilities()
@@ -165,6 +178,10 @@ def main() -> int:
 
     for tf in test_files:
         reqs = TEST_REQS.get(tf.name, ())
+        if args.fast and tf.name in HEAVY_TESTS:
+            skipped.append((tf.name, "fast tier (heavy/external suite)"))
+            print(f"[SKIP] {tf.name} (fast tier)")
+            continue
         if args.core_only and reqs:
             skipped.append((tf.name, f"core-only mode (requires: {', '.join(reqs)})"))
             print(f"[SKIP] {tf.name} (core-only; requires: {', '.join(reqs)})")
