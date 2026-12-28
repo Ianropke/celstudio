@@ -2,6 +2,14 @@
 
 Gælder for alle AI-agenter og udviklingssessioner i dette repo (`github.com/Ianropke/celstudio`).
 
+## Headless-Only Policy (Permanent)
+
+- CelStudio drives udelukkende headless via **Python, MCP og CLI**. Ejeren bruger ikke appen eller UI'et.
+- Rør ikke — og foreslå ikke arbejde på — frontend (HTML/CSS/JS), browser-E2E, SSE/UI-live-reload, UI-paneler (historikpanel, renderkø-UI, udkast-player) eller `.app`/DMG-pakning (`build_release_dmg.sh`), medmindre ejeren beder eksplicit om det.
+- Eksisterende UI-kode behandles som frosset legacy: ødelæg ikke eksisterende tests bevidst, men udvid eller vedligehold den ikke.
+- Nye funktioner bygges kun som deterministiske Python/MCP/CLI-tools med fælles MCP-konvolut (`engine/mcp_envelope.py`), mutationer gennem `engine/scene_store.py` og atomiske skrivninger via `studio_fabric.atomic_write_json`.
+- Hold PR'er små og direkte mod `main` (ingen stacked PR'er) og hold `ubuntu-latest` CI (`scripts/run_tests.py --fast`) under et par minutter.
+
 ## Hands-off arbejdsgang
 
 1. **Branch → PR → Merge (ingen venten på manuel godkendelse):**
