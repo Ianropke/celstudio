@@ -103,6 +103,8 @@ function captureSceneSnapshot() {
     height: sceneState.scene.height,
     aspect: sceneState.scene.aspect,
     durationMs: sceneState.scene.durationMs,
+    styleMode: sceneState.scene.styleMode,
+    fx: sceneState.scene.fx,
     camera: sceneState.scene.camera,
     layers: sceneState.scene.layers,
     comments: sceneState.scene.comments,
@@ -133,6 +135,8 @@ async function restoreSceneSnapshot(snapStr) {
   sceneState.scene.height = snap.height || 720;
   sceneState.scene.aspect = snap.aspect || window.detectAspectKey(sceneState.scene.width, sceneState.scene.height);
   sceneState.scene.durationMs = snap.durationMs;
+  sceneState.scene.styleMode = snap.styleMode;
+  sceneState.scene.fx = snap.fx;
   sceneState.scene.camera = snap.camera;
   sceneState.scene.layers = snap.layers;
   sceneState.scene.comments = snap.comments;
@@ -141,6 +145,17 @@ async function restoreSceneSnapshot(snapStr) {
   $('sDurInput').value = ((sceneState.scene.durationMs || 7000) / 1000).toFixed(1);
   $('sScrubSlider').max = sceneState.scene.durationMs || 7000;
   if ($('sFormatSelect')) $('sFormatSelect').value = sceneState.scene.aspect;
+  if ($('sStyleMode')) $('sStyleMode').value = sceneState.scene.styleMode || (sceneState.scene.aspect === '9:16' ? 'spiderverse' : 'classic');
+  if ($('sBassPulse')) {
+    const bp = Number(sceneState.scene.fx?.bassPulse || 0);
+    $('sBassPulse').value = bp;
+    if ($('sBassPulseVal')) $('sBassPulseVal').textContent = `${Math.round(bp * 100)}%`;
+  }
+  if ($('sSpeedLines')) {
+    const sl = Number(sceneState.scene.fx?.speedLines || 0);
+    $('sSpeedLines').value = sl;
+    if ($('sSpeedLinesVal')) $('sSpeedLinesVal').textContent = `${Math.round(sl * 100)}%`;
+  }
   window.applyFrameAspect($('sceneCanvasFrame'), sCanvas, sceneState.scene.width, sceneState.scene.height);
   await window.preloadSceneResources(sceneState.scene);
   renderLayerStack();
@@ -320,30 +335,44 @@ function scheduleSceneSave() {
   clearTimeout(sceneState.saveTimer);
   sceneState.saveTimer = setTimeout(async () => {
     try {
-      await api(`/api/scenes/${sceneState.sceneId}`, {
+      const payload = {
+        name: sceneState.scene.name,
+        width: sceneState.scene.width || 1280,
+        height: sceneState.scene.height || 720,
+        aspect: sceneState.scene.aspect || window.detectAspectKey(sceneState.scene.width, sceneState.scene.height),
+        durationMs: sceneState.scene.durationMs,
+        fps: sceneState.scene.fps,
+        styleMode: sceneState.scene.styleMode,
+        fx: sceneState.scene.fx,
+        activeTake: sceneState.scene.activeTake,
+        takes: sceneState.scene.takes,
+        camera: sceneState.scene.camera,
+        layers: sceneState.scene.layers,
+        comments: sceneState.scene.comments,
+      };
+      if (typeof sceneState.scene.revision === 'number') {
+        payload.baseRevision = sceneState.scene.revision;
+      }
+      const res = await api(`/api/scenes/${sceneState.sceneId}`, {
         method: 'PUT',
-        body: JSON.stringify({
-          name: sceneState.scene.name,
-          width: sceneState.scene.width || 1280,
-          height: sceneState.scene.height || 720,
-          aspect: sceneState.scene.aspect || window.detectAspectKey(sceneState.scene.width, sceneState.scene.height),
-          durationMs: sceneState.scene.durationMs,
-          fps: sceneState.scene.fps,
-          styleMode: sceneState.scene.styleMode,
-          fx: sceneState.scene.fx,
-          activeTake: sceneState.scene.activeTake,
-          takes: sceneState.scene.takes,
-          camera: sceneState.scene.camera,
-          layers: sceneState.scene.layers,
-          comments: sceneState.scene.comments,
-        }),
+        body: JSON.stringify(payload),
       });
+      if (res?.scene && typeof res.scene.revision === 'number') {
+        sceneState.scene.revision = res.scene.revision;
+        sceneState.lastSavedRevision = res.scene.revision;
+      }
       setSaveStatus('saved');
       const r = await api('/api/scenes');
       sceneState.scenes = r.scenes || [];
       renderSceneList();
     } catch (e) {
-      toast('Could not save scene: ' + e.message);
+      if (String(e.message || '').includes('revision conflict')) {
+        toast('Scene ændret eksternt (konflikt) — genindlæs for at hente nyeste version.');
+      } else {
+        toast('Could not save scene: ' + e.message);
+      }
+    } finally {
+      sceneState.saveTimer = null;
     }
   }, 350);
 }
@@ -2707,19 +2736,63 @@ window.addEventListener('keydown', e => {
 // Live Hot-Reload via Server-Sent Events (/api/events)
 (function initHotReload() {
   if (typeof EventSource === 'undefined') return;
-  try {
-    const es = new EventSource('/api/events');
-    es.addEventListener('reload', async () => {
-      if (sceneState.dragging || sceneState.saveTimer) return;
-      if (sceneState.active && sceneState.sceneId) {
+  let connectedOnce = false;
+
+  async function checkAndApplyExternalReload() {
+    if (sceneState.dragging || sceneState.saveTimer) return;
+    if (sceneState.active && sceneState.sceneId) {
+      try {
+        const latest = await api(`/api/scenes/${sceneState.sceneId}`);
+        const latestRev = typeof latest?.revision === 'number' ? latest.revision : null;
+        if (latestRev !== null && latestRev === sceneState.lastSavedRevision) return;
+        if (latestRev !== null && sceneState.scene && latestRev === sceneState.scene.revision) return;
+        const prevT = sceneState.tMs;
+        const prevLayer = sceneState.selectedLayerId;
+        const prevUndo = sceneState.undoStack;
+        const prevRedo = sceneState.redoStack;
+        latest.width = Number(latest.width || 1280);
+        latest.height = Number(latest.height || 720);
+        latest.aspect = latest.aspect || window.detectAspectKey(latest.width, latest.height);
         sceneState.assetImgs.clear();
-        await selectScene(sceneState.sceneId);
+        sceneState.scene = latest;
+        sceneState.tMs = Math.min(prevT, Number(latest.durationMs || 7000));
+        sceneState.selectedLayerId = (latest.layers || []).some(l => l.id === prevLayer)
+          ? prevLayer
+          : (latest.layers?.[0]?.id || null);
+        sceneState.undoStack = prevUndo;
+        sceneState.redoStack = prevRedo;
+        syncSceneUiFromState(latest);
+        await window.preloadSceneResources(latest);
+        renderLayerStack();
+        renderMultiTrack();
+        syncLayerInspector();
+        syncCameraInspector();
+        renderSceneComments();
+        renderScenePins();
+        updateSceneHud();
         toast('Hot-reloaded from disk ↻');
-      } else if (typeof filmState !== 'undefined' && filmState.active && filmState.filmId) {
+      } catch (_) {}
+    } else if (typeof filmState !== 'undefined' && filmState.active && filmState.filmId) {
+      try {
+        const latest = await api(`/api/films/${filmState.filmId}`);
+        const latestRev = typeof latest?.revision === 'number' ? latest.revision : null;
+        if (latestRev !== null && latestRev === filmState.lastSavedRevision) return;
+        if (latestRev !== null && filmState.film && latestRev === filmState.film.revision) return;
         sceneState.assetImgs.clear();
         await window.initOrRefreshFilmStudio();
         toast('Film hot-reloaded from disk ↻');
-      }
+      } catch (_) {}
+    }
+  }
+
+  try {
+    const es = new EventSource('/api/events');
+    es.onopen = () => {
+      if (connectedOnce) checkAndApplyExternalReload();
+      connectedOnce = true;
+    };
+    es.addEventListener('reload', () => {
+      checkAndApplyExternalReload();
     });
   } catch (_) {}
 })();
