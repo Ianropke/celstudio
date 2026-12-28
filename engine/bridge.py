@@ -11,6 +11,7 @@ from typing import Any
 
 from engine.agent_tools import validate_scene_qa
 from engine.preview import render_film_mp4
+from engine.scene_store import save_scene
 from engine.studio_fabric import (
     BridgeSpanStore,
     atomic_write_json,
@@ -198,7 +199,7 @@ def ingest_bridge_span(
             "durationMs": dur_ms,
         }
 
-    atomic_write_json(sjson, scene_doc)
+    save_scene(root, sjson, scene_doc, reason="bridge_ingest", force=force, sync_take=True)
 
     target_meta = dict(manifest.get("target") or {})
     take_hist = list(target_meta.get("takeHistory") or [])

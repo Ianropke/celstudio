@@ -86,6 +86,7 @@ from engine.scene_history import (
     diff_scenes_structural,
     render_scene_visual_diff,
 )
+from engine.scene_store import SceneLockedError, save_scene as store_save_scene
 from engine.studio_fabric import (
     ALLOWED_FPS,
     ASSET_TYPES,
@@ -142,26 +143,16 @@ def _load_scene(scene_id: str) -> tuple[str, dict]:
     return p, _read_json(p)
 
 
-def _save_scene(p: str, sc: dict, reason: str = "edit") -> dict | None:
-    """Atomically record the previous scene state in SceneHistoryStore before writing `sc`."""
-    hist = SceneHistoryStore(ROOT)
-    sid = sc.get("id") or os.path.basename(os.path.dirname(p))
-    snap = None
-    if os.path.exists(p):
-        try:
-            prev = _read_json(p)
-            snap = hist.record_snapshot(sid, prev, reason=reason)
-        except Exception:
-            snap = None
-    _write_json(p, sc)
-    return snap
+def _save_scene(p: str, sc: dict, reason: str = "edit", force: bool = False) -> dict | None:
+    """Sync active take, record history snapshot, and atomically write scene.json via engine.scene_store."""
+    return store_save_scene(ROOT, p, sc, reason=reason, force=force, check_lock=False, sync_take=True)
 
 
 def _load_scene_for_edit(scene_id: str, force: bool = False) -> tuple[str, dict]:
     """Centralized Scene Lock guard (HTTP 423 semantics) for all mutating MCP scene tools."""
     p, sc = _load_scene(scene_id)
     if sc.get("locked") is True and not force:
-        raise PermissionError(
+        raise SceneLockedError(
             f"HTTP 423: Scene '{sc.get('id', scene_id)}' is locked. Unlock it before editing (or pass force=True)."
         )
     return p, sc
