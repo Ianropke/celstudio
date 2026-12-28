@@ -86,6 +86,10 @@ from engine.scene_history import (
     diff_scenes_structural,
     render_scene_visual_diff,
 )
+from engine.headless_history import (
+    list_scene_history as hh_list_scene_history,
+    rollback_scene as hh_rollback_scene,
+)
 from engine.scene_store import SceneLockedError, save_scene as store_save_scene
 from engine.studio_fabric import (
     ALLOWED_FPS,
@@ -1397,6 +1401,25 @@ def tool_render_action_contact_sheet(args: dict) -> dict:
     return _img_res(img, f"Frame-kontaktark for {cid}/{aid} ({img.size[0]}×{img.size[1]} px)")
 
 
+def tool_list_scene_history(args: dict) -> dict:
+    return _text_res(hh_list_scene_history(
+        ROOT,
+        str(args.get("scene_id") or ""),
+        limit=args.get("limit", 20),
+        include_diff_keys=bool(args.get("include_diff_keys", True)),
+    ))
+
+
+def tool_rollback_scene(args: dict) -> dict:
+    return _text_res(hh_rollback_scene(
+        ROOT,
+        str(args.get("scene_id") or ""),
+        str(args.get("history_id") or ""),
+        expected_revision=args.get("expected_revision"),
+        reason=str(args.get("reason") or ""),
+    ))
+
+
 def tool_scene_history(args: dict) -> dict:
     action = str(args.get("action") or "list").strip().lower()
     hist = SceneHistoryStore(ROOT)
@@ -2410,6 +2433,17 @@ TOOLS = [
          "voice": {"type": "string"}, "language": {"type": "string"},
          "initialPrompt": {"type": "string"}, "enableNeuralDepth": {"type": "boolean"},
          "maxClips": {"type": "integer"}, "fps": {"type": "integer", "enum": list(ALLOWED_FPS)}}}, tool_build_film_from_blueprint),
+    ("list_scene_history", "Headless scene history listing (newest first, flat dot-notation diff keys, standard ok/error envelope).",
+     {"type": "object", "required": ["scene_id"], "properties": {
+         "scene_id": {"type": "string"},
+         "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+         "include_diff_keys": {"type": "boolean"}}}, tool_list_scene_history),
+    ("rollback_scene", "Headless non-destructive scene rollback (respects lock 423 and optional expected_revision, syncs activeTake, standard ok/error envelope).",
+     {"type": "object", "required": ["scene_id", "history_id"], "properties": {
+         "scene_id": {"type": "string"},
+         "history_id": {"type": "string"},
+         "expected_revision": {"type": "integer"},
+         "reason": {"type": "string"}}}, tool_rollback_scene),
     ("scene_history", "Ikke-destruktiv scene-historik: list, rollback (reversibel m. pre_rollback-snapshot & HTTP 423-lås), multimodal visual diff (PNG + JSON) og LRU-prune.",
      {"type": "object", "required": ["action"], "properties": {
          "action": {"type": "string", "enum": ["list", "rollback", "diff", "prune"]},
