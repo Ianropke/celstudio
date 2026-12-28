@@ -26,6 +26,7 @@ from PIL import Image
 
 from engine.direction import normalize_render_profile
 from engine.hero_transform import validate_transparent_rgba
+from engine.preview import _has_videotoolbox
 from engine.studio_fabric import atomic_write_json, evict_lru_dir_cache, heavy_compute_guard
 
 BLENDER_CACHE_VERSION = "blender_bridge/1.0"
@@ -368,6 +369,11 @@ def _encode_sequence_ffmpeg(
             str(out_path),
         ]
     else:
+        enc_args = (
+            ["-c:v", "h264_videotoolbox", "-b:v", "12M", "-maxrate", "18M", "-allow_sw", "1"]
+            if _has_videotoolbox()
+            else ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18"]
+        )
         cmd = [
             "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
             "-framerate", str(fps),
@@ -375,10 +381,7 @@ def _encode_sequence_ffmpeg(
             "-i", pattern,
             "-an",
             "-vf", "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
-            "-c:v", "h264_videotoolbox",
-            "-b:v", "12M",
-            "-maxrate", "18M",
-            "-allow_sw", "1",
+            *enc_args,
             "-colorspace", "bt709",
             "-color_primaries", "bt709",
             "-color_trc", "bt709",
