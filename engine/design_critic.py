@@ -26,6 +26,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from engine.mcp_envelope import StudioToolError, err_envelope, ok_envelope
+from engine.studio_fabric import atomic_write_json as _atomic_write_json
 
 DESIGN_CRITIC_SCHEMA_VERSION = "design_critic/1.0"
 MAX_ALLOWED_ITERATIONS = 3
@@ -33,13 +34,6 @@ MAX_ALLOWED_ITERATIONS = 3
 
 def _utc_now() -> str:
     return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
-
-
-def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
 
 
 def _load_font(size: int = 14) -> ImageFont.ImageFont:
@@ -118,12 +112,19 @@ def apply_json_patch(doc: dict[str, Any], ops: list[dict[str, Any]]) -> dict[str
         leaf = tokens[-1]
         if op in ("replace", "add"):
             if isinstance(parent, list):
-                idx = int(leaf)
-                if op == "replace":
-                    parent[idx] = copy.deepcopy(op_obj.get("value"))
+                if op == "add" and leaf == "-":
+                    parent.append(copy.deepcopy(op_obj.get("value")))
                 else:
-                    parent.insert(idx, copy.deepcopy(op_obj.get("value")))
+                    idx = int(leaf)
+                    if op == "replace":
+                        if not (0 <= idx < len(parent)):
+                            raise StudioToolError("INVALID_ARGUMENTS", f"RFC 6902 replace index uden for rækkevidde: {path_str}")
+                        parent[idx] = copy.deepcopy(op_obj.get("value"))
+                    else:
+                        parent.insert(idx, copy.deepcopy(op_obj.get("value")))
             elif isinstance(parent, dict):
+                if op == "replace" and leaf not in parent:
+                    raise StudioToolError("INVALID_ARGUMENTS", f"RFC 6902 replace kræver eksisterende nøgle: {path_str}")
                 parent[leaf] = copy.deepcopy(op_obj.get("value"))
         elif op == "remove":
             if isinstance(parent, list):
@@ -182,7 +183,16 @@ def run_design_critique(
             patches.append({"op": "replace", "path": f"/overlays/{i}/color", "value": suggested})
             score -= 15.0
 
-        box = ov.get("box") or [0.1, 0.78, 0.9, 0.90]
+        box_raw = ov.get("box")
+        if box_raw is None:
+            box = [0.1, 0.78, 0.9, 0.90]
+        elif isinstance(box_raw, (list, tuple)) and len(box_raw) == 4:
+            try:
+                box = [float(v) for v in box_raw]
+            except (TypeError, ValueError) as exc:
+                raise StudioToolError("INVALID_ARGUMENTS", f"Overlay '{ov.get('id', i)}' box skal indeholde 4 tal.") from exc
+        else:
+            raise StudioToolError("INVALID_ARGUMENTS", f"Overlay '{ov.get('id', i)}' box skal have præcis 4 koordinater [x0,y0,x1,y1].")
         if box[1] < 0.06 or box[3] > 0.94 or box[0] < 0.04 or box[2] > 0.96:
             new_box = [
                 round(max(0.05, min(0.85, float(box[0]))), 3),
@@ -229,7 +239,7 @@ def run_design_critique(
                 score -= 18.0
                 break
 
-        # 4. Light match check between overlay foreground tone and plate luma
+        # 4. Light match check between overlay foreground tone and plate luma (advisory — no tautological self-grading)
         fg_luma = float(ov.get("luma_match_target") if ov.get("luma_match_target") is not None else _rel_luminance(fg_rgb) * 255.0)
         plate_luma = float(target_spec.get("plate_luma") if target_spec.get("plate_luma") is not None else _rel_luminance(bg_rgb) * 255.0)
         if ov.get("requires_light_match"):
@@ -239,13 +249,12 @@ def run_design_critique(
                     "dimension": "light_match",
                     "severity": "medium",
                     "timecode_sec": tc,
-                    "message": f"Lysmatch-delta {delta:.1f} på lag '{ov.get('id', i)}' overstiger tærskel 40.0.",
+                    "message": f"Lysmatch-delta {delta:.1f} på lag '{ov.get('id', i)}' overstiger tærskel 40.0 (anbefaling: justér visuel farve/opacity).",
+                    "advisory": True,
                 })
-                patches.append({
-                    "op": "replace",
-                    "path": f"/overlays/{i}/luma_match_target",
-                    "value": round(plate_luma, 1),
-                })
+                suggested_fg = "#EFEAE0" if plate_luma < 128.0 else "#181A20"
+                if "color" in ov:
+                    patches.append({"op": "replace", "path": f"/overlays/{i}/color", "value": suggested_fg})
                 score -= 10.0
 
     # 3. Pacing checks
@@ -284,6 +293,12 @@ def run_design_critique(
         luma = float(np.mean(0.2126 * arr[..., 0] + 0.7152 * arr[..., 1] + 0.0722 * arr[..., 2]))
         frame_metrics.append({"path": str(p), "luma_mean": round(luma, 2)})
 
+    # Deduplicate RFC 6902 patches targeting the same path in one round (keep latest merged state)
+    deduped_map: dict[str, dict[str, Any]] = {}
+    for p in patches:
+        deduped_map[str(p.get("path") or "")] = p
+    deduped_patches = list(deduped_map.values())
+
     score = round(max(0.0, min(100.0, score)), 2)
     return {
         "schema_version": DESIGN_CRITIC_SCHEMA_VERSION,
@@ -292,7 +307,7 @@ def run_design_critique(
         "score": score,
         "issue_count": len(issues),
         "issues": issues,
-        "rfc6902_patches": patches,
+        "rfc6902_patches": deduped_patches,
         "frame_metrics": frame_metrics,
     }
 

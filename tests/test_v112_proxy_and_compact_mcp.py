@@ -549,7 +549,7 @@ def test_compact_mcp_profile_and_dispatch() -> None:
         else:
             os.environ["STUDIO_MCP_PROFILE"] = old_prof
 
-    print("[PASS] 4. Compact MCP profile (5 compact tools vs >=62 full, v11.2.0, tools/call & legacy dispatch)")
+    print("[PASS] 4. Production/compact MCP profile (13 curated tools vs >=62 full, v11.2.0, tools/call & legacy dispatch)")
 
 
 if __name__ == "__main__":
