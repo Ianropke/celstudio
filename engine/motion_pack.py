@@ -104,10 +104,20 @@ def _hex_rgb(val: str, default: tuple[int, int, int] = (255, 255, 255)) -> tuple
     return default
 
 
+def _safe_json_for_script(obj: Any) -> str:
+    return (
+        json.dumps(obj, ensure_ascii=False)
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
+
+
 def compile_motion_pack_html(pack_doc: dict[str, Any]) -> str:
     """Compile a motion_pack/2.0 document into a strictly offline HTML/SVG/Canvas2D/WebGL template."""
     norm = validate_motion_pack(pack_doc)
-    pack_json = json.dumps(norm, ensure_ascii=False)
+    pack_json = _safe_json_for_script(norm)
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>

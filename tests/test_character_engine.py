@@ -145,8 +145,10 @@ def test_mcp_character_studio_crud() -> None:
         p1 = str(_make_person_photo(tp / "ref.png"))
 
         old_prof = os.environ.get("STUDIO_MCP_PROFILE")
+        old_lib = os.environ.get("STUDIO_LIBRARY_DIR")
         try:
             os.environ.pop("STUDIO_MCP_PROFILE", None)
+            os.environ["STUDIO_LIBRARY_DIR"] = lib_dir
             tools = mcp_server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})["result"]["tools"]
             assert "character_studio" in {t["name"] for t in tools}
 
@@ -184,6 +186,10 @@ def test_mcp_character_studio_crud() -> None:
                 os.environ.pop("STUDIO_MCP_PROFILE", None)
             else:
                 os.environ["STUDIO_MCP_PROFILE"] = old_prof
+            if old_lib is None:
+                os.environ.pop("STUDIO_LIBRARY_DIR", None)
+            else:
+                os.environ["STUDIO_LIBRARY_DIR"] = old_lib
     print("[PASS] test_mcp_character_studio_crud")
 
 

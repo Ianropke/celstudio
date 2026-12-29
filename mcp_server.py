@@ -70,6 +70,7 @@ from engine.gpu_compositor import benchmark_metal_vs_cpu, get_metal_info
 from engine.interpolator import ensure_action_smooth_rife
 from engine.lipsync import analyze_lipsync
 from engine.mixed_media import track_video_planar, track_video_point
+from engine.mcp_envelope import StudioToolError, safe_join_root
 from engine.motion_anchor import mcp_motion_anchor as run_mcp_motion_anchor
 from engine.character_engine import mcp_character_studio as run_mcp_character_studio
 from engine.photo_montage import mcp_photo_montage as run_mcp_photo_montage
@@ -1461,60 +1462,88 @@ def tool_cancel_render(args: dict) -> dict:
     ))
 
 
-def tool_motion_anchor(args: dict) -> dict:
-    env, preview_im = run_mcp_motion_anchor(args, root=ROOT)
+_NEW_TOOL_WRITE_PATH_KEYS = ("outPath", "outDir", "outMp4", "outPng", "historyDir")
+
+
+def _validate_path_in_allowed_roots(raw_path: str, allowed_roots: list[Path], key: str) -> str:
+    s = str(raw_path or "").strip()
+    if not s:
+        return s
+    cand = Path(s).expanduser()
+    if cand.is_absolute():
+        resolved = cand.resolve()
+        for ar in allowed_roots:
+            try:
+                if resolved.is_relative_to(ar.resolve()):
+                    return str(resolved)
+            except (OSError, ValueError):
+                continue
+        raise StudioToolError("PATH_OUTSIDE_ROOT", f"{key} escapes allowed studio roots: {raw_path}")
+    # Relative path: resolve strictly against studio ROOT via safe_join_root.
+    return str(safe_join_root(ROOT, s))
+
+
+def _validate_new_tool_args(args: dict) -> dict:
+    """Enforce path containment on all 8 new production MCP dispatchers."""
+    safe_args = dict(args or {})
+    allowed_roots: list[Path] = [Path(ROOT).resolve()]
+    env_lib = os.environ.get("STUDIO_LIBRARY_DIR") or os.environ.get("STUDIO_LIBRARY_ROOT")
+    cfg_lib = Path(env_lib).expanduser().resolve() if (env_lib and env_lib.strip()) else (Path.home() / "StudioLibrary").resolve()
+    allowed_roots.append(cfg_lib)
+
+    lib_override = safe_args.get("libraryRoot")
+    if lib_override is not None and str(lib_override).strip():
+        safe_args["libraryRoot"] = _validate_path_in_allowed_roots(str(lib_override), allowed_roots, "libraryRoot")
+
+    for k in _NEW_TOOL_WRITE_PATH_KEYS:
+        val = safe_args.get(k)
+        if val is not None and str(val).strip():
+            safe_args[k] = _validate_path_in_allowed_roots(str(val), allowed_roots, k)
+
+    return safe_args
+
+
+def _wrap_new_tool(fn, args: dict) -> dict:
+    try:
+        safe_args = _validate_new_tool_args(args)
+    except StudioToolError as exc:
+        return _text_res(exc.to_envelope())
+    env, preview_im = fn(safe_args, root=ROOT)
     if preview_im is not None:
         return _img_res(preview_im, json.dumps(env, ensure_ascii=False, indent=2))
     return _text_res(env)
+
+
+def tool_motion_anchor(args: dict) -> dict:
+    return _wrap_new_tool(run_mcp_motion_anchor, args)
 
 
 def tool_character_studio(args: dict) -> dict:
-    env, preview_im = run_mcp_character_studio(args, root=ROOT)
-    if preview_im is not None:
-        return _img_res(preview_im, json.dumps(env, ensure_ascii=False, indent=2))
-    return _text_res(env)
+    return _wrap_new_tool(run_mcp_character_studio, args)
 
 
 def tool_photo_montage(args: dict) -> dict:
-    env, preview_im = run_mcp_photo_montage(args, root=ROOT)
-    if preview_im is not None:
-        return _img_res(preview_im, json.dumps(env, ensure_ascii=False, indent=2))
-    return _text_res(env)
+    return _wrap_new_tool(run_mcp_photo_montage, args)
 
 
 def tool_motion_pack(args: dict) -> dict:
-    env, preview_im = run_mcp_motion_pack(args, root=ROOT)
-    if preview_im is not None:
-        return _img_res(preview_im, json.dumps(env, ensure_ascii=False, indent=2))
-    return _text_res(env)
+    return _wrap_new_tool(run_mcp_motion_pack, args)
 
 
 def tool_hero_3d_asset(args: dict) -> dict:
-    env, preview_im = run_mcp_hero_3d_asset(args, root=ROOT)
-    if preview_im is not None:
-        return _img_res(preview_im, json.dumps(env, ensure_ascii=False, indent=2))
-    return _text_res(env)
+    return _wrap_new_tool(run_mcp_hero_3d_asset, args)
 
 
 def tool_flow_bridge(args: dict) -> dict:
-    env, strip_im = run_mcp_flow_bridge(args, root=ROOT)
-    if strip_im is not None:
-        return _img_res(strip_im, json.dumps(env, ensure_ascii=False, indent=2))
-    return _text_res(env)
+    return _wrap_new_tool(run_mcp_flow_bridge, args)
 
 
 def tool_design_critic(args: dict) -> dict:
-    env, diff_im = run_mcp_design_critic(args, root=ROOT)
-    if diff_im is not None:
-        return _img_res(diff_im, json.dumps(env, ensure_ascii=False, indent=2))
-    return _text_res(env)
+    return _wrap_new_tool(run_mcp_design_critic, args)
 
 
 def tool_style_pack(args: dict) -> dict:
-    env, sheet_im = run_mcp_style_pack(args, root=ROOT)
-    if sheet_im is not None:
-        return _img_res(sheet_im, json.dumps(env, ensure_ascii=False, indent=2))
-    return _text_res(env)
+    return _wrap_new_tool(run_mcp_style_pack, args)
 
 
 def tool_audit_film_seams(args: dict) -> dict:

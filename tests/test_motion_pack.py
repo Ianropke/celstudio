@@ -95,8 +95,10 @@ def test_mcp_motion_pack_crud() -> None:
     with tempfile.TemporaryDirectory() as td:
         lib = str(Path(td) / "lib")
         old_prof = os.environ.get("STUDIO_MCP_PROFILE")
+        old_lib = os.environ.get("STUDIO_LIBRARY_DIR")
         try:
             os.environ.pop("STUDIO_MCP_PROFILE", None)
+            os.environ["STUDIO_LIBRARY_DIR"] = lib
             tools = mcp_server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})["result"]["tools"]
             assert "motion_pack" in {t["name"] for t in tools}
 
@@ -116,6 +118,10 @@ def test_mcp_motion_pack_crud() -> None:
                 os.environ.pop("STUDIO_MCP_PROFILE", None)
             else:
                 os.environ["STUDIO_MCP_PROFILE"] = old_prof
+            if old_lib is None:
+                os.environ.pop("STUDIO_LIBRARY_DIR", None)
+            else:
+                os.environ["STUDIO_LIBRARY_DIR"] = old_lib
     print("[PASS] test_mcp_motion_pack_crud")
 
 

@@ -444,10 +444,11 @@ def run_bounded_autofix_loop(
     return result, diff_png
 
 
-def mcp_design_critic(args: dict[str, Any], *, root: Path | None = None) -> tuple[dict[str, Any], Image.Image | None]:
+def mcp_design_critic(args: dict[str, Any], *, root: str | Path | None = None) -> tuple[dict[str, Any], Image.Image | None]:
     """Unified MCP dispatcher for `design_critic`."""
     action = str(args.get("action") or "critique").strip().lower()
     try:
+        base_root = Path(root) if root else Path.cwd()
         spec = args.get("targetSpec") or {}
         if action == "critique":
             res = run_design_critique(
@@ -458,7 +459,7 @@ def mcp_design_critic(args: dict[str, Any], *, root: Path | None = None) -> tupl
             return ok_envelope({"action": "critique", "report": res}), None
 
         if action == "autofix":
-            hist_dir = args.get("historyDir") or (str((root or Path.cwd()) / ".cache" / "design_critic"))
+            hist_dir = args.get("historyDir") or str(base_root / ".cache" / "design_critic")
             res, diff_im = run_bounded_autofix_loop(
                 spec,
                 max_iterations=int(args.get("maxIterations", MAX_ALLOWED_ITERATIONS)),
@@ -468,7 +469,7 @@ def mcp_design_critic(args: dict[str, Any], *, root: Path | None = None) -> tupl
             return ok_envelope({"action": "autofix", "result": res}), diff_im
 
         if action == "rollback":
-            hist_dir = Path(args.get("historyDir") or (root or Path.cwd()) / ".cache" / "design_critic").resolve()
+            hist_dir = Path(args.get("historyDir") or base_root / ".cache" / "design_critic").resolve()
             rnd = int(args.get("round", 0))
             snap = hist_dir / f"round_{rnd}.json"
             if not snap.is_file():

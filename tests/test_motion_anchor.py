@@ -162,8 +162,10 @@ def test_mcp_motion_anchor_roundtrip_default_profile() -> None:
         lib_dir = tp / "lib"
         vp = _make_moving_square_video(tp / "clip_mcp.mp4")
         old_prof = os.environ.get("STUDIO_MCP_PROFILE")
+        old_lib = os.environ.get("STUDIO_LIBRARY_DIR")
         try:
             os.environ.pop("STUDIO_MCP_PROFILE", None)
+            os.environ["STUDIO_LIBRARY_DIR"] = str(lib_dir)
             listed = mcp_server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})["result"]["tools"]
             assert "motion_anchor" in {t["name"] for t in listed}
 
@@ -219,6 +221,10 @@ def test_mcp_motion_anchor_roundtrip_default_profile() -> None:
                 os.environ.pop("STUDIO_MCP_PROFILE", None)
             else:
                 os.environ["STUDIO_MCP_PROFILE"] = old_prof
+            if old_lib is None:
+                os.environ.pop("STUDIO_LIBRARY_DIR", None)
+            else:
+                os.environ["STUDIO_LIBRARY_DIR"] = old_lib
 
 
 if __name__ == "__main__":

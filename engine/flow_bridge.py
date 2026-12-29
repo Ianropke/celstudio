@@ -472,11 +472,12 @@ def verify_flow_bridge_seam(
     return metrics, strip_im
 
 
-def mcp_flow_bridge(args: dict[str, Any], *, root: Path | None = None) -> tuple[dict[str, Any], Image.Image | None]:
+def mcp_flow_bridge(args: dict[str, Any], *, root: str | Path | None = None) -> tuple[dict[str, Any], Image.Image | None]:
     """Unified MCP dispatcher for `flow_bridge`."""
     action = str(args.get("action") or "prepare").strip().lower()
     try:
-        out_dir = Path(args.get("outDir") or (root or Path.cwd()) / ".cache" / "flow_bridge").resolve()
+        base_root = Path(root) if root else Path.cwd()
+        out_dir = Path(args.get("outDir") or base_root / ".cache" / "flow_bridge").resolve()
         if action == "prepare":
             manifest = prepare_flow_bridge(
                 args["incomingVideo"],

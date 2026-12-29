@@ -206,7 +206,7 @@ _ASSET_ALIASES: dict[str, str] = {
 }
 
 _PATH_FIELDS_BY_TYPE: dict[str, tuple[str, ...]] = {
-    "character": ("identityRefs", "wardrobeRefs", "poseBank"),
+    "character": ("identityRefs", "wardrobeRefs", "poseBank", "characterRig"),
     "prop": ("refImages", "cutoutPath"),
     "location": ("refImages",),
     "style_preset": ("paperTexture", "lutPath"),
@@ -304,7 +304,7 @@ def to_library_relative_path(raw_path: str | Path, library_root: Path) -> str:
 
 
 def from_library_relative_path(raw_path: str, library_root: Path) -> str:
-    """Resolve a library-relative path to an absolute path at runtime."""
+    """Resolve a library-relative path to an absolute path at runtime (containment enforced for relative paths)."""
     if not raw_path:
         return ""
     s = str(raw_path).strip()
@@ -314,7 +314,11 @@ def from_library_relative_path(raw_path: str, library_root: Path) -> str:
     p = Path(s)
     if p.is_absolute():
         return str(p)
-    return str((Path(library_root).resolve() / p).resolve())
+    lib_abs = Path(library_root).resolve()
+    cand = (lib_abs / p).resolve()
+    if not cand.is_relative_to(lib_abs):
+        raise ValueError(f"Library-relative path escapes library root: {raw_path}")
+    return str(cand)
 
 
 def _walk_and_transform_paths(
@@ -399,7 +403,7 @@ def resolve_library_uri(uri: str, library_root: str | Path | None = None) -> Pat
     if parts[0] == "media" and len(parts) >= 2:
         rel = Path(*parts[1:])
         target = (lib_root / "media" / rel).resolve()
-        if str(target).startswith(str(lib_root.resolve()) + os.sep):
+        if target.is_relative_to(lib_root.resolve()):
             return target
         return None
 
@@ -407,7 +411,7 @@ def resolve_library_uri(uri: str, library_root: str | Path | None = None) -> Pat
         tpl_id = slugify_id(parts[1])
         tpl_dir = (lib_root / "overlay_templates" / tpl_id).resolve()
         manifest_p = tpl_dir / "template.json"
-        if not str(tpl_dir).startswith(str(lib_root.resolve()) + os.sep) or not manifest_p.exists():
+        if not tpl_dir.is_relative_to(lib_root.resolve()) or not manifest_p.exists():
             return None
         try:
             doc = json.loads(manifest_p.read_text(encoding="utf-8"))
@@ -418,12 +422,12 @@ def resolve_library_uri(uri: str, library_root: str | Path | None = None) -> Pat
             if not entry_rel:
                 return manifest_p
             target = (tpl_dir / entry_rel).resolve()
-            if str(target).startswith(str(tpl_dir) + os.sep):
+            if target.is_relative_to(tpl_dir):
                 return target
             return None
         sub_rel = Path(*parts[2:])
         target = (tpl_dir / sub_rel).resolve()
-        if str(target).startswith(str(tpl_dir) + os.sep):
+        if target.is_relative_to(tpl_dir):
             return target
         return None
 
@@ -431,13 +435,13 @@ def resolve_library_uri(uri: str, library_root: str | Path | None = None) -> Pat
         anchor_id = slugify_id(parts[1])
         anchor_dir = (lib_root / "motion_anchors" / anchor_id).resolve()
         manifest_p = anchor_dir / "anchor.json"
-        if not str(anchor_dir).startswith(str(lib_root.resolve()) + os.sep) or not manifest_p.exists():
+        if not anchor_dir.is_relative_to(lib_root.resolve()) or not manifest_p.exists():
             return None
         if len(parts) == 2:
             return manifest_p
         sub_rel = Path(*parts[2:])
         target = (anchor_dir / sub_rel).resolve()
-        if str(target).startswith(str(anchor_dir) + os.sep):
+        if target.is_relative_to(anchor_dir):
             return target
         return None
 
@@ -445,13 +449,13 @@ def resolve_library_uri(uri: str, library_root: str | Path | None = None) -> Pat
         pack_id = slugify_id(parts[1])
         pack_dir = (lib_root / "motion_packs" / pack_id).resolve()
         manifest_p = pack_dir / "pack.json"
-        if not str(pack_dir).startswith(str(lib_root.resolve()) + os.sep) or not manifest_p.exists():
+        if not pack_dir.is_relative_to(lib_root.resolve()) or not manifest_p.exists():
             return None
         if len(parts) == 2:
             return manifest_p
         sub_rel = Path(*parts[2:])
         target = (pack_dir / sub_rel).resolve()
-        if str(target).startswith(str(pack_dir) + os.sep):
+        if target.is_relative_to(pack_dir):
             return target
         return None
 
@@ -480,6 +484,38 @@ def resolve_library_uri(uri: str, library_root: str | Path | None = None) -> Pat
     if isinstance(cur, list) and cur and isinstance(cur[0], str):
         return Path(from_library_relative_path(cur[0], lib_root))
     return None
+
+
+_CHARACTER_RIG_PATH_KEYS = (
+    "poseBank",
+    "identityRefs",
+    "wardrobeRefs",
+    "refImages",
+    "cutoutPath",
+    "previewSheetPath",
+    "primaryMaskPath",
+    "matteDir",
+    "depthDir",
+)
+
+
+def _transform_field_paths(
+    fld: str,
+    val: Any,
+    library_root: Path,
+    *,
+    to_relative: bool,
+    copy_dir: Path | None = None,
+) -> Any:
+    if fld == "characterRig" and isinstance(val, dict):
+        out = dict(val)
+        for rk in _CHARACTER_RIG_PATH_KEYS:
+            if rk in out and out[rk] is not None:
+                out[rk] = _walk_and_transform_paths(
+                    out[rk], library_root, to_relative=to_relative, copy_dir=copy_dir
+                )
+        return out
+    return _walk_and_transform_paths(val, library_root, to_relative=to_relative, copy_dir=copy_dir)
 
 
 def _normalize_asset_payload(
@@ -574,8 +610,8 @@ def _normalize_asset_payload(
 
     for fld in _PATH_FIELDS_BY_TYPE.get(norm_type, ()):
         if fld in base and base[fld] is not None:
-            base[fld] = _walk_and_transform_paths(
-                base[fld], library_root, to_relative=True, copy_dir=copy_dir
+            base[fld] = _transform_field_paths(
+                fld, base[fld], library_root, to_relative=True, copy_dir=copy_dir
             )
 
     return base
@@ -653,8 +689,8 @@ class StudioLibrary:
             norm = normalize_asset_type(asset_type)
             for fld in _PATH_FIELDS_BY_TYPE.get(norm, ()):
                 if fld in doc and doc[fld] is not None:
-                    doc[fld] = _walk_and_transform_paths(
-                        doc[fld], self.root, to_relative=False
+                    doc[fld] = _transform_field_paths(
+                        fld, doc[fld], self.root, to_relative=False
                     )
         return doc
 
@@ -683,8 +719,8 @@ class StudioLibrary:
                 if resolve_paths:
                     for fld in _PATH_FIELDS_BY_TYPE.get(t, ()):
                         if fld in doc and doc[fld] is not None:
-                            doc[fld] = _walk_and_transform_paths(
-                                doc[fld], self.root, to_relative=False
+                            doc[fld] = _transform_field_paths(
+                                fld, doc[fld], self.root, to_relative=False
                             )
                 out.append(doc)
         return out
@@ -1187,9 +1223,16 @@ class MotionAnchorStore:
         if not raw or raw.startswith("studio://"):
             return from_library_relative_path(raw, self.root)
         p = Path(raw)
+        adir_abs = adir.resolve()
+        lib_abs = self.root.resolve()
         if p.is_absolute():
-            return str(p)
-        cand = (adir / p).resolve()
+            p_abs = p.resolve()
+            if p_abs.is_relative_to(adir_abs) or p_abs.is_relative_to(lib_abs):
+                return str(p_abs)
+            raise ValueError(f"MotionAnchor path escapes anchor/library root: {raw}")
+        cand = (adir_abs / p).resolve()
+        if not cand.is_relative_to(adir_abs) and not cand.is_relative_to(lib_abs):
+            raise ValueError(f"MotionAnchor path escapes anchor/library root: {raw}")
         if cand.exists():
             return str(cand)
         return from_library_relative_path(raw, self.root)
