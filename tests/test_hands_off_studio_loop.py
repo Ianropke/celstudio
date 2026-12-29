@@ -206,7 +206,7 @@ def test_mcp_dispatch_and_vfx_docs_mirrored() -> None:
     assert inv_doc.is_file() and inv_doc.stat().st_size > 200
     assert skill_doc.is_file() and skill_doc.stat().st_size > 200
 
-    # MCP compact profile exposes exactly 6 tools (incl. motion_anchor) while dispatching new tools
+    # MCP production/compact profile exposes 13 curated tools while dispatching all tools
     old_prof = os.environ.get("STUDIO_MCP_PROFILE")
     try:
         os.environ["STUDIO_MCP_PROFILE"] = "compact"

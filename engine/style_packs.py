@@ -119,8 +119,9 @@ def render_style_pack_contact_sheet(
         plate = plate_image
     elif plate_image:
         p = Path(plate_image)
-        if p.is_file():
-            plate = Image.open(p)
+        if not p.is_file():
+            raise StudioToolError("TARGET_NOT_FOUND", f"platePath findes ikke: {p}")
+        plate = Image.open(p)
 
     phases = ("intro", "hold", "exit")
     cell_w, cell_h = 300, 380
@@ -166,8 +167,9 @@ def render_lookbook_ab(
         plate = plate_image
     elif plate_image:
         p = Path(plate_image)
-        if p.is_file():
-            plate = Image.open(p)
+        if not p.is_file():
+            raise StudioToolError("TARGET_NOT_FOUND", f"platePath findes ikke: {p}")
+        plate = Image.open(p)
 
     cell_w, cell_h = 340, 420
     pad = 14
@@ -225,14 +227,23 @@ def mcp_style_pack(args: dict[str, Any], *, root: Path | None = None) -> tuple[d
             )
             return ok_envelope({"action": "lookbook_ab", **meta}), im
         if action == "apply":
-            pack = get_style_pack(str(args.get("packId") or "wedding_editorial"))
-            return ok_envelope({"action": "apply", "pack": pack, "appliedDefaults": {
-                "look_lut": pack["grade"]["lut"],
-                "film_grain": pack["grade"]["filmGrain"],
-                "target_lufs": pack["grade"]["targetLufs"],
-                "overlay_template": pack["overlayTemplate"],
-                "motion_pack_preset": pack["motionPackPreset"],
-            }}), None
+            import copy as _copy
+
+            pack = validate_style_pack(get_style_pack(str(args.get("packId") or "wedding_editorial")))
+            defaults = {
+                "look_lut": (pack.get("grade") or {}).get("lut"),
+                "film_grain": (pack.get("grade") or {}).get("filmGrain"),
+                "target_lufs": (pack.get("grade") or {}).get("targetLufs"),
+                "overlay_template": pack.get("overlayTemplate"),
+                "motion_pack_preset": pack.get("motionPackPreset"),
+                "optical_title_defaults": pack.get("opticalTitleDefaults"),
+            }
+            payload: dict[str, Any] = {"action": "apply", "pack": pack, "appliedDefaults": defaults}
+            if isinstance(args.get("targetSpec"), dict):
+                patched = _copy.deepcopy(args["targetSpec"])
+                patched.update({k: v for k, v in defaults.items() if v is not None})
+                payload["appliedSpec"] = patched
+            return ok_envelope(payload), None
         return err_envelope("INVALID_ARGUMENTS", f"Ukendt style_pack action: {action}"), None
     except StudioToolError as exc:
         return exc.to_envelope(), None

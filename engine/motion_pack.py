@@ -422,6 +422,7 @@ def render_motion_pack_sequence(
         anchor_doc = astore.load(motion_anchor, resolve_paths=False)
 
     backend = "software_compositor"
+    fallback_reason: str | None = None
     frames_out: dict[int, Image.Image] = {}
     out_paths: list[str] = []
 
@@ -449,8 +450,13 @@ def render_motion_pack_sequence(
                         frames_out[idx] = im.convert("RGBA").copy()
                 if res.get("nonEmptyFrames", 0) > 0:
                     backend = "chrome_cdp"
-        except Exception:
+                else:
+                    fallback_reason = "chrome_returned_empty_frames"
+        except Exception as exc:
             frames_out.clear()
+            fallback_reason = f"chrome_error: {type(exc).__name__}: {exc}"
+    elif prefer_chrome:
+        fallback_reason = "anchor_bound_software_mode" if anchor_doc is not None else "chrome_not_available"
 
     if backend != "chrome_cdp":
         for idx in wanted:
@@ -471,6 +477,7 @@ def render_motion_pack_sequence(
         "schemaVersion": MOTION_PACK_SCHEMA_VERSION,
         "packId": pack_doc["id"],
         "backend": backend,
+        "fallbackReason": fallback_reason,
         "width": w,
         "height": h,
         "fps": fps_i,
@@ -578,6 +585,7 @@ def mcp_motion_pack(args: dict[str, Any], root: str | Path | None = None) -> tup
                     library_root=lib_root,
                 )
                 return ok_envelope(meta), sheet
+            eff_chrome = bool(args.get("preferChrome", True))
             res = render_motion_pack_sequence(
                 target,
                 width=int(args.get("width", 1080)),
@@ -587,7 +595,7 @@ def mcp_motion_pack(args: dict[str, Any], root: str | Path | None = None) -> tup
                 beat_map=args.get("beatMap"),
                 audio_envelopes=args.get("audioEnvelopes"),
                 motion_anchor=args.get("motionAnchor"),
-                prefer_chrome=bool(args.get("preferChrome", True)),
+                prefer_chrome=eff_chrome,
                 out_dir=args.get("outDir"),
                 library_root=lib_root,
             )
@@ -598,7 +606,7 @@ def mcp_motion_pack(args: dict[str, Any], root: str | Path | None = None) -> tup
                 beat_map=args.get("beatMap"),
                 audio_envelopes=args.get("audioEnvelopes"),
                 motion_anchor=args.get("motionAnchor"),
-                prefer_chrome=False,
+                prefer_chrome=eff_chrome,
                 library_root=lib_root,
             )
             return ok_envelope({k: v for k, v in res.items() if k != "frames"}), sheet
