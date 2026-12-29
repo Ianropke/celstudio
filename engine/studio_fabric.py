@@ -28,6 +28,15 @@ BRIDGE_SCHEMA_VERSION = "bridge_span/1.0"
 OVERLAY_TEMPLATE_SCHEMA_VERSION = "overlay_template/1.0"
 MOTION_ANCHOR_SCHEMA_VERSION = "motion_anchor/1.0"
 CHARACTER_RIG_SCHEMA_VERSION = "character_rig/1.0"
+MOTION_PACK_SCHEMA_VERSION = "motion_pack/2.0"
+MOTION_PACK_LAYER_TYPES: tuple[str, ...] = (
+    "kinetic_type",
+    "svg_path",
+    "particles",
+    "mask",
+    "shader_glsl",
+    "web_template",
+)
 CHARACTER_STYLES: tuple[str, ...] = (
     "editorial_ink",
     "cel_pop",
@@ -301,6 +310,20 @@ def resolve_library_uri(uri: str, library_root: str | Path | None = None) -> Pat
         sub_rel = Path(*parts[2:])
         target = (anchor_dir / sub_rel).resolve()
         if str(target).startswith(str(anchor_dir) + os.sep):
+            return target
+        return None
+
+    if parts[0] in ("motion_pack", "motion_packs", "pack") and len(parts) >= 2:
+        pack_id = slugify_id(parts[1])
+        pack_dir = (lib_root / "motion_packs" / pack_id).resolve()
+        manifest_p = pack_dir / "pack.json"
+        if not str(pack_dir).startswith(str(lib_root.resolve()) + os.sep) or not manifest_p.exists():
+            return None
+        if len(parts) == 2:
+            return manifest_p
+        sub_rel = Path(*parts[2:])
+        target = (pack_dir / sub_rel).resolve()
+        if str(target).startswith(str(pack_dir) + os.sep):
             return target
         return None
 
@@ -1163,6 +1186,115 @@ def validate_character_rig(doc: dict[str, Any]) -> dict[str, Any]:
         "segmentationBackend": str(doc.get("segmentationBackend") or "unknown"),
         "updatedAt": str(doc.get("updatedAt") or utc_now_iso()),
     }
+
+
+def _norm_pack_id(raw_id: str) -> str:
+    s = str(raw_id or "").strip()
+    for pfx in ("studio://motion_pack/", "studio://motion_packs/", "studio://pack/"):
+        if s.startswith(pfx):
+            s = s[len(pfx) :]
+            break
+    return slugify_id(s.split("/", 1)[0])
+
+
+def validate_motion_pack(doc: dict[str, Any]) -> dict[str, Any]:
+    """Validate and normalize a versioned motion_pack/2.0 multi-layer composition."""
+    if not isinstance(doc, dict):
+        raise ValueError("motion_pack must be a dict.")
+    pid = _norm_pack_id(doc.get("id") or doc.get("name") or "")
+    raw_layers = doc.get("layers")
+    if not isinstance(raw_layers, list) or not raw_layers:
+        raise ValueError("motion_pack requires a non-empty 'layers' list.")
+    layers: list[dict[str, Any]] = []
+    for i, lay in enumerate(raw_layers):
+        if not isinstance(lay, dict):
+            raise ValueError(f"motion_pack layer[{i}] must be a dict.")
+        ltype = str(lay.get("type") or "").strip().lower()
+        if ltype not in MOTION_PACK_LAYER_TYPES:
+            raise ValueError(
+                f"Unsupported motion_pack layer type '{ltype}'. Allowed: {', '.join(MOTION_PACK_LAYER_TYPES)}"
+            )
+        lid = slugify_id(lay.get("id") or f"{ltype}_{i + 1}")
+        in_ms = max(0.0, float(lay.get("inMs", 0.0) or 0.0))
+        out_raw = lay.get("outMs")
+        out_ms = float(out_raw) if out_raw is not None else None
+        if out_ms is not None and out_ms <= in_ms:
+            raise ValueError(f"motion_pack layer '{lid}' outMs must be > inMs.")
+        bindings = dict(lay.get("bindings") or {})
+        layers.append({
+            "id": lid,
+            "type": ltype,
+            "inMs": round(in_ms, 2),
+            "outMs": round(out_ms, 2) if out_ms is not None else None,
+            "opacity": max(0.0, min(1.0, float(lay.get("opacity", 1.0) if lay.get("opacity") is not None else 1.0))),
+            "props": dict(lay.get("props") or {}),
+            "bindings": bindings,
+        })
+    return {
+        "schemaVersion": MOTION_PACK_SCHEMA_VERSION,
+        "id": pid,
+        "uri": f"studio://motion_pack/{pid}",
+        "name": str(doc.get("name") or pid).strip(),
+        "description": str(doc.get("description") or "").strip(),
+        "aspect": str(doc.get("aspect") or "9:16"),
+        "defaultDurationMs": max(100.0, float(doc.get("defaultDurationMs", 2500.0) or 2500.0)),
+        "layers": layers,
+        "tags": [str(t) for t in (doc.get("tags") or [])],
+        "updatedAt": str(doc.get("updatedAt") or utc_now_iso()),
+    }
+
+
+class MotionPackStore:
+    """File-first StudioLibrary store for versioned motion_pack/2.0 packages."""
+
+    def __init__(self, library_root: str | Path | None = None) -> None:
+        self.library = StudioLibrary(library_root)
+        self.packs_dir = self.library.root / "motion_packs"
+
+    def pack_dir(self, pack_id: str) -> Path:
+        return self.packs_dir / _norm_pack_id(pack_id)
+
+    def save(self, doc: dict[str, Any]) -> dict[str, Any]:
+        norm = validate_motion_pack(doc)
+        norm["updatedAt"] = utc_now_iso()
+        pdir = self.pack_dir(norm["id"])
+        pdir.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(pdir / "pack.json", norm)
+        self.library._touch_manifest()
+        return norm
+
+    def load(self, pack_id: str) -> dict[str, Any]:
+        pdir = self.pack_dir(pack_id)
+        mp = pdir / "pack.json"
+        if not mp.is_file():
+            raise FileNotFoundError(f"MotionPack '{pack_id}' not found at {mp}")
+        return validate_motion_pack(json.loads(mp.read_text(encoding="utf-8")))
+
+    def list_packs(self, query: str | None = None) -> list[dict[str, Any]]:
+        if not self.packs_dir.is_dir():
+            return []
+        q = (query or "").strip().lower()
+        out: list[dict[str, Any]] = []
+        for sub in sorted(self.packs_dir.iterdir()):
+            mp = sub / "pack.json"
+            if not sub.is_dir() or not mp.is_file():
+                continue
+            try:
+                doc = validate_motion_pack(json.loads(mp.read_text(encoding="utf-8")))
+            except Exception:
+                continue
+            if q and q not in json.dumps(doc, ensure_ascii=False).lower():
+                continue
+            out.append(doc)
+        return out
+
+    def delete(self, pack_id: str) -> bool:
+        pdir = self.pack_dir(pack_id)
+        if not pdir.exists():
+            return False
+        shutil.rmtree(pdir)
+        self.library._touch_manifest()
+        return True
 
 
 # ---------- 8 GB Apple Silicon Resource Hygiene ----------

@@ -196,6 +196,74 @@ def _eval_overlay_beat_context(beat_map: dict[str, Any], t_sec: float, hit_windo
     }
 
 
+def eval_audio_envelopes(
+    beat_map: dict[str, Any] | None,
+    t_sec: float,
+    *,
+    envelopes: dict[str, Any] | None = None,
+    attack_ms: float = 35.0,
+    release_ms: float = 180.0,
+) -> dict[str, float]:
+    """Evaluate continuous [0, 1] audio envelopes (bass, snare, high, vocal) at `t_sec`."""
+    t = max(0.0, float(t_sec))
+    out: dict[str, float] = {"bass": 0.0, "snare": 0.0, "high": 0.0, "vocal": 0.0}
+
+    # Explicit curve dict takes priority (format: {"bass": [{"t": 0.0, "v": 0.5}, ...], ...})
+    if isinstance(envelopes, dict):
+        for ch in ("bass", "snare", "high", "vocal"):
+            curve = envelopes.get(ch)
+            if isinstance(curve, list) and curve:
+                pts = sorted(
+                    (float(p.get("t", p.get("time_sec", 0.0))), float(p.get("v", p.get("value", 0.0))))
+                    for p in curve
+                    if isinstance(p, dict)
+                )
+                if pts:
+                    if t <= pts[0][0]:
+                        out[ch] = max(0.0, min(1.0, pts[0][1]))
+                    elif t >= pts[-1][0]:
+                        out[ch] = max(0.0, min(1.0, pts[-1][1]))
+                    else:
+                        for (t0, v0), (t1, v1) in zip(pts, pts[1:]):
+                            if t0 <= t <= t1:
+                                u = (t - t0) / max(1e-5, t1 - t0)
+                                out[ch] = max(0.0, min(1.0, v0 + (v1 - v0) * u))
+                                break
+        if any(v > 0.0 for v in out.values()):
+            return {k: round(v, 4) for k, v in out.items()}
+
+    if not beat_map:
+        return out
+
+    atk = max(0.005, float(attack_ms) / 1000.0)
+    rel = max(0.02, float(release_ms) / 1000.0)
+
+    def _hit_env(events: list[Any]) -> float:
+        best = 0.0
+        for ev in events or []:
+            dt = t - float(ev)
+            if -atk <= dt <= rel * 4.0:
+                val = (1.0 + dt / atk) if dt < 0.0 else pow(2.718281828, -dt / rel)
+                if val > best:
+                    best = val
+        return max(0.0, min(1.0, best))
+
+    b_ctx = _eval_overlay_beat_context(beat_map, t)
+    bands = b_ctx.get("bands") or {}
+    kick_env = _hit_env(beat_map.get("kick_hits_sec") or beat_map.get("beats_sec") or [])
+    snare_env = _hit_env(beat_map.get("snare_hits_sec") or [])
+    bass = max(float(bands.get("low", 0.0)), kick_env * 0.95)
+    snare = max(float(bands.get("mid", 0.0)) * 0.65, snare_env)
+    high = max(float(bands.get("high", 0.0)), b_ctx.get("energy", 0.0) * 0.5)
+    vocal = max(float(bands.get("mid", 0.0)) * 0.9, float(b_ctx.get("energy", 0.0)) * 0.6)
+    return {
+        "bass": round(max(0.0, min(1.0, bass)), 4),
+        "snare": round(max(0.0, min(1.0, snare)), 4),
+        "high": round(max(0.0, min(1.0, high)), 4),
+        "vocal": round(max(0.0, min(1.0, vocal)), 4),
+    }
+
+
 def discover_offline_fonts(library_root: str | Path | None = None) -> list[dict[str, str]]:
     """Discover local .ttf/.otf/.woff2 fonts in ~/StudioLibrary/fonts/ for offline @font-face injection."""
     roots: list[Path] = []
@@ -903,6 +971,8 @@ def render_web_overlay_sequence(
     beat_map: dict[str, Any] | None = None,
     timeline_offset_ms: float = 0.0,
     render_scale: int = 2,
+    audio_envelopes: dict[str, Any] | None = None,
+    motion_anchor: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Render deterministic RGBA PNG frames for a web overlay with content-addressed caching."""
     html_path = resolve_overlay_template(template_ref, base_dirs=base_dirs, library_root=library_root)
@@ -974,6 +1044,14 @@ def render_web_overlay_sequence(
                     }
                     if beat_map is not None:
                         ctx["beat"] = _eval_overlay_beat_context(beat_map, (float(timeline_offset_ms) + t_ms) / 1000.0)
+                    if beat_map is not None or audio_envelopes is not None:
+                        ctx["audioEnvelopes"] = eval_audio_envelopes(
+                            beat_map,
+                            (float(timeline_offset_ms) + t_ms) / 1000.0,
+                            envelopes=audio_envelopes,
+                        )
+                    if motion_anchor is not None:
+                        ctx["motionAnchor"] = dict(motion_anchor)
                     png_bytes = sess.render_frame_png(ctx)
                     with Image.open(io.BytesIO(png_bytes)) as raw_im:
                         im = raw_im.convert("RGBA")
