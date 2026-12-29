@@ -40,6 +40,11 @@ SUPPORTED_TEMPLATES = {
     "splat_camera_pass": "splat_camera_pass.py",
     "pbr_vfx_scene": "pbr_vfx_scene.py",
     "photo_montage_3d": "photo_montage_3d.py",
+    "hero_3d_typography_lit": "hero_3d_typography_lit.py",
+    "audio_reactive_sculpture": "audio_reactive_sculpture.py",
+    "transition_3d_prism": "transition_3d_prism.py",
+    "glass_refraction_card": "glass_refraction_card.py",
+    "floating_emblem_badge": "floating_emblem_badge.py",
 }
 
 
