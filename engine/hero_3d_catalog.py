@@ -255,6 +255,7 @@ def render_hero_3d_asset(
     is_fallback = True
     sample_imgs: dict[int, Image.Image] = {}
     out_paths: list[str] = []
+    out_video_path: str | None = None
 
     if use_blender and blender_bin:
         res = render_blender_clip(
@@ -268,34 +269,58 @@ def render_hero_3d_asset(
             beat_map=beat_map,
             max_batch_frames=batch_sz,
             render_profile=profile,
+            render_engine=spec["recommendedEngine"],
             out_path=str(out_path) if out_path else None,
             encode_video=bool(out_path),
             keep_rgba_frames=True,
         )
         backend_used = f"blender_{spec['recommendedEngine'].lower()}"
         is_fallback = False
-        f_paths = [Path(p) for p in (res.get("framePaths") or [])]
+        f_dir = Path(res["framesDir"]) if res.get("framesDir") else None
+        f_paths = sorted(f_dir.glob("frame_*.png")) if (f_dir and f_dir.is_dir()) else [Path(p) for p in (res.get("framePaths") or [])]
         for idx in sample_idx:
             if f_paths:
                 with Image.open(f_paths[min(idx, len(f_paths) - 1)]) as im:
                     sample_imgs[idx] = im.convert("RGBA").copy()
         out_paths = [str(p) for p in f_paths]
+        out_video_path = res.get("videoPath") or (str(out_path) if out_path and Path(out_path).is_file() else None)
     elif not allow_fallback:
         raise StudioToolError("INVALID_ARGUMENTS", "Blender 5.3+ er ikke valgt/tilgængelig og allow_fallback=False.")
     else:
+        import subprocess
+        import tempfile
+
         save_dir = Path(out_dir).expanduser().resolve() if out_dir else None
         if save_dir:
             save_dir.mkdir(parents=True, exist_ok=True)
-        for i in range(n_frames):
-            u = i / max(1, n_frames - 1)
-            t_sec = i / float(eff_fps)
-            fr = _render_fallback_frame(tid, merged_params, eff_w, eff_h, u, t_sec, beat_map, lighting)
-            if save_dir:
-                fp = save_dir / f"frame_{i + 1:06d}.png"
-                fr.save(fp, optimize=True)
-                out_paths.append(str(fp))
-            if i in sample_idx:
-                sample_imgs[i] = fr
+        with tempfile.TemporaryDirectory(prefix="hero3d_sw_") as sw_td:
+            enc_dir = save_dir if save_dir else (Path(sw_td) if out_path else None)
+            for i in range(n_frames):
+                u = i / max(1, n_frames - 1)
+                t_sec = i / float(eff_fps)
+                fr = _render_fallback_frame(tid, merged_params, eff_w, eff_h, u, t_sec, beat_map, lighting)
+                if enc_dir:
+                    fp = enc_dir / f"frame_{i + 1:04d}.png"
+                    fr.save(fp, optimize=True)
+                    if save_dir:
+                        out_paths.append(str(fp))
+                if i in sample_idx:
+                    sample_imgs[i] = fr
+            if out_path and enc_dir:
+                op = Path(out_path).expanduser().resolve()
+                op.parent.mkdir(parents=True, exist_ok=True)
+                subprocess.run(
+                    [
+                        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                        "-framerate", str(eff_fps),
+                        "-i", str(enc_dir / "frame_%04d.png"),
+                        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast", "-crf", "20",
+                        str(op),
+                    ],
+                    check=True,
+                )
+                out_video_path = str(op)
+        n_batches = 1
 
     # Compute alpha coverage stats across sampled frames
     covs: list[float] = []
@@ -333,6 +358,7 @@ def render_hero_3d_asset(
             "maxBatchFrames": batch_sz,
             "maxAlphaCoverage": round(max(covs) if covs else 0.0, 4),
             "framePaths": out_paths,
+            "outPath": out_video_path,
         },
         sheet,
     )

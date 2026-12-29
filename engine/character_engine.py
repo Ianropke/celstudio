@@ -575,8 +575,13 @@ def animate_character_clip(
                 with Image.open(bg_p) as bim:
                     plate = bim.convert("RGB")
                 if anchor_doc is not None:
-                    comp_rgb, meta = composite_anchored_layer(plate, sp, anchor_doc, t_sec)
-                    occluded_ratios.append(float(meta.get("occludedRatio", 0.0)))
+                    eff_anchor = dict(anchor_doc)
+                    lw_cfg = dict(eff_anchor.get("lightWrap") or {})
+                    if not match_lighting:
+                        lw_cfg["matchLighting"] = False
+                        eff_anchor["lightWrap"] = lw_cfg
+                    comp_rgb, meta = composite_anchored_layer(plate, sp, eff_anchor, t_sec)
+                    occluded_ratios.append(float(meta.get("occludedPixelRatio", 0.0)))
                     frame_rgb = comp_rgb
                 else:
                     cx = eff_w * 0.5
