@@ -70,6 +70,7 @@ from engine.gpu_compositor import benchmark_metal_vs_cpu, get_metal_info
 from engine.interpolator import ensure_action_smooth_rife
 from engine.lipsync import analyze_lipsync
 from engine.mixed_media import track_video_planar, track_video_point
+from engine.motion_anchor import mcp_motion_anchor as run_mcp_motion_anchor
 from engine.neural_depth import estimate_depth_map
 from engine.photo_scout import scout_photo_inbox
 from engine.preview import (
@@ -1453,6 +1454,13 @@ def tool_cancel_render(args: dict) -> dict:
     ))
 
 
+def tool_motion_anchor(args: dict) -> dict:
+    env, preview_im = run_mcp_motion_anchor(args, root=ROOT)
+    if preview_im is not None:
+        return _img_res(preview_im, json.dumps(env, ensure_ascii=False, indent=2))
+    return _text_res(env)
+
+
 def tool_audit_film_seams(args: dict) -> dict:
     return _text_res(sqa_audit_film_seams(
         ROOT,
@@ -2631,6 +2639,28 @@ TOOLS = [
          "resume": {"type": "boolean", "default": True},
          "runQa": {"type": "boolean", "default": True},
          "statusOnly": {"type": "boolean", "default": False}}}, tool_draft_film_variants),
+    ("motion_anchor", "Universal MotionAnchor (motion_anchor/1.0): samlet point/planar tracking, Apple Vision person-matte, CoreML Depth V2 & light-wrap til live-action okklusion m. 3-frame kontaktark.",
+     {"type": "object", "properties": {
+         "action": {"type": "string", "enum": ["create", "preview", "get", "list", "delete"], "default": "list"},
+         "anchorId": {"type": "string"},
+         "videoPath": {"type": "string"},
+         "mode": {"type": "string", "enum": ["point", "planar"], "default": "point"},
+         "xNorm": {"type": "number"}, "yNorm": {"type": "number"},
+         "p1Norm": {"type": "array", "items": {"type": "number"}},
+         "p2Norm": {"type": "array", "items": {"type": "number"}},
+         "occlusionMode": {"type": "string", "enum": ["none", "person_matte", "depth", "person_and_depth"], "default": "person_matte"},
+         "trackFps": {"type": "integer", "default": 12},
+         "maxFrames": {"type": "integer", "default": 90},
+         "strideFrames": {"type": "integer", "default": 2},
+         "depthPlane": {"type": "number"}, "depthSoftness": {"type": "number"},
+         "featherPx": {"type": "number"}, "invertOcclusion": {"type": "boolean"},
+         "lightWrapEnabled": {"type": "boolean"}, "lightWrapStrength": {"type": "number"},
+         "lightWrapSigmaPx": {"type": "number"}, "matchLighting": {"type": "boolean"},
+         "lightingStrength": {"type": "number"},
+         "overlayPath": {"type": "string"}, "titleText": {"type": "string"},
+         "outPath": {"type": "string"}, "query": {"type": "string"},
+         "name": {"type": "string"}, "description": {"type": "string"},
+         "resolvePaths": {"type": "boolean"}, "libraryRoot": {"type": "string"}}}, tool_motion_anchor),
 ]
 
 FULL_TOOLS = TOOLS
@@ -2659,6 +2689,7 @@ COMPACT_TOOLS = [
          "patch": {"type": "array"}, "ops": {"type": "array"},
          "dryRun": {"type": "boolean", "default": True}, "validate": {"type": "boolean", "default": True}}}, tool_validate_or_patch_direction),
     next(t for t in FULL_TOOLS if t[0] == "render_blender_clip"),
+    next(t for t in FULL_TOOLS if t[0] == "motion_anchor"),
     ("render_cel_project", "Kompilér og render CelStudio-film (fra direction/directionPath, blueprint eller filmId) i proxy (540p/15fps) eller master.",
      {"type": "object", "properties": {
          "direction": {"type": "object"}, "directionPath": {"type": "string"},

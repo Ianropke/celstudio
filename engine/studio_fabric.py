@@ -26,6 +26,7 @@ from typing import Any, Iterator
 FABRIC_SCHEMA_VERSION = "studio_fabric/1.0"
 BRIDGE_SCHEMA_VERSION = "bridge_span/1.0"
 OVERLAY_TEMPLATE_SCHEMA_VERSION = "overlay_template/1.0"
+MOTION_ANCHOR_SCHEMA_VERSION = "motion_anchor/1.0"
 ALLOWED_FPS: tuple[int, ...] = (24, 25, 30)
 
 ASSET_TYPES: tuple[str, ...] = (
@@ -272,6 +273,20 @@ def resolve_library_uri(uri: str, library_root: str | Path | None = None) -> Pat
         sub_rel = Path(*parts[2:])
         target = (tpl_dir / sub_rel).resolve()
         if str(target).startswith(str(tpl_dir) + os.sep):
+            return target
+        return None
+
+    if parts[0] in ("motion_anchor", "motion_anchors", "anchor") and len(parts) >= 2:
+        anchor_id = slugify_id(parts[1])
+        anchor_dir = (lib_root / "motion_anchors" / anchor_id).resolve()
+        manifest_p = anchor_dir / "anchor.json"
+        if not str(anchor_dir).startswith(str(lib_root.resolve()) + os.sep) or not manifest_p.exists():
+            return None
+        if len(parts) == 2:
+            return manifest_p
+        sub_rel = Path(*parts[2:])
+        target = (anchor_dir / sub_rel).resolve()
+        if str(target).startswith(str(anchor_dir) + os.sep):
             return target
         return None
 
@@ -798,6 +813,299 @@ class OverlayTemplateStore:
         if not tdir.exists():
             return False
         shutil.rmtree(tdir)
+        self.library._touch_manifest()
+        return True
+
+
+# ---------- Universal MotionAnchor Contract (motion_anchor/1.0) ----------
+
+MOTION_ANCHOR_TRACK_MODES: tuple[str, ...] = ("point", "planar")
+MOTION_ANCHOR_OCCLUSION_MODES: tuple[str, ...] = ("none", "person_matte", "depth", "person_and_depth")
+
+
+def _clamp01(v: Any, default: float = 0.5) -> float:
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return default
+    return max(0.0, min(1.0, f))
+
+
+def validate_motion_anchor(doc: dict[str, Any]) -> dict[str, Any]:
+    """Validate and normalize a motion_anchor/1.0 manifest document (pure stdlib)."""
+    if not isinstance(doc, dict):
+        raise ValueError("MotionAnchor document must be a JSON object.")
+
+    aid = slugify_id(str(doc.get("id") or "anchor"))
+    src_in = dict(doc.get("source") or {})
+    video_path = str(src_in.get("videoPath") or "").strip()
+    if not video_path:
+        raise ValueError("MotionAnchor source.videoPath is required.")
+    src_w = max(1, int(src_in.get("width") or 1))
+    src_h = max(1, int(src_in.get("height") or 1))
+    src_fps = max(1.0, float(src_in.get("fps") or 25.0))
+    src_dur = max(0.0, float(src_in.get("durationSec") or 0.0))
+    source: dict[str, Any] = {
+        "videoPath": video_path,
+        "width": src_w,
+        "height": src_h,
+        "fps": round(src_fps, 4),
+        "durationSec": round(src_dur, 4),
+    }
+    if src_in.get("sha256"):
+        source["sha256"] = str(src_in["sha256"])
+
+    tr_in = dict(doc.get("tracking") or {})
+    t_mode = str(tr_in.get("mode") or "point").strip().lower()
+    if t_mode not in MOTION_ANCHOR_TRACK_MODES:
+        raise ValueError(f"Unsupported tracking.mode '{t_mode}' (use {MOTION_ANCHOR_TRACK_MODES}).")
+    t_fps = max(1.0, min(60.0, float(tr_in.get("fps") or 12.0)))
+    raw_kfs = tr_in.get("keyframes") or []
+    kfs: list[dict[str, float]] = []
+    for kf in raw_kfs:
+        if not isinstance(kf, dict):
+            continue
+        kfs.append({
+            "tSec": round(max(0.0, float(kf.get("tSec", kf.get("t_sec", 0.0)) or 0.0)), 4),
+            "x": round(_clamp01(kf.get("x", 0.5), 0.5), 5),
+            "y": round(_clamp01(kf.get("y", 0.5), 0.5), 5),
+            "scale": round(max(0.1, min(8.0, float(kf.get("scale", 1.0) or 1.0))), 4),
+            "rotationDeg": round(max(-360.0, min(360.0, float(kf.get("rotationDeg", kf.get("rot", 0.0)) or 0.0))), 3),
+            "confidence": round(_clamp01(kf.get("confidence", 1.0), 1.0), 4),
+        })
+    kfs.sort(key=lambda p: p["tSec"])
+    mean_conf = (
+        float(tr_in["meanConfidence"])
+        if tr_in.get("meanConfidence") is not None
+        else (sum(p["confidence"] for p in kfs) / max(1, len(kfs)) if kfs else 0.0)
+    )
+    tracking: dict[str, Any] = {
+        "mode": t_mode,
+        "fps": round(t_fps, 3),
+        "meanConfidence": round(_clamp01(mean_conf, 0.0), 4),
+        "keyframes": kfs,
+    }
+
+    occ_in = dict(doc.get("occlusion") or {})
+    o_mode = str(occ_in.get("mode") or "none").strip().lower()
+    if o_mode not in MOTION_ANCHOR_OCCLUSION_MODES:
+        raise ValueError(f"Unsupported occlusion.mode '{o_mode}' (use {MOTION_ANCHOR_OCCLUSION_MODES}).")
+    depth_soft = max(0.002, float(occ_in.get("depthSoftness", 0.08) or 0.08))
+    occlusion: dict[str, Any] = {
+        "mode": o_mode,
+        "matteDir": str(occ_in.get("matteDir") or ""),
+        "depthDir": str(occ_in.get("depthDir") or ""),
+        "matteBackend": str(occ_in.get("matteBackend") or "none"),
+        "depthBackend": str(occ_in.get("depthBackend") or "none"),
+        "depthPlane": round(_clamp01(occ_in.get("depthPlane", 0.55), 0.55), 4),
+        "depthSoftness": round(depth_soft, 4),
+        "featherPx": round(max(0.0, min(64.0, float(occ_in.get("featherPx", 2.0) or 0.0))), 3),
+        "invert": bool(occ_in.get("invert", False)),
+        "strideFrames": max(1, int(occ_in.get("strideFrames", 2) or 2)),
+        "frameMap": {str(k): str(v) for k, v in dict(occ_in.get("frameMap") or {}).items()},
+        "depthMap": {str(k): str(v) for k, v in dict(occ_in.get("depthMap") or {}).items()},
+    }
+
+    lw_in = dict(doc.get("lightWrap") or {})
+    light_wrap: dict[str, Any] = {
+        "enabled": bool(lw_in.get("enabled", True)),
+        "strength": round(_clamp01(lw_in.get("strength", 0.14), 0.14), 4),
+        "sigmaPx": round(max(0.0, min(64.0, float(lw_in.get("sigmaPx", 10.0) or 0.0))), 3),
+        "matchLighting": bool(lw_in.get("matchLighting", True)),
+        "lightingStrength": round(_clamp01(lw_in.get("lightingStrength", 0.35), 0.35), 4),
+    }
+
+    now = utc_now_iso()
+    norm: dict[str, Any] = {
+        "schemaVersion": MOTION_ANCHOR_SCHEMA_VERSION,
+        "id": aid,
+        "name": str(doc.get("name") or aid),
+        "description": str(doc.get("description") or ""),
+        "source": source,
+        "tracking": tracking,
+        "occlusion": occlusion,
+        "lightWrap": light_wrap,
+        "uri": f"studio://motion_anchor/{aid}",
+        "createdAt": str(doc.get("createdAt") or now),
+        "updatedAt": now,
+    }
+    if doc.get("previewSheetPath"):
+        norm["previewSheetPath"] = str(doc["previewSheetPath"])
+    return norm
+
+
+def interpolate_motion_anchor_pose(anchor_doc: dict[str, Any], t_sec: float) -> dict[str, float]:
+    """Linearly interpolate normalized MotionAnchor pose at t_sec (safe for 0/1 keyframes)."""
+    kfs = list((anchor_doc.get("tracking") or {}).get("keyframes") or [])
+    if not kfs:
+        return {"tSec": float(max(0.0, t_sec)), "x": 0.5, "y": 0.5, "scale": 1.0, "rotationDeg": 0.0, "confidence": 0.0}
+    pts = sorted(kfs, key=lambda p: float(p.get("tSec", 0.0)))
+    t = max(0.0, float(t_sec))
+    if t <= float(pts[0].get("tSec", 0.0)) or len(pts) == 1:
+        p0 = pts[0]
+        return {
+            "tSec": t,
+            "x": float(p0.get("x", 0.5)),
+            "y": float(p0.get("y", 0.5)),
+            "scale": float(p0.get("scale", 1.0)),
+            "rotationDeg": float(p0.get("rotationDeg", 0.0)),
+            "confidence": float(p0.get("confidence", 1.0)),
+        }
+    if t >= float(pts[-1].get("tSec", 0.0)):
+        p1 = pts[-1]
+        return {
+            "tSec": t,
+            "x": float(p1.get("x", 0.5)),
+            "y": float(p1.get("y", 0.5)),
+            "scale": float(p1.get("scale", 1.0)),
+            "rotationDeg": float(p1.get("rotationDeg", 0.0)),
+            "confidence": float(p1.get("confidence", 1.0)),
+        }
+    for a, b in zip(pts, pts[1:]):
+        ta = float(a.get("tSec", 0.0))
+        tb = float(b.get("tSec", 0.0))
+        if ta <= t <= tb:
+            u = (t - ta) / max(1e-6, tb - ta)
+            return {
+                "tSec": t,
+                "x": float(a.get("x", 0.5)) + (float(b.get("x", 0.5)) - float(a.get("x", 0.5))) * u,
+                "y": float(a.get("y", 0.5)) + (float(b.get("y", 0.5)) - float(a.get("y", 0.5))) * u,
+                "scale": float(a.get("scale", 1.0)) + (float(b.get("scale", 1.0)) - float(a.get("scale", 1.0))) * u,
+                "rotationDeg": float(a.get("rotationDeg", 0.0)) + (float(b.get("rotationDeg", 0.0)) - float(a.get("rotationDeg", 0.0))) * u,
+                "confidence": float(a.get("confidence", 1.0)) + (float(b.get("confidence", 1.0)) - float(a.get("confidence", 1.0))) * u,
+            }
+    p_last = pts[-1]
+    return {
+        "tSec": t,
+        "x": float(p_last.get("x", 0.5)),
+        "y": float(p_last.get("y", 0.5)),
+        "scale": float(p_last.get("scale", 1.0)),
+        "rotationDeg": float(p_last.get("rotationDeg", 0.0)),
+        "confidence": float(p_last.get("confidence", 1.0)),
+    }
+
+
+class MotionAnchorStore:
+    """Shared versioned MotionAnchor store under <library_root>/motion_anchors/<id>/anchor.json."""
+
+    def __init__(self, library_root: str | Path | None = None) -> None:
+        self.library = StudioLibrary(library_root)
+        self.root = self.library.root
+        self.anchors_dir = self.root / "motion_anchors"
+
+    def _norm_anchor_id(self, anchor_id: str) -> str:
+        raw = str(anchor_id or "").strip()
+        if raw.startswith("studio://"):
+            parts = [p for p in raw[len("studio://"):].strip("/").split("/") if p]
+            raw = parts[1] if (len(parts) >= 2 and parts[0] in ("motion_anchor", "motion_anchors", "anchor")) else parts[-1]
+        return slugify_id(raw)
+
+    def anchor_dir(self, anchor_id: str) -> Path:
+        return self.anchors_dir / self._norm_anchor_id(anchor_id)
+
+    def manifest_path(self, anchor_id: str) -> Path:
+        return self.anchor_dir(anchor_id) / "anchor.json"
+
+    def _to_anchor_rel(self, raw: str, adir: Path) -> str:
+        if not raw or raw.startswith("studio://"):
+            return raw
+        p = Path(raw)
+        if p.is_absolute():
+            try:
+                return p.resolve().relative_to(adir.resolve()).as_posix()
+            except ValueError:
+                return to_library_relative_path(raw, self.root)
+        return raw
+
+    def _from_anchor_rel(self, raw: str, adir: Path) -> str:
+        if not raw or raw.startswith("studio://"):
+            return from_library_relative_path(raw, self.root)
+        p = Path(raw)
+        if p.is_absolute():
+            return str(p)
+        cand = (adir / p).resolve()
+        if cand.exists():
+            return str(cand)
+        return from_library_relative_path(raw, self.root)
+
+    def save(self, doc: dict[str, Any]) -> dict[str, Any]:
+        norm = validate_motion_anchor(doc)
+        aid = norm["id"]
+        adir = self.anchor_dir(aid)
+        adir.mkdir(parents=True, exist_ok=True)
+        mp = self.manifest_path(aid)
+        if mp.exists():
+            try:
+                old = json.loads(mp.read_text(encoding="utf-8"))
+                if old.get("createdAt"):
+                    norm["createdAt"] = str(old["createdAt"])
+            except Exception:
+                pass
+        occ = norm["occlusion"]
+        if occ.get("matteDir"):
+            occ["matteDir"] = self._to_anchor_rel(occ["matteDir"], adir)
+        if occ.get("depthDir"):
+            occ["depthDir"] = self._to_anchor_rel(occ["depthDir"], adir)
+        if occ.get("frameMap"):
+            occ["frameMap"] = {k: self._to_anchor_rel(v, adir) for k, v in occ["frameMap"].items()}
+        if occ.get("depthMap"):
+            occ["depthMap"] = {k: self._to_anchor_rel(v, adir) for k, v in occ["depthMap"].items()}
+        if norm.get("previewSheetPath"):
+            norm["previewSheetPath"] = self._to_anchor_rel(norm["previewSheetPath"], adir)
+        atomic_write_json(mp, norm)
+        self.library._touch_manifest()
+        return norm
+
+    def load(self, anchor_id: str, resolve_paths: bool = True) -> dict[str, Any]:
+        aid = self._norm_anchor_id(anchor_id)
+        mp = self.manifest_path(aid)
+        if not mp.exists():
+            raise FileNotFoundError(f"MotionAnchor not found: {aid}")
+        doc = json.loads(mp.read_text(encoding="utf-8"))
+        if resolve_paths:
+            adir = self.anchor_dir(aid).resolve()
+            doc["anchorDir"] = str(adir)
+            occ = dict(doc.get("occlusion") or {})
+            if occ.get("matteDir"):
+                occ["resolvedMatteDir"] = self._from_anchor_rel(occ["matteDir"], adir)
+            if occ.get("depthDir"):
+                occ["resolvedDepthDir"] = self._from_anchor_rel(occ["depthDir"], adir)
+            if occ.get("frameMap"):
+                occ["resolvedFrameMap"] = {k: self._from_anchor_rel(v, adir) for k, v in occ["frameMap"].items()}
+            if occ.get("depthMap"):
+                occ["resolvedDepthMap"] = {k: self._from_anchor_rel(v, adir) for k, v in occ["depthMap"].items()}
+            doc["occlusion"] = occ
+            if doc.get("previewSheetPath"):
+                doc["resolvedPreviewSheetPath"] = self._from_anchor_rel(doc["previewSheetPath"], adir)
+        return doc
+
+    def list_anchors(self, query: str | None = None, resolve_paths: bool = False) -> list[dict[str, Any]]:
+        if not self.anchors_dir.is_dir():
+            return []
+        q = (query or "").strip().lower()
+        out: list[dict[str, Any]] = []
+        for sub in sorted(self.anchors_dir.iterdir()):
+            if not sub.is_dir():
+                continue
+            mp = sub / "anchor.json"
+            if not mp.exists():
+                continue
+            try:
+                doc = json.loads(mp.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if q and q not in json.dumps(doc, ensure_ascii=False).lower():
+                continue
+            if resolve_paths:
+                doc = self.load(doc.get("id", sub.name), resolve_paths=True)
+            out.append(doc)
+        return out
+
+    def delete(self, anchor_id: str) -> bool:
+        adir = self.anchor_dir(anchor_id)
+        if not adir.exists():
+            return False
+        shutil.rmtree(adir)
         self.library._touch_manifest()
         return True
 
