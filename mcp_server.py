@@ -76,6 +76,7 @@ from engine.photo_montage import mcp_photo_montage as run_mcp_photo_montage
 from engine.motion_pack import mcp_motion_pack as run_mcp_motion_pack
 from engine.hero_3d_catalog import mcp_hero_3d_asset as run_mcp_hero_3d_asset
 from engine.flow_bridge import mcp_flow_bridge as run_mcp_flow_bridge
+from engine.design_critic import mcp_design_critic as run_mcp_design_critic
 from engine.neural_depth import estimate_depth_map
 from engine.photo_scout import scout_photo_inbox
 from engine.preview import (
@@ -1501,6 +1502,13 @@ def tool_flow_bridge(args: dict) -> dict:
     return _text_res(env)
 
 
+def tool_design_critic(args: dict) -> dict:
+    env, diff_im = run_mcp_design_critic(args, root=ROOT)
+    if diff_im is not None:
+        return _img_res(diff_im, json.dumps(env, ensure_ascii=False, indent=2))
+    return _text_res(env)
+
+
 def tool_audit_film_seams(args: dict) -> dict:
     return _text_res(sqa_audit_film_seams(
         ROOT,
@@ -2797,6 +2805,16 @@ TOOLS = [
          "promptHint": {"type": "string"},
          "outDir": {"type": "string"},
          "outMp4": {"type": "string"}}}, tool_flow_bridge),
+    ("design_critic", "Design-Critic & Auto-Fix (design_critic/1.0): 360px/ansigts/pacing/lysmatch QA m. RFC 6902 patches, maks. 3 runder, rollback og før/efter diff-PNG.",
+     {"type": "object", "properties": {
+         "action": {"type": "string", "enum": ["critique", "autofix", "rollback"], "default": "critique"},
+         "targetSpec": {"type": "object"},
+         "previewFrames": {"type": "array", "items": {"type": "string"}},
+         "mobileWidth": {"type": "integer", "default": 360},
+         "maxIterations": {"type": "integer", "default": 3},
+         "targetScore": {"type": "number", "default": 90.0},
+         "historyDir": {"type": "string"},
+         "round": {"type": "integer", "default": 0}}}, tool_design_critic),
 ]
 
 FULL_TOOLS = TOOLS
@@ -2831,6 +2849,7 @@ COMPACT_TOOLS = [
     next(t for t in FULL_TOOLS if t[0] == "motion_pack"),
     next(t for t in FULL_TOOLS if t[0] == "hero_3d_asset"),
     next(t for t in FULL_TOOLS if t[0] == "flow_bridge"),
+    next(t for t in FULL_TOOLS if t[0] == "design_critic"),
     ("render_cel_project", "Kompilér og render CelStudio-film (fra direction/directionPath, blueprint eller filmId) i proxy (540p/15fps) eller master.",
      {"type": "object", "properties": {
          "direction": {"type": "object"}, "directionPath": {"type": "string"},
