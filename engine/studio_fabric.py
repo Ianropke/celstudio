@@ -27,6 +27,20 @@ FABRIC_SCHEMA_VERSION = "studio_fabric/1.0"
 BRIDGE_SCHEMA_VERSION = "bridge_span/1.0"
 OVERLAY_TEMPLATE_SCHEMA_VERSION = "overlay_template/1.0"
 MOTION_ANCHOR_SCHEMA_VERSION = "motion_anchor/1.0"
+CHARACTER_RIG_SCHEMA_VERSION = "character_rig/1.0"
+CHARACTER_STYLES: tuple[str, ...] = (
+    "editorial_ink",
+    "cel_pop",
+    "watercolor_cutout",
+    "comic_halftone",
+)
+CHARACTER_POSES: tuple[str, ...] = (
+    "idle",
+    "talk",
+    "bounce",
+    "point",
+    "celebrate",
+)
 ALLOWED_FPS: tuple[int, ...] = (24, 25, 30)
 
 ASSET_TYPES: tuple[str, ...] = (
@@ -344,16 +358,17 @@ def _normalize_asset_payload(
         base["createdAt"] = now
 
     if norm_type == "character":
-        base.update(
-            {
-                "identityRefs": list(payload.get("identityRefs") or []),
-                "wardrobeRefs": list(payload.get("wardrobeRefs") or []),
-                "poseBank": payload.get("poseBank") if payload.get("poseBank") is not None else [],
-                "palette": list(payload.get("palette") or []),
-                "signatureMarks": list(payload.get("signatureMarks") or []),
-                "voice": payload.get("voice"),
-            }
-        )
+        char_doc: dict[str, Any] = {
+            "identityRefs": list(payload.get("identityRefs") or []),
+            "wardrobeRefs": list(payload.get("wardrobeRefs") or []),
+            "poseBank": payload.get("poseBank") if payload.get("poseBank") is not None else [],
+            "palette": list(payload.get("palette") or []),
+            "signatureMarks": list(payload.get("signatureMarks") or []),
+            "voice": payload.get("voice"),
+        }
+        if isinstance(payload.get("characterRig"), dict):
+            char_doc["characterRig"] = dict(payload["characterRig"])
+        base.update(char_doc)
     elif norm_type == "prop":
         base.update(
             {
@@ -1108,6 +1123,46 @@ class MotionAnchorStore:
         shutil.rmtree(adir)
         self.library._touch_manifest()
         return True
+
+
+def validate_character_rig(doc: dict[str, Any]) -> dict[str, Any]:
+    """Validate and normalize a character_rig/1.0 descriptor stored on a StudioLibrary character."""
+    if not isinstance(doc, dict):
+        raise ValueError("character_rig must be a dict.")
+    cid = slugify_id(doc.get("id") or doc.get("name") or "")
+    style = str(doc.get("style") or "editorial_ink").strip().lower()
+    if style not in CHARACTER_STYLES:
+        raise ValueError(
+            f"Unsupported character style '{style}'. Allowed: {', '.join(CHARACTER_STYLES)}"
+        )
+    id_refs = [str(p) for p in (doc.get("identityRefs") or []) if str(p).strip()]
+    if not (1 <= len(id_refs) <= 3):
+        raise ValueError(f"character_rig requires 1 to 3 identityRefs, got {len(id_refs)}.")
+    pose_bank = doc.get("poseBank")
+    if isinstance(pose_bank, dict):
+        norm_poses: dict[str, str] = {str(k): str(v) for k, v in pose_bank.items() if str(v).strip()}
+    elif isinstance(pose_bank, list):
+        norm_poses = {f"pose_{i}": str(v) for i, v in enumerate(pose_bank) if str(v).strip()}
+    else:
+        norm_poses = {}
+    if not norm_poses:
+        raise ValueError("character_rig requires a non-empty poseBank.")
+    landmarks = doc.get("landmarks") if isinstance(doc.get("landmarks"), dict) else {}
+    palette = [str(c) for c in (doc.get("palette") or []) if str(c).strip()]
+    return {
+        "schemaVersion": CHARACTER_RIG_SCHEMA_VERSION,
+        "id": cid,
+        "name": str(doc.get("name") or cid).strip(),
+        "style": style,
+        "identityRefs": id_refs,
+        "wardrobeRefs": [str(p) for p in (doc.get("wardrobeRefs") or []) if str(p).strip()],
+        "poseBank": norm_poses,
+        "landmarks": landmarks,
+        "palette": palette,
+        "groundY": float(doc.get("groundY", 0.92)),
+        "segmentationBackend": str(doc.get("segmentationBackend") or "unknown"),
+        "updatedAt": str(doc.get("updatedAt") or utc_now_iso()),
+    }
 
 
 # ---------- 8 GB Apple Silicon Resource Hygiene ----------
