@@ -74,6 +74,7 @@ from engine.motion_anchor import mcp_motion_anchor as run_mcp_motion_anchor
 from engine.character_engine import mcp_character_studio as run_mcp_character_studio
 from engine.photo_montage import mcp_photo_montage as run_mcp_photo_montage
 from engine.motion_pack import mcp_motion_pack as run_mcp_motion_pack
+from engine.hero_3d_catalog import mcp_hero_3d_asset as run_mcp_hero_3d_asset
 from engine.neural_depth import estimate_depth_map
 from engine.photo_scout import scout_photo_inbox
 from engine.preview import (
@@ -1485,6 +1486,13 @@ def tool_motion_pack(args: dict) -> dict:
     return _text_res(env)
 
 
+def tool_hero_3d_asset(args: dict) -> dict:
+    env, preview_im = run_mcp_hero_3d_asset(args, root=ROOT)
+    if preview_im is not None:
+        return _img_res(preview_im, json.dumps(env, ensure_ascii=False, indent=2))
+    return _text_res(env)
+
+
 def tool_audit_film_seams(args: dict) -> dict:
     return _text_res(sqa_audit_film_seams(
         ROOT,
@@ -2744,6 +2752,24 @@ TOOLS = [
          "outDir": {"type": "string"},
          "query": {"type": "string"},
          "libraryRoot": {"type": "string"}}}, tool_motion_pack),
+    ("hero_3d_asset", "Procedural 3D Hero-Asset katalog (hero_3d_catalog/1.0): 5 parametriske Blender 5.3+ templates som transparente RGBA-lag m. 60-frame batching og proxy/master-profil.",
+     {"type": "object", "properties": {
+         "action": {"type": "string", "enum": ["catalog", "preview", "render"], "default": "catalog"},
+         "templateId": {"type": "string", "enum": ["hero_3d_typography_lit", "audio_reactive_sculpture", "transition_3d_prism", "glass_refraction_card", "floating_emblem_badge"]},
+         "params": {"type": "object"},
+         "width": {"type": "integer", "default": 540},
+         "height": {"type": "integer", "default": 960},
+         "fps": {"type": "integer", "enum": list(ALLOWED_FPS), "default": 24},
+         "durationSec": {"type": "number", "default": 2.0},
+         "beatMap": {"type": "object"},
+         "lighting": {"type": "object"},
+         "renderProfile": {"type": "string", "enum": ["proxy", "master"], "default": "proxy"},
+         "transparentRgba": {"type": "boolean", "default": True},
+         "maxBatchFrames": {"type": "integer", "default": 60},
+         "useBlender": {"type": "boolean", "default": False},
+         "allowFallback": {"type": "boolean", "default": True},
+         "outPath": {"type": "string"},
+         "outDir": {"type": "string"}}}, tool_hero_3d_asset),
 ]
 
 FULL_TOOLS = TOOLS
@@ -2776,6 +2802,7 @@ COMPACT_TOOLS = [
     next(t for t in FULL_TOOLS if t[0] == "character_studio"),
     next(t for t in FULL_TOOLS if t[0] == "photo_montage"),
     next(t for t in FULL_TOOLS if t[0] == "motion_pack"),
+    next(t for t in FULL_TOOLS if t[0] == "hero_3d_asset"),
     ("render_cel_project", "Kompilér og render CelStudio-film (fra direction/directionPath, blueprint eller filmId) i proxy (540p/15fps) eller master.",
      {"type": "object", "properties": {
          "direction": {"type": "object"}, "directionPath": {"type": "string"},
