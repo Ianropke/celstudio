@@ -437,6 +437,7 @@ def test_compact_mcp_profile_and_dispatch() -> None:
         "photo_montage",
         "motion_pack",
         "hero_3d_asset",
+        "flow_bridge",
         "render_cel_project",
     }
     assert (Path(ROOT) / ".appversion").read_text(encoding="utf-8").strip() == "11.2.0"
@@ -456,7 +457,7 @@ def test_compact_mcp_profile_and_dispatch() -> None:
             tools_compact = mcp_server.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})["result"]["tools"]
             compact_names = {t["name"] for t in tools_compact}
             assert compact_names == expected_compact, f"Unexpected compact tools: {sorted(compact_names)}"
-            assert len(tools_compact) == 10
+            assert len(tools_compact) == 11
 
             # Unrecognized profile also falls back safely to compact
             os.environ["STUDIO_MCP_PROFILE"] = "invalid_profile"
