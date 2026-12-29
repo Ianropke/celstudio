@@ -75,6 +75,7 @@ from engine.character_engine import mcp_character_studio as run_mcp_character_st
 from engine.photo_montage import mcp_photo_montage as run_mcp_photo_montage
 from engine.motion_pack import mcp_motion_pack as run_mcp_motion_pack
 from engine.hero_3d_catalog import mcp_hero_3d_asset as run_mcp_hero_3d_asset
+from engine.flow_bridge import mcp_flow_bridge as run_mcp_flow_bridge
 from engine.neural_depth import estimate_depth_map
 from engine.photo_scout import scout_photo_inbox
 from engine.preview import (
@@ -1493,6 +1494,13 @@ def tool_hero_3d_asset(args: dict) -> dict:
     return _text_res(env)
 
 
+def tool_flow_bridge(args: dict) -> dict:
+    env, strip_im = run_mcp_flow_bridge(args, root=ROOT)
+    if strip_im is not None:
+        return _img_res(strip_im, json.dumps(env, ensure_ascii=False, indent=2))
+    return _text_res(env)
+
+
 def tool_audit_film_seams(args: dict) -> dict:
     return _text_res(sqa_audit_film_seams(
         ROOT,
@@ -2770,6 +2778,25 @@ TOOLS = [
          "allowFallback": {"type": "boolean", "default": True},
          "outPath": {"type": "string"},
          "outDir": {"type": "string"}}}, tool_hero_3d_asset),
+    ("flow_bridge", "Hybrid Flow-Bro Orkestrator (flow_bridge/1.0): udtræk eksakte BT.709 ankerframes, kalibrér luma/kontrast/korn og verificér < 0,5 px sømhop via seam_metrics.json + søm-stribe.",
+     {"type": "object", "properties": {
+         "action": {"type": "string", "enum": ["prepare", "calibrate", "verify", "run_all"], "default": "prepare"},
+         "incomingVideo": {"type": "string"},
+         "outgoingVideo": {"type": "string"},
+         "bridgeMp4": {"type": "string"},
+         "exitAnchorPng": {"type": "string"},
+         "entryAnchorPng": {"type": "string"},
+         "exitTimeSec": {"type": "number"},
+         "entryTimeSec": {"type": "number", "default": 0.0},
+         "fps": {"type": "number"},
+         "targetFps": {"type": "number"},
+         "targetDurationSec": {"type": "number"},
+         "matchGrain": {"type": "boolean", "default": True},
+         "maxJumpPx": {"type": "number", "default": 0.5},
+         "maxDluma": {"type": "number", "default": 3.0},
+         "promptHint": {"type": "string"},
+         "outDir": {"type": "string"},
+         "outMp4": {"type": "string"}}}, tool_flow_bridge),
 ]
 
 FULL_TOOLS = TOOLS
@@ -2803,6 +2830,7 @@ COMPACT_TOOLS = [
     next(t for t in FULL_TOOLS if t[0] == "photo_montage"),
     next(t for t in FULL_TOOLS if t[0] == "motion_pack"),
     next(t for t in FULL_TOOLS if t[0] == "hero_3d_asset"),
+    next(t for t in FULL_TOOLS if t[0] == "flow_bridge"),
     ("render_cel_project", "Kompilér og render CelStudio-film (fra direction/directionPath, blueprint eller filmId) i proxy (540p/15fps) eller master.",
      {"type": "object", "properties": {
          "direction": {"type": "object"}, "directionPath": {"type": "string"},
