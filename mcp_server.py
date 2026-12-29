@@ -77,6 +77,7 @@ from engine.motion_pack import mcp_motion_pack as run_mcp_motion_pack
 from engine.hero_3d_catalog import mcp_hero_3d_asset as run_mcp_hero_3d_asset
 from engine.flow_bridge import mcp_flow_bridge as run_mcp_flow_bridge
 from engine.design_critic import mcp_design_critic as run_mcp_design_critic
+from engine.style_packs import mcp_style_pack as run_mcp_style_pack
 from engine.neural_depth import estimate_depth_map
 from engine.photo_scout import scout_photo_inbox
 from engine.preview import (
@@ -1509,6 +1510,13 @@ def tool_design_critic(args: dict) -> dict:
     return _text_res(env)
 
 
+def tool_style_pack(args: dict) -> dict:
+    env, sheet_im = run_mcp_style_pack(args, root=ROOT)
+    if sheet_im is not None:
+        return _img_res(sheet_im, json.dumps(env, ensure_ascii=False, indent=2))
+    return _text_res(env)
+
+
 def tool_audit_film_seams(args: dict) -> dict:
     return _text_res(sqa_audit_film_seams(
         ROOT,
@@ -2815,6 +2823,12 @@ TOOLS = [
          "targetScore": {"type": "number", "default": 90.0},
          "historyDir": {"type": "string"},
          "round": {"type": "integer", "default": 0}}}, tool_design_critic),
+    ("style_pack", "Stilpakker (style_pack/1.0): wedding_editorial, music_kinetic, youtube_editorial m. 3-frame kontaktark og 1-kalds Lookbook A/B.",
+     {"type": "object", "properties": {
+         "action": {"type": "string", "enum": ["list", "get", "preview_sheet", "lookbook_ab", "apply"], "default": "list"},
+         "packId": {"type": "string"}, "packA": {"type": "string"}, "packB": {"type": "string"},
+         "title": {"type": "string"}, "subtitle": {"type": "string"},
+         "platePath": {"type": "string"}, "outPng": {"type": "string"}}}, tool_style_pack),
 ]
 
 FULL_TOOLS = TOOLS
@@ -2850,6 +2864,7 @@ COMPACT_TOOLS = [
     next(t for t in FULL_TOOLS if t[0] == "hero_3d_asset"),
     next(t for t in FULL_TOOLS if t[0] == "flow_bridge"),
     next(t for t in FULL_TOOLS if t[0] == "design_critic"),
+    next(t for t in FULL_TOOLS if t[0] == "style_pack"),
     ("render_cel_project", "Kompilér og render CelStudio-film (fra direction/directionPath, blueprint eller filmId) i proxy (540p/15fps) eller master.",
      {"type": "object", "properties": {
          "direction": {"type": "object"}, "directionPath": {"type": "string"},
