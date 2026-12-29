@@ -71,6 +71,7 @@ from engine.interpolator import ensure_action_smooth_rife
 from engine.lipsync import analyze_lipsync
 from engine.mixed_media import track_video_planar, track_video_point
 from engine.motion_anchor import mcp_motion_anchor as run_mcp_motion_anchor
+from engine.character_engine import mcp_character_studio as run_mcp_character_studio
 from engine.neural_depth import estimate_depth_map
 from engine.photo_scout import scout_photo_inbox
 from engine.preview import (
@@ -1461,6 +1462,13 @@ def tool_motion_anchor(args: dict) -> dict:
     return _text_res(env)
 
 
+def tool_character_studio(args: dict) -> dict:
+    env, preview_im = run_mcp_character_studio(args, root=ROOT)
+    if preview_im is not None:
+        return _img_res(preview_im, json.dumps(env, ensure_ascii=False, indent=2))
+    return _text_res(env)
+
+
 def tool_audit_film_seams(args: dict) -> dict:
     return _text_res(sqa_audit_film_seams(
         ROOT,
@@ -2661,6 +2669,32 @@ TOOLS = [
          "outPath": {"type": "string"}, "query": {"type": "string"},
          "name": {"type": "string"}, "description": {"type": "string"},
          "resolvePaths": {"type": "boolean"}, "libraryRoot": {"type": "string"}}}, tool_motion_anchor),
+    ("character_studio", "Egen karakter-motor (character_rig/1.0): opret konsistent stiliseret karakter fra 1-3 fotos i StudioLibrary, animér beat-synkront/lip-sync & kompositér i live-action m. lysmatch og MotionAnchor okklusion.",
+     {"type": "object", "properties": {
+         "action": {"type": "string", "enum": ["create", "animate", "preview", "get", "list", "delete"], "default": "list"},
+         "characterId": {"type": "string"},
+         "name": {"type": "string"},
+         "photoPaths": {"type": "array", "items": {"type": "string"}},
+         "wardrobeRefs": {"type": "array", "items": {"type": "string"}},
+         "style": {"type": "string", "enum": ["editorial_ink", "cel_pop", "watercolor_cutout", "comic_halftone"], "default": "editorial_ink"},
+         "durationSec": {"type": "number", "default": 2.0},
+         "fps": {"type": "integer", "enum": list(ALLOWED_FPS), "default": 24},
+         "width": {"type": "integer", "default": 720},
+         "height": {"type": "integer", "default": 1280},
+         "actingPreset": {"type": "string", "default": "hero_talk_cycle"},
+         "beatMap": {"type": "object"},
+         "audioPath": {"type": "string"},
+         "lipsyncCues": {"type": "array", "items": {"type": "object"}},
+         "backgroundVideo": {"type": "string"},
+         "motionAnchorId": {"type": "string"},
+         "matchLighting": {"type": "boolean", "default": True},
+         "contactShadow": {"type": "boolean", "default": True},
+         "scaleRatio": {"type": "number", "default": 0.56},
+         "renderProfile": {"type": "string", "enum": ["proxy", "master"], "default": "proxy"},
+         "outPath": {"type": "string"},
+         "query": {"type": "string"},
+         "resolvePaths": {"type": "boolean"},
+         "libraryRoot": {"type": "string"}}}, tool_character_studio),
 ]
 
 FULL_TOOLS = TOOLS
@@ -2690,6 +2724,7 @@ COMPACT_TOOLS = [
          "dryRun": {"type": "boolean", "default": True}, "validate": {"type": "boolean", "default": True}}}, tool_validate_or_patch_direction),
     next(t for t in FULL_TOOLS if t[0] == "render_blender_clip"),
     next(t for t in FULL_TOOLS if t[0] == "motion_anchor"),
+    next(t for t in FULL_TOOLS if t[0] == "character_studio"),
     ("render_cel_project", "Kompilér og render CelStudio-film (fra direction/directionPath, blueprint eller filmId) i proxy (540p/15fps) eller master.",
      {"type": "object", "properties": {
          "direction": {"type": "object"}, "directionPath": {"type": "string"},
