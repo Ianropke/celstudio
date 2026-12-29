@@ -235,9 +235,11 @@ def render_photo_montage(
             render_profile=profile,
             out_path=str(out_path) if out_path else None,
             encode_video=bool(out_path),
+            keep_rgba_frames=True,
         )
         backend_used = "blender_5.3_metal"
-        f_paths = [Path(p) for p in (b_res.get("framePaths") or [])]
+        b_dir = Path(b_res["framesDir"]) if b_res.get("framesDir") else None
+        f_paths = sorted(b_dir.glob("frame_*.png")) if (b_dir and b_dir.is_dir()) else [Path(p) for p in (b_res.get("framePaths") or [])]
         sample_imgs: dict[int, Image.Image] = {}
         for idx in sample_indices:
             if f_paths:
@@ -259,7 +261,7 @@ def render_photo_montage(
                 "maxBatchFrames": batch_sz,
                 "photoCount": len(photos),
                 "seamDriftPx": None,
-                "outPath": b_res.get("mp4Path") or (str(out_path) if out_path else None),
+                "outPath": b_res.get("videoPath") or b_res.get("mp4Path") or (str(out_path) if out_path else None),
             },
             sheet,
         )
@@ -273,6 +275,8 @@ def render_photo_montage(
         frames_dir.mkdir(parents=True, exist_ok=True)
         need_disk_frames = bool(out_path) or bool(out_dir)
 
+        import gc
+
         if eff_mode == "depth_parallax_25d":
             # Depth-slice primary photo into bg/mid/fg planes (heavy_compute_guard inside)
             slices_dir = td_path / "slices"
@@ -283,12 +287,14 @@ def render_photo_montage(
             with heavy_compute_guard("montage_depth_slice", studio="celstudio"):
                 sl = slice_photo_depth_layers(str(hero_p), str(slices_dir))
             layers_map = sl.get("layers") or {}
-            bg_p = Path(layers_map.get("background") or hero_p)
-            fg_p = Path(layers_map.get("foreground") or "")
+            bg_raw = sl.get("layerBg") or layers_map.get("background") or hero_p
+            fg_raw = sl.get("layerFg") or layers_map.get("foreground") or ""
+            bg_p = Path(bg_raw)
+            fg_p = Path(fg_raw) if fg_raw else Path("")
             with Image.open(bg_p) as bim:
                 bg_rgba = bim.convert("RGBA")
             fg_rgba = None
-            if fg_p.is_file():
+            if fg_raw and fg_p.is_file():
                 with Image.open(fg_p) as fim:
                     fg_rgba = fim.convert("RGBA")
 
@@ -322,6 +328,9 @@ def render_photo_montage(
                     rgb.save(frames_dir / f"f_{i:04d}.png")
                 if i in sample_indices:
                     sample_imgs[i] = rgb.copy()
+                del rgb
+                if (i + 1) % batch_sz == 0:
+                    gc.collect()
 
         elif eff_mode == "polaroid_wall":
             card_w = max(160, int(round(eff_w * 0.58)))
@@ -360,6 +369,9 @@ def render_photo_montage(
                     rgb.save(frames_dir / f"f_{i:04d}.png")
                 if i in sample_indices:
                     sample_imgs[i] = rgb.copy()
+                del rgb
+                if (i + 1) % batch_sz == 0:
+                    gc.collect()
 
         else:  # portal_zoom
             with Image.open(photos[0]) as pim:

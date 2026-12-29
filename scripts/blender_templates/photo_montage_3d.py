@@ -51,6 +51,25 @@ def _make_frame_mat(name: str, color_rgb=(0.95, 0.93, 0.89)):
     return mat
 
 
+def _configure_cycles_metal(sc, samples: int) -> None:
+    sc.render.engine = "CYCLES"
+    try:
+        prefs = bpy.context.preferences.addons["cycles"].preferences
+        prefs.compute_device_type = "METAL"
+        prefs.refresh_devices()
+        metal_used = False
+        for d in prefs.devices:
+            use_it = d.type == "METAL"
+            d.use = use_it
+            if use_it:
+                metal_used = True
+        sc.cycles.device = "GPU" if metal_used else "CPU"
+    except Exception:
+        sc.cycles.device = "CPU"
+    sc.cycles.samples = max(8, min(64, int(samples)))
+    sc.cycles.use_denoising = False
+
+
 def main() -> None:
     argv = sys.argv
     job_path = argv[argv.index("--") + 1]
@@ -72,9 +91,7 @@ def main() -> None:
         sc.display.shading.light = "STUDIO"
         sc.display.shading.color_type = "MATERIAL"
     elif render_engine == "CYCLES":
-        sc.cycles.device = "GPU"
-        sc.cycles.samples = max(8, min(64, int(params.get("samples", 24))))
-        sc.cycles.use_denoising = False
+        _configure_cycles_metal(sc, int(params.get("samples", 24)))
     else:
         sc.eevee.taa_render_samples = max(4, min(32, int(params.get("samples", 12))))
         sc.eevee.use_raytracing = False
@@ -160,7 +177,7 @@ def main() -> None:
         cam.location = (cx, cy, cz)
         target.location = (cx * 0.95, 0.0, 0.05)
         sc.frame_set(fi)
-        sc.render.filepath = str(out_dir / f"frame_{fi:06d}.png")
+        sc.render.filepath = str(out_dir / f"frame_{fi:04d}.png")
         bpy.ops.render.render(write_still=True)
 
 

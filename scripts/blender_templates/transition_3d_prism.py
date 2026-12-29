@@ -18,6 +18,25 @@ def _hex_lin(val, default=(0.95, 0.78, 0.32)):
     return default
 
 
+def _configure_cycles_metal(sc, samples: int) -> None:
+    sc.render.engine = "CYCLES"
+    try:
+        prefs = bpy.context.preferences.addons["cycles"].preferences
+        prefs.compute_device_type = "METAL"
+        prefs.refresh_devices()
+        metal_used = False
+        for d in prefs.devices:
+            use_it = d.type == "METAL"
+            d.use = use_it
+            if use_it:
+                metal_used = True
+        sc.cycles.device = "GPU" if metal_used else "CPU"
+    except Exception:
+        sc.cycles.device = "CPU"
+    sc.cycles.samples = max(8, min(64, int(samples)))
+    sc.cycles.use_denoising = False
+
+
 def main() -> None:
     argv = sys.argv
     job = json.loads(Path(argv[argv.index("--") + 1]).read_text(encoding="utf-8"))
@@ -31,7 +50,9 @@ def main() -> None:
     sc = bpy.context.scene
     eng = str(job.get("render_engine") or "BLENDER_EEVEE")
     sc.render.engine = eng
-    if eng == "BLENDER_EEVEE":
+    if eng == "CYCLES":
+        _configure_cycles_metal(sc, int(params.get("samples", 16)))
+    elif eng == "BLENDER_EEVEE":
         sc.eevee.taa_render_samples = max(4, min(24, int(params.get("samples", 10))))
         sc.eevee.use_raytracing = False
 
@@ -76,7 +97,7 @@ def main() -> None:
             obj.rotation_euler = (0.0, 0.0, ang)
             obj.scale = (0.28 * math.sin(phase * math.pi) + 0.02, 0.14, 2.8)
         sc.frame_set(fi)
-        sc.render.filepath = str(out_dir / f"frame_{fi:06d}.png")
+        sc.render.filepath = str(out_dir / f"frame_{fi:04d}.png")
         bpy.ops.render.render(write_still=True)
 
 
