@@ -39,6 +39,7 @@ SUPPORTED_TEMPLATES = {
     "style_atome_stage": "style_atome_stage.py",
     "splat_camera_pass": "splat_camera_pass.py",
     "pbr_vfx_scene": "pbr_vfx_scene.py",
+    "photo_montage_3d": "photo_montage_3d.py",
 }
 
 

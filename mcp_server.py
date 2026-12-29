@@ -72,6 +72,7 @@ from engine.lipsync import analyze_lipsync
 from engine.mixed_media import track_video_planar, track_video_point
 from engine.motion_anchor import mcp_motion_anchor as run_mcp_motion_anchor
 from engine.character_engine import mcp_character_studio as run_mcp_character_studio
+from engine.photo_montage import mcp_photo_montage as run_mcp_photo_montage
 from engine.neural_depth import estimate_depth_map
 from engine.photo_scout import scout_photo_inbox
 from engine.preview import (
@@ -1469,6 +1470,13 @@ def tool_character_studio(args: dict) -> dict:
     return _text_res(env)
 
 
+def tool_photo_montage(args: dict) -> dict:
+    env, preview_im = run_mcp_photo_montage(args, root=ROOT)
+    if preview_im is not None:
+        return _img_res(preview_im, json.dumps(env, ensure_ascii=False, indent=2))
+    return _text_res(env)
+
+
 def tool_audit_film_seams(args: dict) -> dict:
     return _text_res(sqa_audit_film_seams(
         ROOT,
@@ -2695,6 +2703,23 @@ TOOLS = [
          "query": {"type": "string"},
          "resolvePaths": {"type": "boolean"},
          "libraryRoot": {"type": "string"}}}, tool_character_studio),
+    ("photo_montage", "2.5D & 3D Fotomontage-motor (photo_montage/1.0): depth_parallax_25d, polaroid_wall (Pillow 3D / Blender 5.3 Metal) og portal_zoom ind i video m. 60-frame batching og kontaktark.",
+     {"type": "object", "properties": {
+         "action": {"type": "string", "enum": ["presets", "preview", "render"], "default": "presets"},
+         "photoPaths": {"type": "array", "items": {"type": "string"}},
+         "mode": {"type": "string", "enum": ["depth_parallax_25d", "polaroid_wall", "portal_zoom"], "default": "depth_parallax_25d"},
+         "captions": {"type": "array", "items": {"type": "string"}},
+         "portalVideoPath": {"type": "string"},
+         "cameraMove": {"type": "string", "enum": ["push_in", "pull_out", "pan_lr", "orbit_soft"], "default": "push_in"},
+         "durationSec": {"type": "number", "default": 3.0},
+         "fps": {"type": "integer", "enum": list(ALLOWED_FPS), "default": 24},
+         "width": {"type": "integer", "default": 1080},
+         "height": {"type": "integer", "default": 1920},
+         "renderProfile": {"type": "string", "enum": ["proxy", "master"], "default": "proxy"},
+         "backend": {"type": "string", "enum": ["auto", "25d", "blender"], "default": "auto"},
+         "maxBatchFrames": {"type": "integer", "default": 60},
+         "outPath": {"type": "string"},
+         "outDir": {"type": "string"}}}, tool_photo_montage),
 ]
 
 FULL_TOOLS = TOOLS
@@ -2725,6 +2750,7 @@ COMPACT_TOOLS = [
     next(t for t in FULL_TOOLS if t[0] == "render_blender_clip"),
     next(t for t in FULL_TOOLS if t[0] == "motion_anchor"),
     next(t for t in FULL_TOOLS if t[0] == "character_studio"),
+    next(t for t in FULL_TOOLS if t[0] == "photo_montage"),
     ("render_cel_project", "Kompilér og render CelStudio-film (fra direction/directionPath, blueprint eller filmId) i proxy (540p/15fps) eller master.",
      {"type": "object", "properties": {
          "direction": {"type": "object"}, "directionPath": {"type": "string"},
