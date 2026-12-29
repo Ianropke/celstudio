@@ -62,6 +62,41 @@ def test_flow_bridge_prepare_calibrate_and_verify(tmp_path: Path) -> None:
     assert strip_im.size[0] > 0
 
 
+def test_estimate_subpixel_shift_textured_and_fail_closed(tmp_path: Path) -> None:
+    import numpy as np
+    from engine.flow_bridge import _probe_video, estimate_subpixel_shift_detail, estimate_subpixel_shift_px
+
+    rng = np.random.default_rng(42)
+    tex = rng.integers(30, 225, size=(120, 160, 3), dtype=np.uint8)
+    black = np.zeros_like(tex)
+    white = np.full_like(tex, 255)
+
+    # Identical textured -> 0.0 px
+    assert estimate_subpixel_shift_px(tex, tex.copy()) == 0.0
+
+    # Shifted textured by 2 px -> ~2.0 px
+    shifted = np.roll(tex, shift=2, axis=1)
+    est = estimate_subpixel_shift_px(tex, shifted)
+    assert est is not None and 1.5 <= est <= 2.5, est
+
+    # Black vs textured -> fail-closed None ("insufficient_texture")
+    val_bt, st_bt = estimate_subpixel_shift_detail(black, tex)
+    assert val_bt is None and st_bt == "insufficient_texture"
+
+    # Black vs white -> fail-closed None ("insufficient_texture")
+    val_bw, st_bw = estimate_subpixel_shift_detail(black, white)
+    assert val_bw is None and st_bw == "insufficient_texture"
+
+    # FPS resampling 30 -> 24 without target_duration_sec preserves clip duration
+    c30 = _make_color_clip(tmp_path / "c30.mp4", "#808080", dur=1.0, fps=30)
+    anc = _make_color_clip(tmp_path / "anc.mp4", "#808080", dur=0.4, fps=24)
+    man = prepare_flow_bridge(anc, anc, tmp_path / "m")
+    cal_out = tmp_path / "cal24.mp4"
+    res = calibrate_flow_bridge_clip(c30, man["exit_anchor_png"], man["entry_anchor_png"], cal_out, target_fps=24.0, match_grain=False)
+    assert res["streamed"] is True
+    assert abs(_probe_video(cal_out)["duration_sec"] - 1.0) < 0.15
+
+
 def test_mcp_flow_bridge_run_all(tmp_path: Path) -> None:
     inc = _make_color_clip(tmp_path / "inc.mp4", "#888888", dur=0.4)
     bridge = _make_color_clip(tmp_path / "bridge.mp4", "#555555", dur=0.4)
@@ -88,5 +123,6 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as td:
         p = Path(td)
         test_flow_bridge_prepare_calibrate_and_verify(p / "t1")
+        test_estimate_subpixel_shift_textured_and_fail_closed(p / "t3")
         test_mcp_flow_bridge_run_all(p / "t2")
     print("FLOW_BRIDGE_TESTS_OK")
