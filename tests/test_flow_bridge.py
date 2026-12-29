@@ -28,10 +28,35 @@ def _make_color_clip(path: Path, color: str, dur: float = 0.6, fps: int = 25, si
     return path
 
 
+def _make_textured_clip(path: Path, eq_filter: str = "", dur: float = 0.6, fps: int = 25, size: str = "160x120") -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    vf = f"format=yuv420p{',' + eq_filter if eq_filter else ''}"
+    # Generate a single rich textured PNG (static across frames so seam = 0 px with real FFT texture)
+    import numpy as np
+    from PIL import Image
+
+    rng = np.random.default_rng(7)
+    h, w = int(size.split("x")[1]), int(size.split("x")[0])
+    arr = rng.integers(50, 205, size=(h, w, 3), dtype=np.uint8)
+    png_p = path.with_suffix(".seed.png")
+    Image.fromarray(arr).save(png_p)
+    cmd = [
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+        "-loop", "1", "-framerate", str(fps), "-t", str(dur), "-i", str(png_p),
+        "-vf", vf,
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "ultrafast",
+        "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709",
+        str(path),
+    ]
+    subprocess.run(cmd, check=True, timeout=30)
+    png_p.unlink(missing_ok=True)
+    return path
+
+
 def test_flow_bridge_prepare_calibrate_and_verify(tmp_path: Path) -> None:
-    inc = _make_color_clip(tmp_path / "inc.mp4", "#C8A078", dur=0.5)
-    bridge = _make_color_clip(tmp_path / "bridge_raw.mp4", "#405060", dur=0.6)
-    out = _make_color_clip(tmp_path / "out.mp4", "#C8A078", dur=0.5)
+    inc = _make_textured_clip(tmp_path / "inc.mp4", dur=0.5)
+    bridge = _make_textured_clip(tmp_path / "bridge_raw.mp4", eq_filter="eq=brightness=-0.25", dur=0.5)
+    out = _make_textured_clip(tmp_path / "out.mp4", dur=0.5)
     work = tmp_path / "work"
 
     manifest = prepare_flow_bridge(inc, out, work, prompt_hint="Smooth match cut")
@@ -53,9 +78,10 @@ def test_flow_bridge_prepare_calibrate_and_verify(tmp_path: Path) -> None:
     assert abs(cal["entry_luma_after"] - manifest["exit_stats"]["luma_mean"]) < abs(cal["entry_luma_before"] - manifest["exit_stats"]["luma_mean"])
 
     metrics, strip_im = verify_flow_bridge_seam(inc, cal_mp4, out, work, max_jump_px=0.5, max_dluma=5.0)
-    assert metrics["entry_jump_px"] < 0.5
-    assert metrics["exit_jump_px"] < 0.5
-    assert metrics["passed"] is True
+    assert metrics["entry_jump_px"] is not None and metrics["entry_jump_px"] < 0.5, metrics
+    assert metrics["exit_jump_px"] is not None and metrics["exit_jump_px"] < 0.5, metrics
+    assert metrics["entry_shift_status"] in ("measured", "identical"), metrics
+    assert metrics["passed"] is True, metrics
     assert Path(metrics["seam_metrics_path"]).is_file()
     loaded = json.loads(Path(metrics["seam_metrics_path"]).read_text(encoding="utf-8"))
     assert loaded["passed"] is True
