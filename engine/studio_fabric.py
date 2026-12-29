@@ -29,6 +29,134 @@ OVERLAY_TEMPLATE_SCHEMA_VERSION = "overlay_template/1.0"
 MOTION_ANCHOR_SCHEMA_VERSION = "motion_anchor/1.0"
 CHARACTER_RIG_SCHEMA_VERSION = "character_rig/1.0"
 MOTION_PACK_SCHEMA_VERSION = "motion_pack/2.0"
+STYLE_PACK_SCHEMA_VERSION = "style_pack/1.0"
+
+STYLE_PACKS: dict[str, dict[str, Any]] = {
+    "wedding_editorial": {
+        "schemaVersion": STYLE_PACK_SCHEMA_VERSION,
+        "id": "wedding_editorial",
+        "name": "Wedding Editorial",
+        "description": "Varm, tidløs editorialbryllups-æstetik med creme/guld-palet, blød serif-typografi og diskret filmkorn.",
+        "palette": {
+            "bg": "#F4EFE6",
+            "fg": "#241F1C",
+            "accent": "#C9A36B",
+            "scrim": "#1F1B18",
+        },
+        "typography": {
+            "fontFamily": "baskerville_bold",
+            "titleSize": 54,
+            "subtitleSize": 24,
+            "letterSpacing": 0.14,
+        },
+        "grade": {
+            "lut": "warm_editorial",
+            "filmGrain": 2.4,
+            "targetLufs": -16.0,
+        },
+        "overlayTemplate": "editorial_callout",
+        "motionPackPreset": "wedding_handdrawn_frame",
+        "opticalTitleDefaults": {
+            "style": "cinema_70s",
+            "fadeInSec": 0.35,
+            "fadeOutSec": 0.35,
+            "bloom": 0.18,
+        },
+    },
+    "music_kinetic": {
+        "schemaVersion": STYLE_PACK_SCHEMA_VERSION,
+        "id": "music_kinetic",
+        "name": "Music Kinetic",
+        "description": "Højenergi beat-synkron stilpakke med dyb kontrast, neon-accent, kinetisk typografi og GLSL-puls.",
+        "palette": {
+            "bg": "#0F1219",
+            "fg": "#FFFFFF",
+            "accent": "#FF3366",
+            "secondary": "#00D4FF",
+            "scrim": "#05070A",
+        },
+        "typography": {
+            "fontFamily": "futura_bold",
+            "titleSize": 66,
+            "subtitleSize": 26,
+            "letterSpacing": 0.08,
+        },
+        "grade": {
+            "lut": "high_contrast_punch",
+            "filmGrain": 1.6,
+            "targetLufs": -14.0,
+        },
+        "overlayTemplate": "location_card",
+        "motionPackPreset": "music_shader_pulse",
+        "opticalTitleDefaults": {
+            "style": "default",
+            "fadeInSec": 0.12,
+            "fadeOutSec": 0.15,
+            "bloom": 0.30,
+        },
+    },
+    "youtube_editorial": {
+        "schemaVersion": STYLE_PACK_SCHEMA_VERSION,
+        "id": "youtube_editorial",
+        "name": "YouTube Editorial",
+        "description": "Skarp, læsbar 360px-optimeret explainer-stil med høj kontrast, rav-accent og rene kapitelkort.",
+        "palette": {
+            "bg": "#151922",
+            "fg": "#F7F8FA",
+            "accent": "#E6B84C",
+            "scrim": "#0B0E14",
+        },
+        "typography": {
+            "fontFamily": "helvetica_bold",
+            "titleSize": 58,
+            "subtitleSize": 26,
+            "letterSpacing": 0.04,
+        },
+        "grade": {
+            "lut": "clean_neutral",
+            "filmGrain": 0.8,
+            "targetLufs": -16.0,
+        },
+        "overlayTemplate": "chapter_card",
+        "motionPackPreset": "editorial_kinetic_ribbon",
+        "opticalTitleDefaults": {
+            "style": "default",
+            "fadeInSec": 0.20,
+            "fadeOutSec": 0.22,
+            "bloom": 0.08,
+        },
+    },
+}
+
+
+def list_style_packs() -> list[dict[str, Any]]:
+    """Return all canonical style_pack/1.0 definitions."""
+    return [json.loads(json.dumps(STYLE_PACKS[k])) for k in sorted(STYLE_PACKS)]
+
+
+def get_style_pack(pack_id: str) -> dict[str, Any]:
+    """Fetch a canonical style pack by ID or raise ValueError."""
+    key = str(pack_id or "").strip().lower()
+    if key not in STYLE_PACKS:
+        raise ValueError(f"Unknown style pack '{pack_id}'. Valid: {', '.join(sorted(STYLE_PACKS))}")
+    return json.loads(json.dumps(STYLE_PACKS[key]))
+
+
+def validate_style_pack(doc: dict[str, Any]) -> dict[str, Any]:
+    """Validate minimal contract for a style_pack/1.0 dictionary."""
+    if not isinstance(doc, dict):
+        raise ValueError("style_pack must be a dict.")
+    pid = slugify_id(doc.get("id") or "")
+    pal = doc.get("palette") or {}
+    typo = doc.get("typography") or {}
+    if not isinstance(pal, dict) or not pal.get("bg") or not pal.get("fg"):
+        raise ValueError("style_pack.palette must define 'bg' and 'fg'.")
+    if not isinstance(typo, dict) or not typo.get("fontFamily"):
+        raise ValueError("style_pack.typography must define 'fontFamily'.")
+    out = dict(doc)
+    out["schemaVersion"] = STYLE_PACK_SCHEMA_VERSION
+    out["id"] = pid
+    return out
 MOTION_PACK_LAYER_TYPES: tuple[str, ...] = (
     "kinetic_type",
     "svg_path",
