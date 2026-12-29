@@ -206,12 +206,13 @@ def test_mcp_dispatch_and_vfx_docs_mirrored() -> None:
     assert inv_doc.is_file() and inv_doc.stat().st_size > 200
     assert skill_doc.is_file() and skill_doc.stat().st_size > 200
 
-    # MCP compact profile still exposes exactly 5 tools while dispatching new tools
+    # MCP compact profile exposes exactly 6 tools (incl. motion_anchor) while dispatching new tools
     old_prof = os.environ.get("STUDIO_MCP_PROFILE")
     try:
         os.environ["STUDIO_MCP_PROFILE"] = "compact"
         tools_c = mcp_server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})["result"]["tools"]
-        assert len(tools_c) == 5
+        assert len(tools_c) == 6
+        assert "motion_anchor" in {t["name"] for t in tools_c}
 
         resp = mcp_server.handle_request(
             {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "studio_preflight", "arguments": {"minFreeGb": 0.01}}}
