@@ -133,8 +133,12 @@ def _nearest_map_path(mapping: dict[str, str], t_sec: float, track_fps: float, a
     best_key = min(mapping.keys(), key=lambda k: abs(int(k) - target_idx) if str(k).isdigit() else 10**9)
     raw = mapping[best_key]
     p = Path(raw)
-    if not p.is_absolute() and anchor_dir is not None:
-        p = (anchor_dir / raw).resolve()
+    if anchor_dir is not None:
+        anchor_abs = anchor_dir.resolve()
+        cand = p.resolve() if p.is_absolute() else (anchor_abs / raw).resolve()
+        if not cand.is_relative_to(anchor_abs):
+            return None
+        return cand if cand.is_file() else None
     return p if p.is_file() else None
 
 
@@ -603,9 +607,12 @@ def build_motion_anchor(
         },
         "previewSheetPath": str(preview_p),
     }
+    sheet, preview_meta = render_anchor_preview_sheet(
+        {**raw_doc, "anchorDir": str(adir), "resolvedFrameMap": {k: str((adir / v).resolve()) for k, v in frame_map.items()}, "resolvedDepthMap": {k: str((adir / v).resolve()) for k, v in depth_map.items()}},
+        out_path=preview_p,
+    )
     store.save(raw_doc)
     loaded = store.load(aid, resolve_paths=True)
-    sheet, preview_meta = render_anchor_preview_sheet(loaded, out_path=preview_p)
     return {
         "anchor": loaded,
         "previewSheetPath": str(preview_p),

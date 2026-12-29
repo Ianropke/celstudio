@@ -268,6 +268,39 @@ def _fmt_lrc_time(sec: float) -> str:
     return f"{mm:02d}:{rem:05.2f}"
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    path = Path(path).resolve()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{id(text)}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _safe_json_for_script(obj: Any) -> str:
+    return (
+        json.dumps(obj, ensure_ascii=False)
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
+
+
+def _validate_hex_color(val: str, default: str) -> str:
+    import re
+
+    s = str(val or "").strip()
+    if re.fullmatch(r"#[0-9a-fA-F]{3,8}", s):
+        return s
+    return default
+
+
+def _sanitize_lrc_token(val: Any) -> str:
+    s = str(val or "").replace("\r", " ").replace("\n", " ")
+    s = s.replace("<", "").replace(">", "")
+    return s.strip()
+
+
 def export_lyrics_lrc(aligned_data: dict[str, Any], out_lrc: str | Path | None = None) -> str:
     """Export word/line aligned lyrics JSON (`lyrics_map/1.0`) to editable LRC format."""
     rows: list[str] = []
@@ -275,15 +308,13 @@ def export_lyrics_lrc(aligned_data: dict[str, Any], out_lrc: str | Path | None =
         t0 = _fmt_lrc_time(float(ln.get("start_sec") or 0.0))
         words = ln.get("words") or []
         if words:
-            w_parts = [f"<{_fmt_lrc_time(float(w.get('start_sec') or 0.0))}>{w.get('word', '')}" for w in words]
+            w_parts = [f"<{_fmt_lrc_time(float(w.get('start_sec') or 0.0))}>{_sanitize_lrc_token(w.get('word', ''))}" for w in words]
             rows.append(f"[{t0}] " + " ".join(w_parts))
         else:
-            rows.append(f"[{t0}] {str(ln.get('text') or '').strip()}")
+            rows.append(f"[{t0}] {_sanitize_lrc_token(ln.get('text') or '')}")
     lrc_text = "\n".join(rows) + ("\n" if rows else "")
     if out_lrc is not None:
-        p = Path(out_lrc).resolve()
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(lrc_text, encoding="utf-8")
+        _atomic_write_text(Path(out_lrc), lrc_text)
     return lrc_text
 
 
@@ -292,7 +323,7 @@ def parse_lyrics_lrc(lrc_text: str) -> dict[str, Any]:
     import re
 
     line_re = re.compile(r"^\[(\d+):(\d+(?:\.\d+)?)\]\s*(.*)$")
-    word_re = re.compile(r"<(\d+):(\d+(?:\.\d+)?)>([^<\s]+)")
+    word_re = re.compile(r"<(\d+):(\d+(?:\.\d+)?)>([^<]+)")
     lines: list[dict[str, Any]] = []
     for raw in str(lrc_text or "").splitlines():
         m = line_re.match(raw.strip())
@@ -303,10 +334,13 @@ def parse_lyrics_lrc(lrc_text: str) -> dict[str, Any]:
         words: list[dict[str, Any]] = []
         for wm in word_re.finditer(body):
             ws = int(wm.group(1)) * 60.0 + float(wm.group(2))
-            words.append({"word": wm.group(3), "start_sec": round(ws, 3), "end_sec": round(ws + 0.35, 3), "prob": 1.0})
+            w_txt = wm.group(3).strip()
+            if not w_txt:
+                continue
+            words.append({"word": w_txt, "start_sec": round(ws, 3), "end_sec": round(ws + 0.35, 3), "prob": 1.0})
         for i in range(len(words) - 1):
             words[i]["end_sec"] = max(words[i]["start_sec"] + 0.05, words[i + 1]["start_sec"])
-        plain = word_re.sub(r"\3", body).strip() if words else body
+        plain = " ".join(w["word"] for w in words).strip() if words else body
         t1 = words[-1]["end_sec"] if words else round(t0 + 2.0, 3)
         lines.append({
             "id": f"l{len(lines) + 1:02d}",
@@ -332,21 +366,26 @@ def build_lyrics_web_overlay(
     text_color: str = "#FFFFFF",
     out_html: str | Path | None = None,
 ) -> str:
-    """Build a strictly offline HTML/SVG Web Overlay driven deterministically by `__setTime(t)`."""
-    lines_json = json.dumps(aligned_data.get("lines") or [], ensure_ascii=False)
+    """Build a strictly offline HTML/SVG Web Overlay driven deterministically by `__STUDIO_RENDER_FRAME__`."""
+    import html as _html
+
+    lines_json = _safe_json_for_script(aligned_data.get("lines") or [])
+    safe_style = _html.escape(str(style or "kinetic_karaoke"), quote=True)
+    safe_accent = _validate_hex_color(accent_color, "#E6B84C")
+    safe_text = _validate_hex_color(text_color, "#FFFFFF")
     html = f"""<!DOCTYPE html>
 <html lang="da">
 <head><meta charset="utf-8" />
 <style>
   html, body {{ margin: 0; padding: 0; overflow: hidden; background: transparent; width: 100%; height: 100%; font-family: system-ui, -apple-system, sans-serif; }}
-  #cap {{ position: absolute; left: 6%; right: 6%; bottom: 11%; text-align: center; font-weight: 800; font-size: clamp(24px, 5vw, 56px); line-height: 1.18; color: {text_color}; text-shadow: 0 3px 14px rgba(0,0,0,0.72); }}
+  #cap {{ position: absolute; left: 6%; right: 6%; bottom: 11%; text-align: center; font-weight: 800; font-size: clamp(24px, 5vw, 56px); line-height: 1.18; color: {safe_text}; text-shadow: 0 3px 14px rgba(0,0,0,0.72); }}
   .w {{ display: inline-block; margin: 0 0.14em; transition: none; }}
-  .active {{ color: {accent_color}; transform: scale(1.08); }}
+  .active {{ color: {safe_accent}; transform: scale(1.08); }}
   .past {{ opacity: 0.92; }}
   .future {{ opacity: 0.45; }}
 </style>
 </head>
-<body data-style="{style}">
+<body data-style="{safe_style}">
 <div id="cap"></div>
 <script>
 const LINES = {lines_json};
@@ -358,21 +397,22 @@ window.__setTime = function(tSec) {{
   if (ln.words && ln.words.length) {{
     el.innerHTML = ln.words.map(w => {{
       const cls = t >= w.start_sec && t <= w.end_sec ? "active" : (t > w.end_sec ? "past" : "future");
-      const esc = String(w.word || "").replace(/&/g,"&amp;").replace(/</g,"&lt;");
+      const esc = String(w.word || "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;").replace(/'/g,"&#39;");
       return `<span class="w ${{cls}}">${{esc}}</span>`;
     }}).join("");
   }} else {{
     el.textContent = String(ln.text || "");
   }}
 }};
+window.__STUDIO_RENDER_FRAME__ = function(ctx) {{
+  window.__setTime(((ctx && ctx.tMs) || 0) / 1000.0);
+}};
 window.__setTime(0);
 </script>
 </body></html>
 """
     if out_html is not None:
-        p = Path(out_html).resolve()
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(html, encoding="utf-8")
+        _atomic_write_text(Path(out_html), html)
     return html
 
 

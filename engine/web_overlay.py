@@ -208,28 +208,43 @@ def eval_audio_envelopes(
     t = max(0.0, float(t_sec))
     out: dict[str, float] = {"bass": 0.0, "snare": 0.0, "high": 0.0, "vocal": 0.0}
 
-    # Explicit curve dict takes priority (format: {"bass": [{"t": 0.0, "v": 0.5}, ...], ...})
+    # Explicit curve dict takes priority.
+    # Supports BOTH:
+    # - list-of-dicts: {"bass": [{"t": 0.0, "v": 0.5}, ...], ...}
+    # - flat arrays from extract_audio_envelopes(): {"fps": 25.0, "times_sec": [...], "bass": [0.9, ...], ...}
     if isinstance(envelopes, dict):
+        saw_explicit_channel = False
+        times_arr = envelopes.get("times_sec")
+        env_fps = float(envelopes.get("fps") or 0.0)
         for ch in ("bass", "snare", "high", "vocal"):
             curve = envelopes.get(ch)
-            if isinstance(curve, list) and curve:
+            if not isinstance(curve, list) or not curve:
+                continue
+            pts: list[tuple[float, float]] = []
+            if isinstance(curve[0], dict):
                 pts = sorted(
                     (float(p.get("t", p.get("time_sec", 0.0))), float(p.get("v", p.get("value", 0.0))))
                     for p in curve
                     if isinstance(p, dict)
                 )
-                if pts:
-                    if t <= pts[0][0]:
-                        out[ch] = max(0.0, min(1.0, pts[0][1]))
-                    elif t >= pts[-1][0]:
-                        out[ch] = max(0.0, min(1.0, pts[-1][1]))
-                    else:
-                        for (t0, v0), (t1, v1) in zip(pts, pts[1:]):
-                            if t0 <= t <= t1:
-                                u = (t - t0) / max(1e-5, t1 - t0)
-                                out[ch] = max(0.0, min(1.0, v0 + (v1 - v0) * u))
-                                break
-        if any(v > 0.0 for v in out.values()):
+            elif isinstance(curve[0], (int, float)):
+                if isinstance(times_arr, list) and len(times_arr) == len(curve):
+                    pts = sorted((float(ts), float(val)) for ts, val in zip(times_arr, curve))
+                elif env_fps > 0.0:
+                    pts = [(i / env_fps, float(val)) for i, val in enumerate(curve)]
+            if pts:
+                saw_explicit_channel = True
+                if t <= pts[0][0]:
+                    out[ch] = max(0.0, min(1.0, pts[0][1]))
+                elif t >= pts[-1][0]:
+                    out[ch] = max(0.0, min(1.0, pts[-1][1]))
+                else:
+                    for (t0, v0), (t1, v1) in zip(pts, pts[1:]):
+                        if t0 <= t <= t1:
+                            u = (t - t0) / max(1e-5, t1 - t0)
+                            out[ch] = max(0.0, min(1.0, v0 + (v1 - v0) * u))
+                            break
+        if saw_explicit_channel:
             return {k: round(v, 4) for k, v in out.items()}
 
     if not beat_map:
@@ -357,6 +372,8 @@ def compute_overlay_cache_key(
     beat_map: dict[str, Any] | None = None,
     timeline_offset_ms: float = 0.0,
     render_scale: int = 1,
+    audio_envelopes: dict[str, Any] | None = None,
+    motion_anchor: dict[str, Any] | None = None,
 ) -> str:
     """Compute SHA-256 content-addressed cache key for a deterministic web overlay render."""
     h = hashlib.sha256()
@@ -389,6 +406,10 @@ def compute_overlay_cache_key(
             "snares": beat_map.get("snare_hits_sec"),
             "bands": beat_map.get("band_energy_curve"),
         }
+    if audio_envelopes is not None:
+        meta["audioEnvelopes"] = audio_envelopes
+    if motion_anchor is not None:
+        meta["motionAnchor"] = motion_anchor
     if int(render_scale or 1) != 1:
         meta["renderScale"] = int(render_scale)
     h.update(b"\x00")
@@ -829,10 +850,10 @@ class _CDPSession:
             req_id = params.get("requestId")
             url = str((params.get("request") or {}).get("url") or "")
             if req_id:
-                low = url.lower()
-                if low.startswith(_BLOCKED_SCHEMES):
+                allowed, reason = _handle_fetch_request_paused(url, getattr(self, "_allowed_file_dirs", []))
+                if not allowed:
                     self.blocked_urls.append(url)
-                    self._send_noreply("Fetch.failRequest", {"requestId": req_id, "errorReason": "BlockedByClient"})
+                    self._send_noreply("Fetch.failRequest", {"requestId": req_id, "errorReason": reason})
                 else:
                     self._send_noreply("Fetch.continueRequest", {"requestId": req_id})
         elif method == "Runtime.exceptionThrown":
@@ -862,7 +883,9 @@ class _CDPSession:
     def load_template(self, html_path: Path, library_root: str | Path | None = None) -> None:
         self._loaded = False
         self.js_exceptions.clear()
-        self.call("Page.navigate", {"url": Path(html_path).resolve().as_uri()})
+        tpl_resolved = Path(html_path).resolve()
+        self._allowed_file_dirs = [tpl_resolved.parent, *_font_dirs_for_library(library_root)]
+        self.call("Page.navigate", {"url": tpl_resolved.as_uri()})
         deadline = time.monotonic() + self.timeout
         while not self._loaded and time.monotonic() < deadline:
             assert self._ws is not None
@@ -942,6 +965,53 @@ class _CDPSession:
 
 # ---------- Public Deterministic Overlay API ----------
 
+def _is_allowed_file_url(url: str, allowed_dirs: list[Path]) -> bool:
+    """Return True only when a `file://` URL resolves inside one of `allowed_dirs`."""
+    parsed = urllib.parse.urlparse(str(url or ""))
+    if parsed.scheme.lower() != "file":
+        return False
+    raw_path = urllib.parse.unquote(parsed.path or "")
+    if not raw_path:
+        return False
+    try:
+        resolved = Path(raw_path).resolve()
+    except OSError:
+        return False
+    for ad in allowed_dirs:
+        try:
+            if resolved.is_relative_to(Path(ad).resolve()):
+                return True
+        except (OSError, ValueError):
+            continue
+    return False
+
+
+def _handle_fetch_request_paused(
+    url: str,
+    allowed_file_dirs: list[Path],
+) -> tuple[bool, str]:
+    """Decide whether CDP Fetch.requestPaused allows `url`. Returns (allow, reason)."""
+    low = str(url or "").lower()
+    if low.startswith(_BLOCKED_SCHEMES):
+        return False, "BlockedByClient"
+    if low.startswith("file:"):
+        if not allowed_file_dirs or not _is_allowed_file_url(url, allowed_file_dirs):
+            return False, "AccessDenied"
+    return True, ""
+
+
+def _font_dirs_for_library(library_root: str | Path | None = None) -> list[Path]:
+    dirs: list[Path] = []
+    if library_root is not None:
+        d = Path(library_root).expanduser().resolve() / "fonts"
+        if d.is_dir():
+            dirs.append(d)
+    default_d = Path.home() / "StudioLibrary" / "fonts"
+    if default_d.is_dir():
+        dirs.append(default_d.resolve())
+    return dirs
+
+
 def _infer_aspect(width: int, height: int, aspect: str = "") -> str:
     if aspect:
         return str(aspect)
@@ -1001,6 +1071,8 @@ def render_web_overlay_sequence(
         beat_map=beat_map,
         timeline_offset_ms=timeline_offset_ms,
         render_scale=r_scale,
+        audio_envelopes=audio_envelopes,
+        motion_anchor=motion_anchor,
     )
     root_cache = Path(cache_dir).expanduser().resolve() if cache_dir else Path(tempfile.gettempdir()) / "studio_overlay_cache"
     entry_dir = root_cache / cache_key[:24]
