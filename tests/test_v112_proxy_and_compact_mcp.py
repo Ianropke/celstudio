@@ -451,17 +451,23 @@ def test_compact_mcp_profile_and_dispatch() -> None:
             root = Path(td)
             mcp_server.ROOT = str(root)
 
-            # 1) Unset STUDIO_MCP_PROFILE -> defaults to compact (7 tools)
+            # 1) Unset STUDIO_MCP_PROFILE -> defaults to production (13 tools, within 12-16)
             os.environ.pop("STUDIO_MCP_PROFILE", None)
             init_c = mcp_server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
             assert init_c["result"]["serverInfo"]["version"] == "11.2.0"
 
             tools_compact = mcp_server.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})["result"]["tools"]
             compact_names = {t["name"] for t in tools_compact}
-            assert compact_names == expected_compact, f"Unexpected compact tools: {sorted(compact_names)}"
+            assert compact_names == expected_compact, f"Unexpected production tools: {sorted(compact_names)}"
             assert len(tools_compact) == 13
+            assert 12 <= len(tools_compact) <= 16
 
-            # Unrecognized profile also falls back safely to compact
+            # Explicit compact profile also works
+            os.environ["STUDIO_MCP_PROFILE"] = "compact"
+            tools_exp_compact = mcp_server.handle_request({"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}})["result"]["tools"]
+            assert {t["name"] for t in tools_exp_compact} == expected_compact
+
+            # Unrecognized profile also falls back safely to production
             os.environ["STUDIO_MCP_PROFILE"] = "invalid_profile"
             tools_fallback = mcp_server.handle_request({"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}})["result"]["tools"]
             assert {t["name"] for t in tools_fallback} == expected_compact
