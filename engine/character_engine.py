@@ -215,8 +215,9 @@ def render_character_preview_sheet(
     title = f"Character Rig · {character_doc.get('id', '?')} · style={rig.get('style', 'legacy')}"
     dr.text((16, 18), title, fill=(242, 238, 228), font=font)
 
-    # Palette swatches in header
-    palette = rig.get("palette") or character_doc.get("palette") or []
+    # Palette swatches in header (supports both list of hex strings and legacy dict palettes)
+    raw_pal = rig.get("palette") or character_doc.get("palette") or []
+    palette = list(raw_pal.values()) if isinstance(raw_pal, dict) else list(raw_pal)
     sx = sheet.size[0] - 24
     for hex_c in reversed(palette[:5]):
         try:
