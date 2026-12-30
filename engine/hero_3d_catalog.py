@@ -215,7 +215,7 @@ def render_hero_3d_asset(
     render_profile: str = "proxy",
     transparent_rgba: bool = True,
     max_batch_frames: int = MAX_BATCH_FRAMES,
-    use_blender: bool = False,
+    use_blender: bool | None = None,
     allow_fallback: bool = True,
     out_path: str | Path | None = None,
     out_dir: str | Path | None = None,
@@ -251,13 +251,14 @@ def render_hero_3d_asset(
     sample_idx = sorted({0, n_frames // 2, n_frames - 1})
 
     blender_bin = find_blender_binary()
+    want_blender = bool(blender_bin) if use_blender is None else bool(use_blender)
     backend_used = "software_3d_fallback"
     is_fallback = True
     sample_imgs: dict[int, Image.Image] = {}
     out_paths: list[str] = []
     out_video_path: str | None = None
 
-    if use_blender and blender_bin:
+    if want_blender and blender_bin:
         res = render_blender_clip(
             tid,
             params=merged_params,
@@ -389,7 +390,7 @@ def mcp_hero_3d_asset(args: dict[str, Any], root: str | Path | None = None) -> t
                 render_profile=str(args.get("renderProfile") or "proxy"),
                 transparent_rgba=bool(args.get("transparentRgba", True)),
                 max_batch_frames=int(args.get("maxBatchFrames", MAX_BATCH_FRAMES)),
-                use_blender=bool(args.get("useBlender", False)),
+                use_blender=args.get("useBlender"),
                 allow_fallback=bool(args.get("allowFallback", True)),
                 out_path=args.get("outPath") if action == "render" else None,
                 out_dir=args.get("outDir") if action == "render" else None,
