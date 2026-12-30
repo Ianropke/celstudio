@@ -220,6 +220,7 @@ def render_photo_montage(
     sample_indices = sorted({0, n_frames // 2, n_frames - 1})
     seam_drift_px: float | None = None
     backend_used = "software_25d"
+    depth_backend: str | None = None
 
     # Optional real Blender 5.3+ Metal path for polaroid_wall when explicitly requested
     if eff_mode == "polaroid_wall" and str(backend).lower() == "blender" and find_blender_binary():
@@ -278,28 +279,12 @@ def render_photo_montage(
         import gc
 
         if eff_mode == "depth_parallax_25d":
-            # Depth-slice primary photo into bg/mid/fg planes (heavy_compute_guard inside)
-            slices_dir = td_path / "slices"
-            with Image.open(photos[0]) as src_im:
-                fitted = _cover_fit(src_im, (eff_w, eff_h))
-            hero_p = td_path / "hero_fit.png"
-            fitted.save(hero_p)
-            with heavy_compute_guard("montage_depth_slice", studio="celstudio"):
-                sl = slice_photo_depth_layers(str(hero_p), str(slices_dir))
-            layers_map = sl.get("layers") or {}
-            bg_raw = sl.get("layerBg") or layers_map.get("background") or hero_p
-            fg_raw = sl.get("layerFg") or layers_map.get("foreground") or ""
-            bg_p = Path(bg_raw)
-            fg_p = Path(fg_raw) if fg_raw else Path("")
-            with Image.open(bg_p) as bim:
-                bg_rgba = bim.convert("RGBA")
-            fg_rgba = None
-            if fg_raw and fg_p.is_file():
-                with Image.open(fg_p) as fim:
-                    fg_rgba = fim.convert("RGBA")
-
-            for i in range(n_frames):
-                u = _ease_smoothstep(i / max(1, n_frames - 1))
+            # Depth-slice every photo into bg/fg planes with CoreML Depth V2 (heavy_compute_guard inside)
+            def _render_parallax_for_slice(
+                bg_rgba: Image.Image,
+                fg_rgba: Image.Image | None,
+                u: float,
+            ) -> Image.Image:
                 if camera_move == "pull_out":
                     u_z = 1.0 - u
                     pan = (u - 0.5) * eff_w * 0.04
@@ -315,15 +300,93 @@ def render_photo_montage(
 
                 bg_z = 1.02 + 0.10 * u_z
                 fg_z = 1.00 + 0.24 * u_z
-                frame = _scale_crop(bg_rgba.convert("RGB"), bg_z, pan * 0.35, -u_z * eff_h * 0.015, (eff_w, eff_h)).convert("RGBA")
+                fr = _scale_crop(bg_rgba.convert("RGB"), bg_z, pan * 0.35, -u_z * eff_h * 0.015, (eff_w, eff_h)).convert("RGBA")
                 if fg_rgba is not None:
                     fg_w = max(2, int(round(eff_w * fg_z)))
                     fg_h = max(2, int(round(eff_h * fg_z)))
                     fg_s = fg_rgba.resize((fg_w, fg_h), Image.Resampling.BILINEAR)
                     px = int(round((eff_w - fg_w) * 0.5 - pan * 0.75))
                     py = int(round((eff_h - fg_h) * 0.5 + u_z * eff_h * 0.01))
-                    frame.alpha_composite(fg_s, (px, py))
-                rgb = frame.convert("RGB")
+                    fr.alpha_composite(fg_s, (px, py))
+                return fr.convert("RGB")
+
+            n_photos = len(photos)
+            # Slice all photos up front (RAM-bounded: keep only paths or small RGBA planes one segment at a time)
+            seg_slices_meta: list[tuple[str, str | None]] = []
+            slice_backends: list[str] = []
+            for pi in range(n_photos):
+                sdir = td_path / f"slices_{pi}"
+                with Image.open(photos[pi]) as src_im:
+                    fitted = _cover_fit(src_im, (eff_w, eff_h))
+                hero_p = td_path / f"hero_fit_{pi}.png"
+                fitted.save(hero_p)
+                with heavy_compute_guard("montage_depth_slice", studio="celstudio"):
+                    sl = slice_photo_depth_layers(str(hero_p), str(sdir), use_neural_depth=True)
+                d_back = sl.get("depthBackend") or sl.get("backend")
+                if d_back:
+                    slice_backends.append(str(d_back))
+                layers_map = sl.get("layers") or {}
+                bg_raw = str(sl.get("layerBg") or layers_map.get("background") or hero_p)
+                fg_raw = str(sl.get("layerFg") or layers_map.get("foreground") or "")
+                seg_slices_meta.append((bg_raw, fg_raw if (fg_raw and Path(fg_raw).is_file()) else None))
+                del fitted
+            gc.collect()
+
+            if slice_backends and all(b == "coreml_depth_anything_v2" for b in slice_backends):
+                depth_backend = "coreml_depth_anything_v2"
+                backend_used = "coreml_depth_25d"
+            elif slice_backends:
+                depth_backend = slice_backends[0]
+                backend_used = "software_25d"
+
+            # Partition n_frames evenly across n_photos segments
+            seg_ranges: list[tuple[int, int]] = []
+            for pi in range(n_photos):
+                s0 = (pi * n_frames) // n_photos
+                s1 = ((pi + 1) * n_frames) // n_photos
+                if s1 <= s0:
+                    s1 = min(n_frames, s0 + 1)
+                seg_ranges.append((s0, s1))
+
+            min_seg_len = max(1, min(s1 - s0 for s0, s1 in seg_ranges))
+            xfade = min(4, max(1, min_seg_len // 4)) if n_photos > 1 else 0
+
+            def _open_slice_pair(idx: int) -> tuple[Image.Image, Image.Image | None]:
+                bg_p, fg_p = seg_slices_meta[idx]
+                with Image.open(bg_p) as bim:
+                    b_im = bim.convert("RGBA")
+                f_im = None
+                if fg_p:
+                    with Image.open(fg_p) as fim:
+                        f_im = fim.convert("RGBA")
+                return b_im, f_im
+
+            cur_idx = -1
+            cur_pair: tuple[Image.Image, Image.Image | None] = (Image.new("RGBA", (eff_w, eff_h)), None)
+            prev_pair: tuple[Image.Image, Image.Image | None] | None = None
+            prev_idx = -1
+
+            for i in range(n_frames):
+                seg_idx = n_photos - 1
+                for pi, (s0, s1) in enumerate(seg_ranges):
+                    if s0 <= i < s1:
+                        seg_idx = pi
+                        break
+                s0, s1 = seg_ranges[seg_idx]
+                u = _ease_smoothstep((i - s0) / max(1, (s1 - s0) - 1))
+
+                if seg_idx != cur_idx:
+                    prev_pair = cur_pair if cur_idx >= 0 else None
+                    prev_idx = cur_idx
+                    cur_pair = _open_slice_pair(seg_idx)
+                    cur_idx = seg_idx
+
+                rgb = _render_parallax_for_slice(cur_pair[0], cur_pair[1], u)
+                if xfade > 0 and prev_pair is not None and prev_idx >= 0 and (i - s0) < xfade:
+                    alpha = (i - s0 + 1) / float(xfade + 1)
+                    prev_rgb = _render_parallax_for_slice(prev_pair[0], prev_pair[1], 1.0)
+                    rgb = Image.blend(prev_rgb, rgb, alpha)
+
                 if need_disk_frames:
                     rgb.save(frames_dir / f"f_{i:04d}.png")
                 if i in sample_indices:
@@ -429,6 +492,7 @@ def render_photo_montage(
             "schemaVersion": MONTAGE_SCHEMA_VERSION,
             "mode": eff_mode,
             "backendUsed": backend_used,
+            "depthBackend": depth_backend,
             "renderProfile": profile,
             "width": eff_w,
             "height": eff_h,
