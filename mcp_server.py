@@ -2801,7 +2801,7 @@ TOOLS = [
          "beatMap": {"type": "object"},
          "audioEnvelopes": {"type": "object"},
          "motionAnchor": {"type": ["string", "object"]},
-         "preferChrome": {"type": "boolean", "default": False},
+         "preferChrome": {"type": "boolean", "default": True},
          "outDir": {"type": "string"},
          "query": {"type": "string"},
          "libraryRoot": {"type": "string"}}}, tool_motion_pack),
