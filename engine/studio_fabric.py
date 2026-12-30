@@ -1479,13 +1479,16 @@ def validate_motion_pack(doc: dict[str, Any]) -> dict[str, Any]:
         if out_ms is not None and out_ms <= in_ms:
             raise ValueError(f"motion_pack layer '{lid}' outMs must be > inMs.")
         bindings = dict(lay.get("bindings") or {})
+        props = dict(lay.get("props") or {})
+        if ltype == "kinetic_type" and not str(props.get("text") or "").strip():
+            raise ValueError(f"motion_pack kinetic_type layer '{lid}' requires non-empty props.text.")
         layers.append({
             "id": lid,
             "type": ltype,
             "inMs": round(in_ms, 2),
             "outMs": round(out_ms, 2) if out_ms is not None else None,
             "opacity": max(0.0, min(1.0, float(lay.get("opacity", 1.0) if lay.get("opacity") is not None else 1.0))),
-            "props": dict(lay.get("props") or {}),
+            "props": props,
             "bindings": bindings,
         })
     return {
