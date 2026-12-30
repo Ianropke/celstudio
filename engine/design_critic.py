@@ -375,7 +375,10 @@ def run_design_critique(
         fg_rgb = _parse_hex_rgb(str(ov.get("color") or "#FFFFFF"))
         measured_from_frame = False
         if frame_arrays:
-            fr = frame_arrays[min(len(frame_arrays) - 1, i)]
+            sel_idx = min(len(frame_arrays) - 1, i)
+            if len(frame_arrays) > 1 and float(frame_metrics[sel_idx]["luma_mean"]) < 12.0:
+                sel_idx = max(range(len(frame_metrics)), key=lambda idx: float(frame_metrics[idx]["luma_mean"]))
+            fr = frame_arrays[sel_idx]
             fh, fw, _ = fr.shape
             px0 = max(0, min(fw - 1, int(box[0] * fw)))
             px1 = max(px0 + 1, min(fw, int(box[2] * fw)))
@@ -524,6 +527,7 @@ def run_design_critique(
         "issues": issues,
         "rfc6902_patches": deduped_patches,
         "frame_metrics": frame_metrics,
+        "frames_sampled": len(frame_arrays),
         "face_box_count": len(face_boxes),
     }
 
