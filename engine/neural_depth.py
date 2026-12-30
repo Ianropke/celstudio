@@ -6,17 +6,37 @@ import sys
 import numpy as np
 from PIL import Image, ImageFilter
 
+from pathlib import Path
+
 from engine.studio_fabric import heavy_compute_guard
 
 ENGINE_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
+def _candidate_roots(root: str | None = None) -> list[str]:
+    """Return deduplicated candidate runtime roots in lookup priority order."""
+    raw: list[str] = []
+    if root:
+        raw.append(str(root))
+    raw.append(ENGINE_ROOT)
+    lib_dir = os.environ.get("STUDIO_LIBRARY_DIR", "").strip()
+    if lib_dir:
+        raw.append(str(Path(lib_dir).expanduser().resolve().parent))
+    raw.append(os.path.expanduser("~/CelStudio"))
+    seen: set[str] = set()
+    out: list[str] = []
+    for entry in raw:
+        norm = os.path.abspath(os.path.expanduser(entry))
+        if norm not in seen and os.path.isdir(norm):
+            seen.add(norm)
+            out.append(norm)
+    return out
+
+
 def ensure_depth_binary(root: str | None = None) -> str | None:
     """Return compiled bin/depth_anything path, compiling scripts/depth_anything.swift on macOS if missing/stale."""
-    bases = [root, ENGINE_ROOT] if root else [ENGINE_ROOT]
+    bases = _candidate_roots(root)
     for b in bases:
-        if not b:
-            continue
         bin_p = os.path.join(b, "bin", "depth_anything")
         swift_p = os.path.join(b, "scripts", "depth_anything.swift")
         if os.path.exists(bin_p) and os.access(bin_p, os.X_OK):
@@ -25,8 +45,6 @@ def ensure_depth_binary(root: str | None = None) -> str | None:
     if sys.platform != "darwin":
         return None
     for b in bases:
-        if not b:
-            continue
         swift_p = os.path.join(b, "scripts", "depth_anything.swift")
         if os.path.exists(swift_p):
             bin_p = os.path.join(b, "bin", "depth_anything")
@@ -53,10 +71,7 @@ def find_depth_model(root: str | None = None) -> str | None:
             cand = os.path.join(env_dir, name)
             if os.path.exists(cand):
                 return cand
-    bases = [root, ENGINE_ROOT] if root else [ENGINE_ROOT]
-    for b in bases:
-        if not b:
-            continue
+    for b in _candidate_roots(root):
         for name in ("DepthAnythingV2SmallF16.mlmodelc", "DepthAnythingV2SmallF16.mlpackage"):
             cand = os.path.join(b, "models", name)
             if os.path.exists(cand):
