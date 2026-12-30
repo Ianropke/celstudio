@@ -10,6 +10,8 @@ CUT_DEV="${CUT_DEV:-$HOME/dev/cutstudio}"
 CEL_LIVE="${CEL_LIVE:-$HOME/CelStudio}"
 CUT_LIVE="${CUT_LIVE:-$HOME/CutStudio}"
 FILMPROJKET_AGENTS="${FILMPROJKET_AGENTS:-/Users/ianropke/Downloads/filmprojket/.agents}"
+GLOBAL_SKILL_DIR="${GLOBAL_SKILL_DIR:-$HOME/.agents/skills/kreativ-indsparker}"
+GLOBAL_AGENT_FILE="${GLOBAL_AGENT_FILE:-$HOME/.gemini/config/agents/kreativ-indsparker.md}"
 
 SYNC_SHARED=0
 SKIP_LIVE_TESTS="${SKIP_LIVE_TESTS:-0}"
@@ -101,6 +103,21 @@ if [ -n "$FOUND_LINK" ]; then
   exit 1
 fi
 echo "    PHYSICAL_AGENTS_OK (0 symlinks)"
+
+step "[4b/5] Syncing global kreativ-indsparker skill & agent (zero symlinks)"
+if [ -L "$GLOBAL_SKILL_DIR" ]; then
+  rm -f "$GLOBAL_SKILL_DIR"
+fi
+mkdir -p "$GLOBAL_SKILL_DIR" "$(dirname "$GLOBAL_AGENT_FILE")"
+rsync -aL --delete --exclude '__pycache__' --exclude '*.pyc' "$CEL_DEV/.agents/skills/kreativ-indsparker/" "$GLOBAL_SKILL_DIR/"
+cp -f "$CEL_DEV/.agents/agents/kreativ-indsparker.md" "$GLOBAL_AGENT_FILE"
+test ! -L "$GLOBAL_SKILL_DIR"
+FOUND_GLOBAL_LINK="$(find "$GLOBAL_SKILL_DIR" -type l | head -n 1 || true)"
+if [ -n "$FOUND_GLOBAL_LINK" ]; then
+  echo "ERROR: Symlink found in $GLOBAL_SKILL_DIR: $FOUND_GLOBAL_LINK"
+  exit 1
+fi
+echo "    GLOBAL_KREATIV_INDSPARKER_OK (0 symlinks)"
 
 step "[5/5] Sanity-checking validate_direction_hook.py from $FILMPROJKET_AGENTS CWD"
 (
