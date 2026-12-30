@@ -686,13 +686,75 @@ class StudioLibrary:
         manifest.setdefault("createdAt", manifest["updatedAt"])
         atomic_write_json(self.manifest_path, manifest)
 
+    _RESERVED_LIB_DIRS = {
+        "characters",
+        "props",
+        "locations",
+        "style_presets",
+        "running_gags",
+        "motion_anchors",
+        "motion_packs",
+        "overlay_templates",
+        "bridge_spans",
+        "style_packs",
+        "assets",
+        ".cache",
+    }
+
+    def _load_legacy_character(self, char_dir: Path, resolve_paths: bool = False) -> dict[str, Any] | None:
+        if not char_dir.is_dir() or char_dir.name in self._RESERVED_LIB_DIRS:
+            return None
+        meta_path = char_dir / "character.json"
+        if not meta_path.is_file():
+            return None
+        try:
+            doc = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+        if not isinstance(doc, dict):
+            return None
+        cid = slugify_id(doc.get("id") or char_dir.name)
+        doc["id"] = cid
+        doc["assetType"] = "character"
+        doc["legacyFormat"] = True
+        doc["uri"] = f"studio://character/{cid}"
+        if not doc.get("poseBank"):
+            pose_bank: dict[str, str] = {}
+            master_png = char_dir / "master.png"
+            if master_png.is_file():
+                pose_bank["idle"] = (
+                    str(master_png.resolve())
+                    if resolve_paths
+                    else to_library_relative_path(master_png, self.root)
+                )
+            actions_dir = char_dir / "actions"
+            if actions_dir.is_dir():
+                for act_sub in sorted(actions_dir.iterdir()):
+                    if not act_sub.is_dir():
+                        continue
+                    pngs = sorted(act_sub.glob("*.png"))
+                    if pngs:
+                        pose_key = slugify_id(act_sub.name)
+                        pose_bank[pose_key] = (
+                            str(pngs[0].resolve())
+                            if resolve_paths
+                            else to_library_relative_path(pngs[0], self.root)
+                        )
+            if pose_bank:
+                doc["poseBank"] = pose_bank
+        return doc
+
     def get(self, asset_type: str, asset_id: str, resolve_paths: bool = False) -> dict[str, Any]:
-        p = self._asset_path(asset_type, asset_id)
+        norm = normalize_asset_type(asset_type)
+        p = self._asset_path(norm, asset_id)
         if not p.exists():
+            if norm == "character":
+                legacy = self._load_legacy_character(self.root / slugify_id(asset_id), resolve_paths=resolve_paths)
+                if legacy is not None:
+                    return legacy
             raise FileNotFoundError(f"Library asset not found: {asset_type}/{asset_id}")
         doc = json.loads(p.read_text(encoding="utf-8"))
         if resolve_paths:
-            norm = normalize_asset_type(asset_type)
             for fld in _PATH_FIELDS_BY_TYPE.get(norm, ()):
                 if fld in doc and doc[fld] is not None:
                     doc[fld] = _transform_field_paths(
@@ -709,6 +771,7 @@ class StudioLibrary:
         types = [normalize_asset_type(asset_type)] if asset_type else list(ASSET_TYPES)
         q = (query or "").strip().lower()
         out: list[dict[str, Any]] = []
+        seen_char_ids: set[str] = set()
         for t in types:
             d = self.root / ASSET_DIRS[t]
             if not d.is_dir():
@@ -718,6 +781,11 @@ class StudioLibrary:
                     doc = json.loads(f.read_text(encoding="utf-8"))
                 except Exception:
                     continue
+                if t == "character" and isinstance(doc, dict) and doc.get("id"):
+                    try:
+                        seen_char_ids.add(slugify_id(doc["id"]))
+                    except ValueError:
+                        pass
                 if q:
                     blob = json.dumps(doc, ensure_ascii=False).lower()
                     if q not in blob:
@@ -729,6 +797,19 @@ class StudioLibrary:
                                 fld, doc[fld], self.root, to_relative=False
                             )
                 out.append(doc)
+        if "character" in types and self.root.is_dir():
+            for child in sorted(self.root.iterdir()):
+                if not child.is_dir() or child.name in self._RESERVED_LIB_DIRS:
+                    continue
+                legacy = self._load_legacy_character(child, resolve_paths=resolve_paths)
+                if legacy is None or legacy["id"] in seen_char_ids:
+                    continue
+                if q:
+                    blob = json.dumps(legacy, ensure_ascii=False).lower()
+                    if q not in blob:
+                        continue
+                seen_char_ids.add(legacy["id"])
+                out.append(legacy)
         return out
 
     def delete(self, asset_type: str, asset_id: str) -> bool:
