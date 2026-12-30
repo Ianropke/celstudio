@@ -1,15 +1,18 @@
-"""Stilpakker (style_pack/1.0): 3-frame motion-kontaktark & 1-kalds Lookbook A/B."""
+"""Stilpakker (style_pack/1.0): Fælles motion_pack/2.0-renderer, 3-frame motion-kontaktark & Lookbook A/B."""
 
 from __future__ import annotations
 
+import copy
 import math
 from pathlib import Path
 from typing import Any
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw
 
 from engine.mcp_envelope import StudioToolError, err_envelope, ok_envelope
+from engine.motion_pack import _load_font, render_motion_pack_sequence
 from engine.studio_fabric import (
+    MOTION_PACK_SCHEMA_VERSION,
     STYLE_PACK_SCHEMA_VERSION,
     get_style_pack,
     list_style_packs,
@@ -29,79 +32,223 @@ def _hex_rgb(val: str, default: tuple[int, int, int] = (24, 26, 32)) -> tuple[in
     return default
 
 
-def _load_font(size: int = 24) -> ImageFont.ImageFont:
-    for p in (
-        "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
-        "/System/Library/Fonts/Supplemental/Georgia Bold.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-    ):
-        if Path(p).is_file():
-            try:
-                return ImageFont.truetype(p, size=max(10, int(size)))
-            except Exception:
-                pass
-    return ImageFont.load_default()
-
-
-def _render_style_frame(
+def build_style_pack_motion_spec(
     pack: dict[str, Any],
     *,
     title: str,
     subtitle: str = "",
-    phase: str = "hold",
-    size: tuple[int, int] = (320, 400),
+    duration_ms: float = 2000.0,
+) -> dict[str, Any]:
+    """Compile a style_pack/1.0 into a motion_pack/2.0 composition using the pack's real font, layout, and motion."""
+    norm = validate_style_pack(pack)
+    pal = norm["palette"]
+    typo = norm.get("typography") or {}
+    font_family = str(typo.get("fontFamily") or "helvetica_bold")
+    layout = str(norm.get("layout") or "editorial_arch").strip().lower()
+    motion_style = str(norm.get("motionStyle") or "slow_fade_rise").strip().lower()
+    title_size = int(typo.get("titleSize") or 56)
+    sub_size = int(typo.get("subtitleSize") or 26)
+    fg = str(pal.get("fg") or "#FFFFFF")
+    accent = str(pal.get("accent") or "#E6B84C")
+    secondary = str(pal.get("secondary") or accent)
+    scrim = str(pal.get("scrim") or pal.get("bg") or "#141820")
+
+    layers: list[dict[str, Any]] = []
+    if layout == "kinetic_diagonal":
+        layers.extend([
+            {
+                "id": "style_shader",
+                "type": "shader_glsl",
+                "inMs": 0,
+                "opacity": 0.9,
+                "props": {"mode": "neon_rings", "colorA": accent, "colorB": secondary, "intensity": 0.85},
+                "bindings": {"energy": "bass"},
+            },
+            {
+                "id": "style_particles",
+                "type": "particles",
+                "inMs": 0,
+                "opacity": 0.95,
+                "props": {"count": 26, "color": secondary, "seed": 17},
+                "bindings": {"burst": "snare"},
+            },
+            {
+                "id": "style_shape",
+                "type": "svg_path",
+                "inMs": 0,
+                "opacity": 1.0,
+                "props": {"color": accent, "strokeWidth": 10, "shape": "diagonal_slash"},
+                "bindings": {"progress": "time"},
+            },
+            {
+                "id": "style_title",
+                "type": "kinetic_type",
+                "inMs": 0,
+                "opacity": 1.0,
+                "props": {
+                    "text": str(title)[:28],
+                    "color": fg,
+                    "fontFamily": font_family,
+                    "fontSize": title_size + 6,
+                    "xNorm": 0.50,
+                    "yNorm": 0.36,
+                    "align": "center",
+                    "motionStyle": motion_style,
+                },
+                "bindings": {"scale": "bass"},
+            },
+        ])
+        if subtitle:
+            layers.append({
+                "id": "style_subtitle",
+                "type": "kinetic_type",
+                "inMs": 120,
+                "opacity": 0.95,
+                "props": {
+                    "text": str(subtitle)[:42],
+                    "color": secondary,
+                    "fontFamily": font_family,
+                    "fontSize": sub_size + 6,
+                    "xNorm": 0.50,
+                    "yNorm": 0.64,
+                    "align": "center",
+                    "motionStyle": motion_style,
+                },
+                "bindings": {"scale": "vocal"},
+            })
+    elif layout == "chapter_lower_third":
+        layers.extend([
+            {
+                "id": "style_shape",
+                "type": "svg_path",
+                "inMs": 0,
+                "opacity": 1.0,
+                "props": {"color": accent, "strokeWidth": 12, "shape": "chapter_bar"},
+                "bindings": {"progress": "time"},
+            },
+            {
+                "id": "style_title",
+                "type": "kinetic_type",
+                "inMs": 0,
+                "opacity": 1.0,
+                "props": {
+                    "text": str(title)[:28],
+                    "color": fg,
+                    "fontFamily": font_family,
+                    "fontSize": title_size,
+                    "xNorm": 0.09,
+                    "yNorm": 0.79,
+                    "align": "left",
+                    "bgColor": scrim,
+                    "bgAlpha": 0.85,
+                    "motionStyle": motion_style,
+                },
+                "bindings": {"scale": "vocal"},
+            },
+        ])
+        if subtitle:
+            layers.append({
+                "id": "style_subtitle",
+                "type": "kinetic_type",
+                "inMs": 120,
+                "opacity": 0.95,
+                "props": {
+                    "text": str(subtitle)[:42],
+                    "color": accent,
+                    "fontFamily": font_family,
+                    "fontSize": sub_size + 4,
+                    "xNorm": 0.09,
+                    "yNorm": 0.88,
+                    "align": "left",
+                    "motionStyle": motion_style,
+                },
+                "bindings": {"scale": "vocal"},
+            })
+    else:
+        # editorial_arch (wedding_editorial default)
+        layers.extend([
+            {
+                "id": "style_shader",
+                "type": "shader_glsl",
+                "inMs": 0,
+                "opacity": 0.75,
+                "props": {"mode": "warm_glow", "colorA": accent, "colorB": scrim, "intensity": 0.42},
+                "bindings": {"energy": "vocal"},
+            },
+            {
+                "id": "style_shape",
+                "type": "svg_path",
+                "inMs": 0,
+                "opacity": 0.95,
+                "props": {"color": fg, "strokeWidth": 8, "shape": "arch"},
+                "bindings": {"progress": "time"},
+            },
+            {
+                "id": "style_title",
+                "type": "kinetic_type",
+                "inMs": 0,
+                "opacity": 1.0,
+                "props": {
+                    "text": str(title)[:28],
+                    "color": fg,
+                    "fontFamily": font_family,
+                    "fontSize": title_size,
+                    "xNorm": 0.50,
+                    "yNorm": 0.45,
+                    "align": "center",
+                    "motionStyle": motion_style,
+                },
+                "bindings": {"scale": "vocal"},
+            },
+        ])
+        if subtitle:
+            layers.append({
+                "id": "style_subtitle",
+                "type": "kinetic_type",
+                "inMs": 160,
+                "opacity": 0.92,
+                "props": {
+                    "text": str(subtitle)[:42],
+                    "color": accent,
+                    "fontFamily": font_family,
+                    "fontSize": sub_size + 4,
+                    "xNorm": 0.50,
+                    "yNorm": 0.55,
+                    "align": "center",
+                    "motionStyle": motion_style,
+                },
+                "bindings": {"scale": "vocal"},
+            })
+
+    return {
+        "schemaVersion": MOTION_PACK_SCHEMA_VERSION,
+        "id": f"style_{norm['id']}",
+        "name": f"StylePack {norm['name']}",
+        "aspect": "9:16",
+        "defaultDurationMs": float(duration_ms),
+        "layers": layers,
+    }
+
+
+def _composite_style_backdrop(
+    overlay_rgba: Image.Image,
+    pack: dict[str, Any],
+    size: tuple[int, int],
     plate_image: Image.Image | None = None,
 ) -> Image.Image:
     w, h = size
-    pal = pack["palette"]
-    bg_rgb = _hex_rgb(pal["bg"])
-    fg_rgb = _hex_rgb(pal["fg"])
-    acc_rgb = _hex_rgb(pal.get("accent") or "#E6B84C")
-
+    bg_rgb = _hex_rgb(pack["palette"]["bg"])
     if plate_image is not None:
         base = plate_image.convert("RGB").resize((w, h), Image.Resampling.BILINEAR)
         tint = Image.new("RGB", (w, h), bg_rgb)
-        im = Image.blend(base, tint, alpha=0.45)
+        bg = Image.blend(base, tint, alpha=0.35).convert("RGBA")
     else:
-        im = Image.new("RGB", (w, h), bg_rgb)
-
-    draw = ImageDraw.Draw(im)
-    t_map = {"intro": 0.25, "hold": 1.0, "exit": 0.55}
-    alpha = t_map.get(phase, 1.0)
-    y_shift = {"intro": 24, "hold": 0, "exit": -18}.get(phase, 0)
-
-    # Frame accent border / motion stroke
-    stroke_w = max(2, int(4 * alpha))
-    pad = 22
-    edge_x = int(pad + (w - 2 * pad) * alpha)
-    draw.line([(pad, pad), (edge_x, pad)], fill=acc_rgb, width=stroke_w)
-    draw.line([(pad, h - pad), (edge_x, h - pad)], fill=acc_rgb, width=stroke_w)
-
-    # Pill tag
-    f_tag = _load_font(12)
-    f_title = _load_font(28 if len(title) <= 18 else 22)
-    f_sub = _load_font(14)
-
-    draw.text((pad, pad + 10), f"{pack['id']} · {phase.upper()}", fill=acc_rgb, font=f_tag)
-
-    # Centered title & subtitle with subtle phase opacity simulation
-    def _mix(c1: tuple[int, int, int], c2: tuple[int, int, int], a: float) -> tuple[int, int, int]:
-        return tuple(int(c2[i] * (1.0 - a) + c1[i] * a) for i in range(3))  # type: ignore[return-value]
-
-    txt_col = _mix(fg_rgb, bg_rgb, alpha)
-    sub_col = _mix(acc_rgb, bg_rgb, alpha)
-
-    cy = h // 2 + y_shift - 20
-    draw.text((pad, cy), str(title)[:26], fill=txt_col, font=f_title)
-    if subtitle:
-        draw.text((pad, cy + 40), str(subtitle)[:42], fill=sub_col, font=f_sub)
-
-    # Footer optical info
-    typo = pack.get("typography") or {}
-    grade = pack.get("grade") or {}
-    foot = f"{typo.get('fontFamily', 'sans')} · grain={grade.get('filmGrain', 0)} · {grade.get('targetLufs', -16)} LUFS"
-    draw.text((pad, h - pad - 20), foot[:46], fill=_mix(fg_rgb, bg_rgb, 0.72), font=f_tag)
-    return im
+        bg = Image.new("RGBA", (w, h), (*bg_rgb, 255))
+    ov = overlay_rgba.convert("RGBA")
+    if ov.size != (w, h):
+        ov = ov.resize((w, h), Image.Resampling.BILINEAR)
+    bg.alpha_composite(ov)
+    return bg.convert("RGB")
 
 
 def render_style_pack_contact_sheet(
@@ -111,8 +258,9 @@ def render_style_pack_contact_sheet(
     subtitle: str = "",
     plate_image: Image.Image | str | Path | None = None,
     out_png: str | Path | None = None,
+    prefer_chrome: bool = True,
 ) -> tuple[dict[str, Any], Image.Image]:
-    """Render a deterministic 3-frame motion contact sheet (intro / hold / exit) for a style pack."""
+    """Render a deterministic 3-frame motion contact sheet (intro / hold / exit) using the shared motion_pack renderer."""
     pack = validate_style_pack(get_style_pack(pack_id))
     plate: Image.Image | None = None
     if isinstance(plate_image, Image.Image):
@@ -123,17 +271,40 @@ def render_style_pack_contact_sheet(
             raise StudioToolError("TARGET_NOT_FOUND", f"platePath findes ikke: {p}")
         plate = Image.open(p)
 
+    mp_spec = build_style_pack_motion_spec(pack, title=title, subtitle=subtitle, duration_ms=2000.0)
     phases = ("intro", "hold", "exit")
-    cell_w, cell_h = 300, 380
-    pad = 12
-    header_h = 38
-    canvas = Image.new("RGB", (3 * cell_w + 4 * pad, header_h + cell_h + 2 * pad), (18, 20, 26))
-    draw = ImageDraw.Draw(canvas)
-    draw.text((pad, 10), f"StylePack: {pack['name']} ({pack['id']}) · 3-Frame Motion Sheet", fill=(242, 236, 224), font=_load_font(16))
+    frame_indices = [2, 24, 44]
+    seq = render_motion_pack_sequence(
+        mp_spec,
+        width=360,
+        height=640,
+        fps=24,
+        duration_ms=2000.0,
+        frame_indices=frame_indices,
+        prefer_chrome=prefer_chrome,
+    )
 
-    for i, ph in enumerate(phases):
-        fr = _render_style_frame(pack, title=title, subtitle=subtitle, phase=ph, size=(cell_w, cell_h), plate_image=plate)
-        canvas.paste(fr, (pad + i * (cell_w + pad), header_h + pad))
+    cell_w, cell_h = 300, 533
+    pad = 12
+    header_h = 44
+    footer_h = 26
+    canvas = Image.new("RGB", (3 * cell_w + 4 * pad, header_h + cell_h + footer_h + 2 * pad), (18, 20, 26))
+    draw = ImageDraw.Draw(canvas)
+    hdr_font = _load_font(15, font_family=pack["typography"]["fontFamily"])
+    lbl_font = _load_font(12, font_family="menlo")
+    draw.text(
+        (pad, 12),
+        f"StylePack: {pack['name']} ({pack['id']}) · {seq['backend']} · font={pack['typography']['fontFamily']}",
+        fill=(242, 236, 224),
+        font=hdr_font,
+    )
+
+    for i, (ph, fi) in enumerate(zip(phases, frame_indices)):
+        fr = _composite_style_backdrop(seq["frames"][fi], pack, (cell_w, cell_h), plate_image=plate)
+        x0 = pad + i * (cell_w + pad)
+        y0 = header_h + pad
+        canvas.paste(fr, (x0, y0))
+        draw.text((x0 + 4, y0 + cell_h + 6), f"{ph.upper()} (f={fi}) · {pack.get('layout', '')} · {pack.get('motionStyle', '')}"[:44], fill=(200, 205, 215), font=lbl_font)
 
     out_path_str: str | None = None
     if out_png:
@@ -144,8 +315,13 @@ def render_style_pack_contact_sheet(
 
     return {
         "schema_version": STYLE_PACK_SCHEMA_VERSION,
+        "renderer": MOTION_PACK_SCHEMA_VERSION,
+        "backend": seq["backend"],
+        "fallbackReason": seq.get("fallbackReason"),
         "pack": pack,
         "phases": list(phases),
+        "frameIndices": frame_indices,
+        "motionSpec": mp_spec,
         "out_png": out_path_str,
     }, canvas
 
@@ -158,8 +334,9 @@ def render_lookbook_ab(
     subtitle: str = "",
     plate_image: Image.Image | str | Path | None = None,
     out_png: str | Path | None = None,
+    prefer_chrome: bool = True,
 ) -> tuple[dict[str, Any], Image.Image]:
-    """1-call side-by-side Lookbook A/B comparison PNG across two style packs."""
+    """1-call side-by-side Lookbook A/B comparison PNG rendered via the shared motion_pack renderer."""
     pa = validate_style_pack(get_style_pack(pack_a))
     pb = validate_style_pack(get_style_pack(pack_b))
     plate: Image.Image | None = None
@@ -171,15 +348,25 @@ def render_lookbook_ab(
             raise StudioToolError("TARGET_NOT_FOUND", f"platePath findes ikke: {p}")
         plate = Image.open(p)
 
-    cell_w, cell_h = 340, 420
+    spec_a = build_style_pack_motion_spec(pa, title=title, subtitle=subtitle, duration_ms=2000.0)
+    spec_b = build_style_pack_motion_spec(pb, title=title, subtitle=subtitle, duration_ms=2000.0)
+    seq_a = render_motion_pack_sequence(spec_a, width=360, height=640, fps=24, duration_ms=2000.0, frame_indices=[24], prefer_chrome=prefer_chrome)
+    seq_b = render_motion_pack_sequence(spec_b, width=360, height=640, fps=24, duration_ms=2000.0, frame_indices=[24], prefer_chrome=prefer_chrome)
+
+    cell_w, cell_h = 340, 604
     pad = 14
-    header_h = 42
+    header_h = 44
     canvas = Image.new("RGB", (2 * cell_w + 3 * pad, header_h + cell_h + 2 * pad), (18, 20, 26))
     draw = ImageDraw.Draw(canvas)
-    draw.text((pad, 11), f"Lookbook A/B: [A] {pa['id']}  vs  [B] {pb['id']}", fill=(242, 236, 224), font=_load_font(16))
+    draw.text(
+        (pad, 12),
+        f"Lookbook A/B: [A] {pa['id']} ({pa['typography']['fontFamily']})  vs  [B] {pb['id']} ({pb['typography']['fontFamily']})",
+        fill=(242, 236, 224),
+        font=_load_font(14, font_family="helvetica_bold"),
+    )
 
-    fa = _render_style_frame(pa, title=title, subtitle=subtitle, phase="hold", size=(cell_w, cell_h), plate_image=plate)
-    fb = _render_style_frame(pb, title=title, subtitle=subtitle, phase="hold", size=(cell_w, cell_h), plate_image=plate)
+    fa = _composite_style_backdrop(seq_a["frames"][24], pa, (cell_w, cell_h), plate_image=plate)
+    fb = _composite_style_backdrop(seq_b["frames"][24], pb, (cell_w, cell_h), plate_image=plate)
     canvas.paste(fa, (pad, header_h + pad))
     canvas.paste(fb, (cell_w + 2 * pad, header_h + pad))
 
@@ -192,6 +379,9 @@ def render_lookbook_ab(
 
     return {
         "schema_version": STYLE_PACK_SCHEMA_VERSION,
+        "renderer": MOTION_PACK_SCHEMA_VERSION,
+        "backend_a": seq_a["backend"],
+        "backend_b": seq_b["backend"],
         "pack_a": pa,
         "pack_b": pb,
         "delta_lufs": round(float(math.fabs((pa.get("grade") or {}).get("targetLufs", -16.0) - (pb.get("grade") or {}).get("targetLufs", -16.0))), 2),
@@ -202,6 +392,7 @@ def render_lookbook_ab(
 def mcp_style_pack(args: dict[str, Any], *, root: Path | None = None) -> tuple[dict[str, Any], Image.Image | None]:
     """Unified MCP dispatcher for `style_pack`."""
     action = str(args.get("action") or "list").strip().lower()
+    prefer_chrome = bool(args.get("preferChrome", True))
     try:
         if action == "list":
             return ok_envelope({"schema_version": STYLE_PACK_SCHEMA_VERSION, "packs": list_style_packs()}), None
@@ -214,6 +405,7 @@ def mcp_style_pack(args: dict[str, Any], *, root: Path | None = None) -> tuple[d
                 subtitle=str(args.get("subtitle") or "StylePack Preview"),
                 plate_image=args.get("platePath"),
                 out_png=args.get("outPng"),
+                prefer_chrome=prefer_chrome,
             )
             return ok_envelope({"action": "preview_sheet", **meta}), im
         if action == "lookbook_ab":
@@ -224,23 +416,26 @@ def mcp_style_pack(args: dict[str, Any], *, root: Path | None = None) -> tuple[d
                 subtitle=str(args.get("subtitle") or "A/B Style Test"),
                 plate_image=args.get("platePath"),
                 out_png=args.get("outPng"),
+                prefer_chrome=prefer_chrome,
             )
             return ok_envelope({"action": "lookbook_ab", **meta}), im
         if action == "apply":
-            import copy as _copy
-
             pack = validate_style_pack(get_style_pack(str(args.get("packId") or "wedding_editorial")))
             defaults = {
+                "style_pack": pack["id"],
                 "look_lut": (pack.get("grade") or {}).get("lut"),
                 "film_grain": (pack.get("grade") or {}).get("filmGrain"),
                 "target_lufs": (pack.get("grade") or {}).get("targetLufs"),
                 "overlay_template": pack.get("overlayTemplate"),
                 "motion_pack_preset": pack.get("motionPackPreset"),
                 "optical_title_defaults": pack.get("opticalTitleDefaults"),
+                "typography": pack.get("typography"),
+                "layout": pack.get("layout"),
+                "motion_style": pack.get("motionStyle"),
             }
-            payload: dict[str, Any] = {"action": "apply", "pack": pack, "appliedDefaults": defaults}
+            payload: dict[str, Any] = {"action": "apply", "pack": pack, "appliedDefaults": defaults, "persisted": False}
             if isinstance(args.get("targetSpec"), dict):
-                patched = _copy.deepcopy(args["targetSpec"])
+                patched = copy.deepcopy(args["targetSpec"])
                 patched.update({k: v for k, v in defaults.items() if v is not None})
                 payload["appliedSpec"] = patched
             return ok_envelope(payload), None
