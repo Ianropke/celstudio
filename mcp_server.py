@@ -1539,7 +1539,16 @@ def tool_flow_bridge(args: dict) -> dict:
 
 
 def tool_design_critic(args: dict) -> dict:
-    return _wrap_new_tool(run_mcp_design_critic, args)
+    a = dict(args or {})
+    if a.get("sceneId") and not a.get("targetSpec"):
+        sid = str(a["sceneId"]).strip()
+        if not sid or "/" in sid or ".." in sid:
+            return _text_res(StudioToolError("INVALID_ARGUMENTS", f"Ugyldigt sceneId: {sid}").to_envelope())
+        sjson = Path(ROOT) / "scenes" / sid / "scene.json"
+        if not sjson.is_file():
+            return _text_res(StudioToolError("TARGET_NOT_FOUND", f"Scene '{sid}' findes ikke.").to_envelope())
+        a["targetSpec"] = json.loads(sjson.read_text(encoding="utf-8"))
+    return _wrap_new_tool(run_mcp_design_critic, a)
 
 
 def tool_style_pack(args: dict) -> dict:
@@ -2845,6 +2854,7 @@ TOOLS = [
     ("design_critic", "Design-Critic & Auto-Fix (design_critic/1.0): 360px/ansigts/pacing/lysmatch QA m. RFC 6902 patches, maks. 3 runder, rollback og før/efter diff-PNG.",
      {"type": "object", "properties": {
          "action": {"type": "string", "enum": ["critique", "autofix", "rollback"], "default": "critique"},
+         "sceneId": {"type": "string"},
          "targetSpec": {"type": "object"},
          "previewFrames": {"type": "array", "items": {"type": "string"}},
          "mobileWidth": {"type": "integer", "default": 360},
