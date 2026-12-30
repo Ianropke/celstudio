@@ -56,6 +56,8 @@ STYLE_PACKS: dict[str, dict[str, Any]] = {
         },
         "overlayTemplate": "editorial_callout",
         "motionPackPreset": "wedding_handdrawn_frame",
+        "layout": "editorial_arch",
+        "motionStyle": "slow_fade_rise",
         "opticalTitleDefaults": {
             "style": "cinema_70s",
             "fadeInSec": 0.35,
@@ -88,6 +90,8 @@ STYLE_PACKS: dict[str, dict[str, Any]] = {
         },
         "overlayTemplate": "location_card",
         "motionPackPreset": "music_shader_pulse",
+        "layout": "kinetic_diagonal",
+        "motionStyle": "punch_scale_snap",
         "opticalTitleDefaults": {
             "style": "default",
             "fadeInSec": 0.12,
@@ -119,6 +123,8 @@ STYLE_PACKS: dict[str, dict[str, Any]] = {
         },
         "overlayTemplate": "chapter_card",
         "motionPackPreset": "editorial_kinetic_ribbon",
+        "layout": "chapter_lower_third",
+        "motionStyle": "slide_bar_reveal",
         "opticalTitleDefaults": {
             "style": "default",
             "fadeInSec": 0.20,

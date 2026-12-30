@@ -2852,12 +2852,12 @@ TOOLS = [
          "targetScore": {"type": "number", "default": 90.0},
          "historyDir": {"type": "string"},
          "round": {"type": "integer", "default": 0}}}, tool_design_critic),
-    ("style_pack", "Stilpakker (style_pack/1.0): wedding_editorial, music_kinetic, youtube_editorial m. 3-frame kontaktark og 1-kalds Lookbook A/B.",
+    ("style_pack", "Stilpakker (style_pack/1.0): wedding_editorial, music_kinetic, youtube_editorial via fælles motion_pack/2.0-renderer m. 3-frame kontaktark og 1-kalds Lookbook A/B.",
      {"type": "object", "properties": {
          "action": {"type": "string", "enum": ["list", "get", "preview_sheet", "lookbook_ab", "apply"], "default": "list"},
          "packId": {"type": "string"}, "packA": {"type": "string"}, "packB": {"type": "string"},
          "title": {"type": "string"}, "subtitle": {"type": "string"},
-         "platePath": {"type": "string"}, "outPng": {"type": "string"}}}, tool_style_pack),
+         "platePath": {"type": "string"}, "preferChrome": {"type": "boolean", "default": True}, "outPng": {"type": "string"}}}, tool_style_pack),
 ]
 
 FULL_TOOLS = TOOLS
