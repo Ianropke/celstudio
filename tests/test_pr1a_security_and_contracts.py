@@ -151,7 +151,7 @@ def test_mcp_root_str_and_path_containment() -> None:
                     "name": "design_critic",
                     "arguments": {
                         "action": "autofix",
-                        "targetSpec": {"width": 1080, "height": 1920, "overlays": []},
+                        "targetSpec": {"width": 1080, "height": 1920, "overlays": [{"id": "t1", "text": "Demo", "font_size": 52, "color": "#FFFFFF", "bg_color": "#111111"}]},
                     },
                 },
             })["result"]
