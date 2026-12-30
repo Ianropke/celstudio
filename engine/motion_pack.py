@@ -43,7 +43,7 @@ MOTION_PACK_PRESETS: dict[str, dict[str, Any]] = {
         "layers": [
             {"id": "ribbon_bg", "type": "shader_glsl", "inMs": 0, "props": {"mode": "warm_glow", "colorA": "#E6B84C", "colorB": "#1B2230", "intensity": 0.45}, "bindings": {"energy": "bass"}},
             {"id": "frame_stroke", "type": "svg_path", "inMs": 120, "props": {"color": "#F5EFE2", "strokeWidth": 6, "shape": "rect_bracket"}, "bindings": {"progress": "time"}},
-            {"id": "headline", "type": "kinetic_type", "inMs": 200, "props": {"text": "MOMENTS IN MOTION", "color": "#FFFFFF", "fontSize": 56, "yNorm": 0.48}, "bindings": {"scale": "vocal", "anchor": True}},
+            {"id": "headline", "type": "kinetic_type", "inMs": 200, "props": {"text": "MOMENTS IN MOTION", "color": "#FFFFFF", "fontSize": 56, "fontFamily": "helvetica_bold", "yNorm": 0.48}, "bindings": {"scale": "vocal", "anchor": True}},
         ],
         "tags": ["editorial", "kinetic"],
     },
@@ -56,7 +56,7 @@ MOTION_PACK_PRESETS: dict[str, dict[str, Any]] = {
         "layers": [
             {"id": "pulse_shader", "type": "shader_glsl", "inMs": 0, "props": {"mode": "neon_rings", "colorA": "#00D4FF", "colorB": "#FF3366", "intensity": 0.85}, "bindings": {"energy": "bass"}},
             {"id": "sparks", "type": "particles", "inMs": 0, "props": {"count": 28, "color": "#FFE066", "seed": 42}, "bindings": {"burst": "snare"}},
-            {"id": "drop_title", "type": "kinetic_type", "inMs": 0, "props": {"text": "FEEL THE BEAT", "color": "#FFFFFF", "fontSize": 64, "yNorm": 0.50}, "bindings": {"scale": "bass", "anchor": True}},
+            {"id": "drop_title", "type": "kinetic_type", "inMs": 0, "props": {"text": "FEEL THE BEAT", "color": "#FFFFFF", "fontSize": 64, "fontFamily": "futura_bold", "yNorm": 0.50}, "bindings": {"scale": "bass", "anchor": True}},
         ],
         "tags": ["music", "shader"],
     },
@@ -69,7 +69,7 @@ MOTION_PACK_PRESETS: dict[str, dict[str, Any]] = {
         "layers": [
             {"id": "soft_aura", "type": "shader_glsl", "inMs": 0, "props": {"mode": "warm_glow", "colorA": "#F2D0A4", "colorB": "#3D2C2E", "intensity": 0.35}, "bindings": {"energy": "vocal"}},
             {"id": "arch_draw", "type": "svg_path", "inMs": 0, "props": {"color": "#FFF6E6", "strokeWidth": 5, "shape": "arch"}, "bindings": {"progress": "time"}},
-            {"id": "monogram", "type": "kinetic_type", "inMs": 350, "props": {"text": "FOREVER & ALWAYS", "color": "#FFF6E6", "fontSize": 48, "yNorm": 0.46}, "bindings": {"scale": "vocal", "anchor": True}},
+            {"id": "monogram", "type": "kinetic_type", "inMs": 350, "props": {"text": "FOREVER & ALWAYS", "color": "#FFF6E6", "fontSize": 48, "fontFamily": "baskerville_bold", "yNorm": 0.46}, "bindings": {"scale": "vocal", "anchor": True}},
             {"id": "soft_wipe", "type": "mask", "inMs": 0, "props": {"shape": "radial_open"}, "bindings": {}},
         ],
         "tags": ["wedding", "editorial"],
@@ -77,19 +77,214 @@ MOTION_PACK_PRESETS: dict[str, dict[str, Any]] = {
 }
 
 
-def _load_font(size: int = 24) -> ImageFont.ImageFont:
-    for path in (
-        "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
-        "/System/Library/Fonts/Menlo.ttc",
-        "/System/Library/Fonts/Supplemental/Arial.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-    ):
+_FONT_FAMILY_MAP: dict[str, dict[str, Any]] = {
+    "baskerville_bold": {
+        "css": "'Baskerville', Georgia, 'DejaVu Serif', serif",
+        "weight": "700",
+        "files": [
+            ("/System/Library/Fonts/Supplemental/Baskerville.ttc", 1),
+            ("/System/Library/Fonts/Supplemental/Georgia Bold.ttf", 0),
+            ("/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf", 0),
+        ],
+    },
+    "baskerville": {
+        "css": "'Baskerville', Georgia, 'DejaVu Serif', serif",
+        "weight": "400",
+        "files": [
+            ("/System/Library/Fonts/Supplemental/Baskerville.ttc", 0),
+            ("/System/Library/Fonts/Supplemental/Georgia.ttf", 0),
+            ("/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf", 0),
+        ],
+    },
+    "georgia_bold": {
+        "css": "Georgia, 'Baskerville', 'DejaVu Serif', serif",
+        "weight": "700",
+        "files": [
+            ("/System/Library/Fonts/Supplemental/Georgia Bold.ttf", 0),
+            ("/System/Library/Fonts/Supplemental/Baskerville.ttc", 1),
+            ("/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf", 0),
+        ],
+    },
+    "didot": {
+        "css": "'Didot', 'Baskerville', Georgia, serif",
+        "weight": "700",
+        "files": [
+            ("/System/Library/Fonts/Supplemental/Didot.ttc", 2),
+            ("/System/Library/Fonts/Supplemental/Didot.ttc", 0),
+            ("/System/Library/Fonts/Supplemental/Baskerville.ttc", 1),
+            ("/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf", 0),
+        ],
+    },
+    "futura_bold": {
+        "css": "'Futura', 'Avenir Next', 'Helvetica Neue', Arial, sans-serif",
+        "weight": "700",
+        "files": [
+            ("/System/Library/Fonts/Supplemental/Futura.ttc", 2),
+            ("/System/Library/Fonts/Avenir Next.ttc", 0),
+            ("/System/Library/Fonts/Supplemental/Arial Black.ttf", 0),
+            ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 0),
+        ],
+    },
+    "futura": {
+        "css": "'Futura', 'Avenir Next', 'Helvetica Neue', Arial, sans-serif",
+        "weight": "500",
+        "files": [
+            ("/System/Library/Fonts/Supplemental/Futura.ttc", 0),
+            ("/System/Library/Fonts/Avenir Next.ttc", 0),
+            ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 0),
+        ],
+    },
+    "helvetica_bold": {
+        "css": "'Helvetica Neue', Helvetica, Arial, 'DejaVu Sans', sans-serif",
+        "weight": "700",
+        "files": [
+            ("/System/Library/Fonts/Helvetica.ttc", 1),
+            ("/System/Library/Fonts/HelveticaNeue.ttc", 1),
+            ("/System/Library/Fonts/Supplemental/Arial Bold.ttf", 0),
+            ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 0),
+        ],
+    },
+    "menlo": {
+        "css": "Menlo, 'DejaVu Sans Mono', monospace",
+        "weight": "400",
+        "files": [
+            ("/System/Library/Fonts/Menlo.ttc", 0),
+            ("/System/Library/Fonts/Supplemental/Courier New Bold.ttf", 0),
+            ("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", 0),
+        ],
+    },
+}
+
+
+def resolve_font_css(font_family: str | None) -> tuple[str, str]:
+    """Return (css_font_family, css_font_weight) for a logical font key or custom family name."""
+    raw = str(font_family or "").strip()
+    key = raw.lower()
+    if key in _FONT_FAMILY_MAP:
+        entry = _FONT_FAMILY_MAP[key]
+        return str(entry["css"]), str(entry["weight"])
+    if raw:
+        clean = raw.replace("'", "").replace('"', "").replace(";", "")
+        return f"'{clean}', 'Helvetica Neue', Arial, sans-serif", "700"
+    entry = _FONT_FAMILY_MAP["helvetica_bold"]
+    return str(entry["css"]), str(entry["weight"])
+
+
+def _load_font(size: int = 24, font_family: str | None = None) -> ImageFont.ImageFont:
+    key = str(font_family or "").strip().lower()
+    candidates: list[tuple[str, int]] = []
+    if key in _FONT_FAMILY_MAP:
+        candidates.extend(_FONT_FAMILY_MAP[key]["files"])
+    elif key:
+        if any(tok in key for tok in ("serif", "baskerville", "georgia", "didot", "times", "palatino")):
+            candidates.extend(_FONT_FAMILY_MAP["baskerville_bold"]["files"])
+        elif any(tok in key for tok in ("futura", "avenir", "condensed", "display")):
+            candidates.extend(_FONT_FAMILY_MAP["futura_bold"]["files"])
+        elif any(tok in key for tok in ("mono", "menlo", "courier")):
+            candidates.extend(_FONT_FAMILY_MAP["menlo"]["files"])
+    candidates.extend([
+        ("/System/Library/Fonts/Helvetica.ttc", 1),
+        ("/System/Library/Fonts/Supplemental/Arial Bold.ttf", 0),
+        ("/System/Library/Fonts/Menlo.ttc", 0),
+        ("/System/Library/Fonts/Supplemental/Arial.ttf", 0),
+        ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 0),
+    ])
+    px = max(10, int(size))
+    for path, face_idx in candidates:
         if Path(path).is_file():
             try:
-                return ImageFont.truetype(path, size=max(10, int(size)))
+                return ImageFont.truetype(path, size=px, index=face_idx)
             except Exception:
-                pass
+                try:
+                    return ImageFont.truetype(path, size=px)
+                except Exception:
+                    pass
     return ImageFont.load_default()
+
+
+def _svg_path_points(shape: str, w: int, h: int) -> list[tuple[float, float]]:
+    """Canonical normalized geometry shared 1:1 between Chrome HTML and software compositor."""
+    s = str(shape or "rect_bracket").strip().lower()
+    if s == "arch":
+        pts: list[tuple[float, float]] = [(w * 0.18, h * 0.82), (w * 0.18, h * 0.42)]
+        steps = 32
+        for i in range(1, steps + 1):
+            ang = math.pi + (math.pi * i / float(steps))
+            pts.append((w * (0.50 + 0.32 * math.cos(ang)), h * (0.42 + 0.22 * math.sin(ang))))
+        pts.append((w * 0.82, h * 0.82))
+        return pts
+    if s == "diagonal_slash":
+        return [(w * 0.10, h * 0.80), (w * 0.90, h * 0.20)]
+    if s == "chapter_bar":
+        return [(w * 0.08, h * 0.72), (w * 0.92, h * 0.72)]
+    if s == "underline":
+        return [(w * 0.18, h * 0.60), (w * 0.82, h * 0.60)]
+    return [
+        (w * 0.12, h * 0.18),
+        (w * 0.88, h * 0.18),
+        (w * 0.88, h * 0.82),
+        (w * 0.12, h * 0.82),
+        (w * 0.12, h * 0.18),
+    ]
+
+
+def _progressive_points(pts: list[tuple[float, float]], prog: float) -> list[tuple[float, float]]:
+    if len(pts) < 2:
+        return pts
+    total_segs = len(pts) - 1
+    f_pos = max(0.05, min(1.0, prog)) * total_segs
+    out = [pts[0]]
+    for si in range(total_segs):
+        if f_pos >= si + 1:
+            out.append(pts[si + 1])
+        elif f_pos > si:
+            frac = f_pos - si
+            a, b = pts[si], pts[si + 1]
+            out.append((a[0] + (b[0] - a[0]) * frac, a[1] + (b[1] - a[1]) * frac))
+            break
+    return out
+
+
+def _motion_transform(motion_style: str, u: float) -> tuple[float, float, float]:
+    """Return (alpha_mul, dy_norm, scale_mul) shared between Chrome and software."""
+    ms = str(motion_style or "default").strip().lower()
+    if ms == "slow_fade_rise":
+        ease = 1.0 - (1.0 - u) ** 2
+        if u < 0.35:
+            a = u / 0.35
+        elif u > 0.75:
+            a = max(0.15, (1.0 - u) / 0.25)
+        else:
+            a = 1.0
+        dy = (1.0 - ease) * 0.06 - (max(0.0, u - 0.75) * 0.12)
+        return max(0.05, min(1.0, a)), dy, 1.0
+    if ms == "punch_scale_snap":
+        if u < 0.25:
+            p = u / 0.25
+            sc = 1.38 - 0.38 * p
+            a = 0.45 + 0.55 * p
+        elif u > 0.80:
+            p = (u - 0.80) / 0.20
+            sc = 1.0 - 0.12 * p
+            a = max(0.25, 1.0 - 0.75 * p)
+        else:
+            sc = 1.0 + 0.04 * math.sin(u * math.pi * 4.0)
+            a = 1.0
+        return max(0.05, min(1.0, a)), 0.0, sc
+    if ms == "slide_bar_reveal":
+        if u < 0.30:
+            p = u / 0.30
+            a = 0.3 + 0.7 * p
+            dy = (1.0 - p) * -0.04
+        elif u > 0.80:
+            p = (u - 0.80) / 0.20
+            a = max(0.25, 1.0 - 0.75 * p)
+            dy = p * 0.03
+        else:
+            a = 1.0
+            dy = 0.0
+        return max(0.05, min(1.0, a)), dy, 1.0
+    return max(0.0, min(1.0, u * 4.0)), 0.0, 1.0
 
 
 def _hex_rgb(val: str, default: tuple[int, int, int] = (255, 255, 255)) -> tuple[int, int, int]:
@@ -115,9 +310,10 @@ def _safe_json_for_script(obj: Any) -> str:
 
 
 def compile_motion_pack_html(pack_doc: dict[str, Any]) -> str:
-    """Compile a motion_pack/2.0 document into a strictly offline HTML/SVG/Canvas2D/WebGL template."""
+    """Compile a motion_pack/2.0 document into a strictly offline HTML/SVG/Canvas2D template matching software geometry."""
     norm = validate_motion_pack(pack_doc)
     pack_json = _safe_json_for_script(norm)
+    font_map_json = _safe_json_for_script({k: {"css": v["css"], "weight": v["weight"]} for k, v in _FONT_FAMILY_MAP.items()})
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -131,29 +327,161 @@ def compile_motion_pack_html(pack_doc: dict[str, Any]) -> str:
 <body>
 <div id="root">
   <canvas id="gl-canvas"></canvas>
-  <svg id="vec-layer" viewBox="0 0 1000 1000" preserveAspectRatio="none"></svg>
+  <svg id="vec-layer"></svg>
   <canvas id="fx-canvas"></canvas>
 </div>
 <script>
 const PACK = {pack_json};
+const FONT_MAP = {font_map_json};
 const glCanvas = document.getElementById('gl-canvas');
 const fxCanvas = document.getElementById('fx-canvas');
 const svgLayer = document.getElementById('vec-layer');
+
+function parseHexRgb(val) {{
+  let s = String(val || '').trim().replace(/^#/, '');
+  if (s.length === 3) s = s.split('').map(c => c + c).join('');
+  if (s.length === 6) {{
+    const r = parseInt(s.slice(0, 2), 16);
+    const g = parseInt(s.slice(2, 4), 16);
+    const b = parseInt(s.slice(4, 6), 16);
+    if (!Number.isNaN(r) && !Number.isNaN(g) && !Number.isNaN(b)) return [r, g, b];
+  }}
+  return [255, 255, 255];
+}}
+
+function resolveFont(ff) {{
+  const raw = String(ff || '').trim();
+  const key = raw.toLowerCase();
+  if (FONT_MAP[key]) return FONT_MAP[key];
+  if (raw) {{
+    const clean = raw.replace(/['";]/g, '');
+    return {{ css: "'" + clean + "', 'Helvetica Neue', Arial, sans-serif", weight: '700' }};
+  }}
+  return FONT_MAP.helvetica_bold;
+}}
+
+function svgPathPoints(shape, w, h) {{
+  const s = String(shape || 'rect_bracket').trim().toLowerCase();
+  if (s === 'arch') {{
+    const pts = [[w * 0.18, h * 0.82], [w * 0.18, h * 0.42]];
+    const steps = 32;
+    for (let i = 1; i <= steps; i++) {{
+      const ang = Math.PI + (Math.PI * i / steps);
+      pts.push([w * (0.50 + 0.32 * Math.cos(ang)), h * (0.42 + 0.22 * Math.sin(ang))]);
+    }}
+    pts.push([w * 0.82, h * 0.82]);
+    return pts;
+  }}
+  if (s === 'diagonal_slash') return [[w * 0.10, h * 0.80], [w * 0.90, h * 0.20]];
+  if (s === 'chapter_bar') return [[w * 0.08, h * 0.72], [w * 0.92, h * 0.72]];
+  if (s === 'underline') return [[w * 0.18, h * 0.60], [w * 0.82, h * 0.60]];
+  return [[w * 0.12, h * 0.18], [w * 0.88, h * 0.18], [w * 0.88, h * 0.82], [w * 0.12, h * 0.82], [w * 0.12, h * 0.18]];
+}}
+
+function progressivePoints(pts, prog) {{
+  if (pts.length < 2) return pts;
+  const totalSegs = pts.length - 1;
+  const fPos = Math.max(0.05, Math.min(1.0, prog)) * totalSegs;
+  const out = [pts[0]];
+  for (let si = 0; si < totalSegs; si++) {{
+    if (fPos >= si + 1) {{
+      out.push(pts[si + 1]);
+    }} else if (fPos > si) {{
+      const frac = fPos - si;
+      const a = pts[si], b = pts[si + 1];
+      out.push([a[0] + (b[0] - a[0]) * frac, a[1] + (b[1] - a[1]) * frac]);
+      break;
+    }}
+  }}
+  return out;
+}}
+
+function motionTransform(ms, u) {{
+  const m = String(ms || 'default').trim().toLowerCase();
+  if (m === 'slow_fade_rise') {{
+    const ease = 1 - Math.pow(1 - u, 2);
+    const a = u < 0.35 ? u / 0.35 : (u > 0.75 ? Math.max(0.15, (1 - u) / 0.25) : 1.0);
+    const dy = (1 - ease) * 0.06 - (Math.max(0, u - 0.75) * 0.12);
+    return [Math.max(0.05, Math.min(1.0, a)), dy, 1.0];
+  }}
+  if (m === 'punch_scale_snap') {{
+    let sc = 1.0, a = 1.0;
+    if (u < 0.25) {{ const p = u / 0.25; sc = 1.38 - 0.38 * p; a = 0.45 + 0.55 * p; }}
+    else if (u > 0.80) {{ const p = (u - 0.80) / 0.20; sc = 1.0 - 0.12 * p; a = Math.max(0.25, 1.0 - 0.75 * p); }}
+    else {{ sc = 1.0 + 0.04 * Math.sin(u * Math.PI * 4.0); }}
+    return [Math.max(0.05, Math.min(1.0, a)), 0.0, sc];
+  }}
+  if (m === 'slide_bar_reveal') {{
+    if (u < 0.30) {{ const p = u / 0.30; return [Math.max(0.05, 0.3 + 0.7 * p), (1 - p) * -0.04, 1.0]; }}
+    if (u > 0.80) {{ const p = (u - 0.80) / 0.20; return [Math.max(0.25, 1.0 - 0.75 * p), p * 0.03, 1.0]; }}
+    return [1.0, 0.0, 1.0];
+  }}
+  return [Math.max(0, Math.min(1, u * 4.0)), 0.0, 1.0];
+}}
 
 function renderShader(ctx2d, w, h, layer, env, tSec) {{
   const p = layer.props || {{}};
   const energyKey = (layer.bindings && layer.bindings.energy) || 'bass';
   const e = Number((env && env[energyKey]) || 0.35);
-  const inten = Number(p.intensity || 0.5) * (0.55 + e * 0.9);
-  const cx = w * 0.5, cy = h * 0.5;
-  const r = Math.min(w, h) * (0.38 + 0.16 * Math.sin(tSec * 2.2) + e * 0.18);
-  const grad = ctx2d.createRadialGradient(cx, cy, r * 0.08, cx, cy, r);
-  grad.addColorStop(0, p.colorA || '#FFD166');
-  grad.addColorStop(1, 'rgba(0,0,0,0)');
+  const inten = Math.max(0, Math.min(1, Number(p.intensity || 0.5) * (0.45 + e * 0.85) * layer.opacity));
+  const c1 = parseHexRgb(p.colorA || '#FFD166');
+  const c2 = parseHexRgb(p.colorB || '#1B2230');
+  const mode = String(p.mode || 'warm_glow');
+  const sw = Math.min(w, 180);
+  const sh = Math.max(1, Math.round(sw * (h / Math.max(1, w))));
+  const off = document.createElement('canvas');
+  off.width = sw; off.height = sh;
+  const octx = off.getContext('2d');
+  const img = octx.createImageData(sw, sh);
+  const d = img.data;
+  const denom = Math.max(0.03, 0.14 + 0.12 * e);
+  for (let y = 0; y < sh; y++) {{
+    const ny = (y / Math.max(1, sh - 1)) - 0.5;
+    for (let x = 0; x < sw; x++) {{
+      const nx = (x / Math.max(1, sw - 1)) - 0.5;
+      const dist = Math.hypot(nx, ny);
+      let k = 0, a = 0;
+      if (mode === 'neon_rings') {{
+        k = 0.5 + 0.5 * Math.sin(dist * 18.0 - tSec * 4.5);
+        a = Math.max(0, Math.min(1, (1.0 - dist * 1.9) * k * inten));
+      }} else {{
+        k = Math.exp(-(dist * dist) / denom);
+        a = Math.max(0, Math.min(1, k * inten));
+      }}
+      const idx = (y * sw + x) * 4;
+      d[idx] = Math.round(c1[0] * k + c2[0] * (1 - k));
+      d[idx + 1] = Math.round(c1[1] * k + c2[1] * (1 - k));
+      d[idx + 2] = Math.round(c1[2] * k + c2[2] * (1 - k));
+      d[idx + 3] = Math.round(a * 255);
+    }}
+  }}
+  octx.putImageData(img, 0, 0);
   ctx2d.save();
-  ctx2d.globalAlpha = Math.max(0.0, Math.min(1.0, inten * layer.opacity));
-  ctx2d.fillStyle = grad;
-  ctx2d.fillRect(0, 0, w, h);
+  ctx2d.imageSmoothingEnabled = true;
+  ctx2d.drawImage(off, 0, 0, w, h);
+  ctx2d.restore();
+}}
+
+function applyRadialMask(ctx2d, w, h, radNorm) {{
+  const off = document.createElement('canvas');
+  off.width = w; off.height = h;
+  const octx = off.getContext('2d');
+  const img = octx.createImageData(w, h);
+  const d = img.data;
+  for (let y = 0; y < h; y++) {{
+    const dy = (y / Math.max(1, h)) - 0.5;
+    for (let x = 0; x < w; x++) {{
+      const dx = (x / Math.max(1, w)) - 0.5;
+      const dist = Math.hypot(dx, dy);
+      const m = Math.max(0, Math.min(1, (radNorm - dist) / 0.18));
+      const idx = (y * w + x) * 4;
+      d[idx] = 255; d[idx + 1] = 255; d[idx + 2] = 255; d[idx + 3] = Math.round(m * 255);
+    }}
+  }}
+  octx.putImageData(img, 0, 0);
+  ctx2d.save();
+  ctx2d.globalCompositeOperation = 'destination-in';
+  ctx2d.drawImage(off, 0, 0);
   ctx2d.restore();
 }}
 
@@ -163,6 +491,7 @@ window.__STUDIO_RENDER_FRAME__ = function(ctx) {{
     glCanvas.width = w; glCanvas.height = h;
     fxCanvas.width = w; fxCanvas.height = h;
   }}
+  svgLayer.setAttribute('viewBox', '0 0 ' + w + ' ' + h);
   const gl2d = glCanvas.getContext('2d');
   const fx = fxCanvas.getContext('2d');
   gl2d.clearRect(0, 0, w, h);
@@ -178,58 +507,90 @@ window.__STUDIO_RENDER_FRAME__ = function(ctx) {{
   for (const lay of PACK.layers) {{
     const t0 = Number(lay.inMs || 0);
     const t1 = lay.outMs == null ? durMs : Number(lay.outMs);
-    if (tMs < t0 || tMs > t1) continue;
+    if (tMs < t0 - 0.001 || tMs > t1 + 0.001) continue;
     const u = Math.max(0, Math.min(1, (tMs - t0) / Math.max(1, t1 - t0)));
     const p = lay.props || {{}};
 
     if (lay.type === 'shader_glsl') {{
-      renderShader(gl2d, w, h, lay, env, tSec);
+      renderShader(fx, w, h, lay, env, tSec);
     }} else if (lay.type === 'svg_path') {{
-      const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-      const d = p.shape === 'arch'
-        ? 'M 180 860 L 180 380 A 320 320 0 0 1 820 380 L 820 860'
-        : 'M 120 180 L 880 180 L 880 820 L 120 820 Z';
-      path.setAttribute('d', d);
-      path.setAttribute('fill', 'none');
-      path.setAttribute('stroke', p.color || '#FFFFFF');
-      path.setAttribute('stroke-width', String(p.strokeWidth || 6));
-      path.setAttribute('pathLength', '1');
-      path.setAttribute('stroke-dasharray', '1');
-      path.setAttribute('stroke-dashoffset', String(Math.max(0, 1 - Math.min(1, u * 1.4))));
-      svgLayer.appendChild(path);
+      const sw = Math.max(2, Math.round(Number(p.strokeWidth || 6) * (w / 1080.0)));
+      const prog = Math.max(0.05, Math.min(1.0, u * 1.35));
+      const pts = progressivePoints(svgPathPoints(p.shape || 'rect_bracket', w, h), prog);
+      if (pts.length >= 2) {{
+        fx.save();
+        fx.strokeStyle = p.color || '#FFFFFF';
+        fx.globalAlpha = lay.opacity;
+        fx.lineWidth = sw;
+        fx.lineCap = 'round';
+        fx.lineJoin = 'round';
+        fx.beginPath();
+        fx.moveTo(pts[0][0], pts[0][1]);
+        for (let i = 1; i < pts.length; i++) fx.lineTo(pts[i][0], pts[i][1]);
+        fx.stroke();
+        fx.restore();
+        const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+        path.setAttribute('d', 'M ' + pts.map(pt => pt[0].toFixed(1) + ' ' + pt[1].toFixed(1)).join(' L '));
+        path.setAttribute('fill', 'none');
+        path.setAttribute('stroke', 'transparent');
+        path.setAttribute('stroke-width', String(sw));
+        svgLayer.appendChild(path);
+      }}
     }} else if (lay.type === 'particles') {{
-      const cnt = Number(p.count || 20);
-      const burst = Number(env[(lay.bindings && lay.bindings.burst) || 'snare'] || 0.2);
+      const cnt = Math.max(4, Math.min(80, Number(p.count || 24)));
+      const burst = Number(env[(lay.bindings && lay.bindings.burst) || 'snare'] || 0.25);
+      const rr = Math.max(2.0, (3.0 + burst * 6.0) * (w / 720.0));
+      fx.save();
       fx.fillStyle = p.color || '#FFE066';
+      fx.globalAlpha = Math.max(0, (1 - u * 0.55) * lay.opacity);
       for (let i = 0; i < cnt; i++) {{
-        const ang = (i / cnt) * Math.PI * 2 + tSec * 0.8;
-        const rad = (0.08 + u * 0.36 + burst * 0.1) * Math.min(w, h);
+        const ang = (i / cnt) * Math.PI * 2 + tSec * 0.9;
+        const rad = (0.08 + u * 0.34 + burst * 0.12) * Math.min(w, h);
         const px = w * 0.5 + Math.cos(ang) * rad;
         const py = h * 0.5 + Math.sin(ang) * rad;
-        fx.globalAlpha = Math.max(0, (1 - u * 0.6) * lay.opacity);
         fx.beginPath();
-        fx.arc(px, py, 4 + burst * 8, 0, Math.PI * 2);
+        fx.arc(px, py, rr, 0, Math.PI * 2);
         fx.fill();
       }}
-      fx.globalAlpha = 1;
+      fx.restore();
     }} else if (lay.type === 'kinetic_type') {{
+      const txt = String(p.text || '').trim();
+      if (!txt) continue;
       const sKey = (lay.bindings && lay.bindings.scale) || 'vocal';
       const sEnv = Number(env[sKey] || 0);
       const useAnc = Boolean(anc && lay.bindings && lay.bindings.anchor);
-      const px = useAnc ? Number(anc.x) * w : w * Number(p.xNorm || 0.5);
-      const py = useAnc ? Number(anc.y) * h : h * Number(p.yNorm || 0.5);
-      const sc = (useAnc ? Number(anc.scale || 1) : 1) * (1 + sEnv * 0.16);
+      const [ma, dyNorm, msc] = motionTransform(p.motionStyle, u);
+      const px = useAnc ? Number(anc.x) * w : w * Number(p.xNorm == null ? 0.5 : p.xNorm);
+      const py = (useAnc ? Number(anc.y) * h : h * Number(p.yNorm == null ? 0.5 : p.yNorm)) + dyNorm * h;
+      const sc = (useAnc ? Number(anc.scale || 1) : 1) * (1 + sEnv * 0.16) * msc;
+      const fsize = Math.max(14, Math.round(Number(p.fontSize || 54) * (w / 1080.0) * sc));
+      const fspec = resolveFont(p.fontFamily);
+      const align = String(p.align || 'center');
       fx.save();
       fx.translate(px, py);
-      fx.scale(sc, sc);
       if (useAnc && anc.rotationDeg) fx.rotate(Number(anc.rotationDeg) * Math.PI / 180);
-      fx.font = 'bold ' + String(p.fontSize || 52) + 'px sans-serif';
-      fx.textAlign = 'center';
+      fx.font = fspec.weight + ' ' + fsize + 'px ' + fspec.css;
+      fx.textAlign = align;
       fx.textBaseline = 'middle';
+      if (p.bgColor) {{
+        const met = fx.measureText(txt);
+        const padX = Math.max(10, Math.round(fsize * 0.45));
+        const padY = Math.max(6, Math.round(fsize * 0.28));
+        const bx = align === 'left' ? -padX : (align === 'right' ? -met.width - padX : -met.width * 0.5 - padX);
+        const rgbBg = parseHexRgb(p.bgColor);
+        const bgA = Number(p.bgAlpha == null ? 0.72 : p.bgAlpha) * ma * lay.opacity;
+        fx.fillStyle = 'rgba(' + rgbBg[0] + ',' + rgbBg[1] + ',' + rgbBg[2] + ',' + bgA.toFixed(3) + ')';
+        fx.fillRect(bx, -fsize * 0.5 - padY, met.width + padX * 2, fsize + padY * 2);
+      }}
       fx.fillStyle = p.color || '#FFFFFF';
-      fx.globalAlpha = Math.min(1, u * 4) * lay.opacity;
-      fx.fillText(String(p.text || ''), 0, 0);
+      fx.globalAlpha = ma * lay.opacity;
+      fx.fillText(txt, 0, 0);
       fx.restore();
+    }} else if (lay.type === 'mask') {{
+      if (String(p.shape || 'radial_open') === 'radial_open') {{
+        const radNorm = Math.max(0.15, Math.min(1.25, 0.2 + u * 1.1));
+        applyRadialMask(fx, w, h, radNorm);
+      }}
     }}
   }}
 }};
@@ -290,34 +651,7 @@ def _render_software_frame(
             col = (*_hex_rgb(p.get("color", "#FFFFFF")), int(round(255 * op)))
             sw = max(2, int(round(float(p.get("strokeWidth", 6)) * (w / 1080.0))))
             prog = max(0.05, min(1.0, u * 1.35))
-            if str(p.get("shape") or "rect_bracket") == "arch":
-                pts = [
-                    (w * 0.18, h * 0.80),
-                    (w * 0.18, h * 0.36),
-                    (w * 0.50, h * 0.16),
-                    (w * 0.82, h * 0.36),
-                    (w * 0.82, h * 0.80),
-                ]
-            else:
-                pts = [
-                    (w * 0.12, h * 0.22),
-                    (w * 0.88, h * 0.22),
-                    (w * 0.88, h * 0.78),
-                    (w * 0.12, h * 0.78),
-                    (w * 0.12, h * 0.22),
-                ]
-            # Progressive polyline draw
-            total_segs = len(pts) - 1
-            f_pos = prog * total_segs
-            draw_pts = [pts[0]]
-            for si in range(total_segs):
-                if f_pos >= si + 1:
-                    draw_pts.append(pts[si + 1])
-                elif f_pos > si:
-                    frac = f_pos - si
-                    a, b = pts[si], pts[si + 1]
-                    draw_pts.append((a[0] + (b[0] - a[0]) * frac, a[1] + (b[1] - a[1]) * frac))
-                    break
+            draw_pts = _progressive_points(_svg_path_points(str(p.get("shape") or "rect_bracket"), w, h), prog)
             if len(draw_pts) >= 2:
                 dr.line(draw_pts, fill=col, width=sw, joint="curve")
             canvas.alpha_composite(layer_im)
@@ -344,18 +678,28 @@ def _render_software_frame(
                 continue
             s_env = float(env.get(str(bindings.get("scale") or "vocal"), 0.0))
             use_anc = bool(anchor_pose and bindings.get("anchor"))
+            ma, dy_norm, msc = _motion_transform(str(p.get("motionStyle") or "default"), u)
             px = float(anchor_pose["x"]) * w if use_anc else w * float(p.get("xNorm", 0.5))
-            py = float(anchor_pose["y"]) * h if use_anc else h * float(p.get("yNorm", 0.5))
-            sc = (float(anchor_pose.get("scale", 1.0)) if use_anc else 1.0) * (1.0 + s_env * 0.16)
+            py = (float(anchor_pose["y"]) * h if use_anc else h * float(p.get("yNorm", 0.5))) + dy_norm * h
+            sc = (float(anchor_pose.get("scale", 1.0)) if use_anc else 1.0) * (1.0 + s_env * 0.16) * msc
             fsize = max(14, int(round(float(p.get("fontSize", 54)) * (w / 1080.0) * sc)))
-            font = _load_font(fsize)
+            font = _load_font(fsize, font_family=p.get("fontFamily"))
             rgb = _hex_rgb(p.get("color", "#FFFFFF"))
-            alpha_i = int(round(255 * min(1.0, u * 4.0) * op))
+            alpha_i = int(round(255 * ma * op))
             layer_im = Image.new("RGBA", (w, h), (0, 0, 0, 0))
             dr = ImageDraw.Draw(layer_im)
             bb = dr.textbbox((0, 0), txt, font=font)
             tw, th = bb[2] - bb[0], bb[3] - bb[1]
-            dr.text((px - tw * 0.5, py - th * 0.5), txt, fill=(*rgb, alpha_i), font=font)
+            align = str(p.get("align") or "center").strip().lower()
+            tx = px if align == "left" else (px - tw if align == "right" else px - tw * 0.5)
+            ty = py - th * 0.5
+            if p.get("bgColor"):
+                bg_rgb = _hex_rgb(str(p["bgColor"]))
+                bg_a = int(round(255 * float(p.get("bgAlpha", 0.72)) * ma * op))
+                pad_x = max(10, int(round(fsize * 0.45)))
+                pad_y = max(6, int(round(fsize * 0.28)))
+                dr.rectangle([tx - pad_x, ty - pad_y, tx + tw + pad_x, ty + th + pad_y], fill=(*bg_rgb, bg_a))
+            dr.text((tx, ty), txt, fill=(*rgb, alpha_i), font=font)
             if use_anc and abs(float(anchor_pose.get("rotationDeg", 0.0))) > 0.2:
                 layer_im = layer_im.rotate(-float(anchor_pose["rotationDeg"]), resample=Image.Resampling.BILINEAR)
             canvas.alpha_composite(layer_im)
@@ -501,7 +845,7 @@ def render_motion_pack_preview_sheet(
     beat_map: dict[str, Any] | None = None,
     audio_envelopes: dict[str, Any] | None = None,
     motion_anchor: dict[str, Any] | str | None = None,
-    prefer_chrome: bool = False,
+    prefer_chrome: bool = True,
     library_root: str | Path | None = None,
 ) -> tuple[dict[str, Any], Image.Image]:
     total = max(3, int(round((duration_ms / 1000.0) * fps)))
@@ -563,7 +907,7 @@ def mcp_motion_pack(args: dict[str, Any], root: str | Path | None = None) -> tup
                 saved,
                 width=int(args.get("width", 540)),
                 height=int(args.get("height", 960)),
-                prefer_chrome=bool(args.get("preferChrome", False)),
+                prefer_chrome=bool(args.get("preferChrome", True)),
                 library_root=lib_root,
             )
             return ok_envelope({"pack": saved, "preview": meta}), sheet
@@ -581,7 +925,7 @@ def mcp_motion_pack(args: dict[str, Any], root: str | Path | None = None) -> tup
                     beat_map=args.get("beatMap"),
                     audio_envelopes=args.get("audioEnvelopes"),
                     motion_anchor=args.get("motionAnchor"),
-                    prefer_chrome=bool(args.get("preferChrome", False)),
+                    prefer_chrome=bool(args.get("preferChrome", True)),
                     library_root=lib_root,
                 )
                 return ok_envelope(meta), sheet
