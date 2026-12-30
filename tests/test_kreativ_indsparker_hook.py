@@ -411,9 +411,37 @@ def test_p0_p1_contracts_and_extended_hook_and_audit_material() -> None:
     print("[PASS] 4. P0/P1 contract parity, extended hook (4:5, max_batch_frames, fonts) & audit_material.py")
 
 
+def test_generative_alchemy_and_anti_slideshow_contracts() -> None:
+    ga_path = AGENTS_DIR / "skills" / "kreativ-indsparker" / "references" / "generative-alchemy.md"
+    assert ga_path.is_file(), f"Missing {ga_path}"
+    ga_txt = ga_path.read_text(encoding="utf-8")
+    for token in ("Nano Banana 3", "Omni 1.2 Flash", "EU/EEA", "first_frame", "Anti-Slideshow"):
+        assert token in ga_txt, f"generative-alchemy.md missing token: {token}"
+
+    skill_txt = (AGENTS_DIR / "skills" / "kreativ-indsparker" / "SKILL.md").read_text(encoding="utf-8")
+    assert len(skill_txt.splitlines()) < 150, f"SKILL.md must be < 150 lines, got {len(skill_txt.splitlines())}"
+    for token in ("generative-alchemy.md", "Anti-Slideshow", "TASTE.md", "3-Pitch Gate"):
+        assert token in skill_txt, f"SKILL.md missing generative alchemy token: {token}"
+
+    agent_txt = (AGENTS_DIR / "agents" / "kreativ-indsparker.md").read_text(encoding="utf-8")
+    for token in ("generative-alchemy.md", "Anti-Slideshow", "TASTE.md", "3-Pitch Gate"):
+        assert token in agent_txt, f"kreativ-indsparker.md missing generative alchemy token: {token}"
+
+    vild_txt = (AGENTS_DIR / "agents" / "vildskud-ideator.md").read_text(encoding="utf-8")
+    for token in ("generative-alchemy.md", "TASTE.md"):
+        assert token in vild_txt, f"vildskud-ideator.md missing token: {token}"
+
+    bens_txt = (AGENTS_DIR / "agents" / "benspaends-instruktor.md").read_text(encoding="utf-8")
+    for token in ("Anti-Slideshow", "generative-alchemy.md"):
+        assert token in bens_txt, f"benspaends-instruktor.md missing token: {token}"
+
+    print("[PASS] 5. Generative Alchemy (Nano Banana 3 + Flow), 3-Pitch Gate, TASTE.md & Anti-Slideshow Kill-List")
+
+
 if __name__ == "__main__":
     test_hook_allows_travel_and_hybrid_and_denies_invalid_or_unsafe()
     test_skill_md_4_track_table_and_rules_versions()
     test_upgraded_agent_architecture_contracts()
     test_p0_p1_contracts_and_extended_hook_and_audit_material()
+    test_generative_alchemy_and_anti_slideshow_contracts()
     print("\nALL KREATIV-INDSPARKER HOOK & SKILL v11.2.0 TESTS PASSED!")

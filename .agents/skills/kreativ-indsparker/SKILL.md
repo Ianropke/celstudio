@@ -37,13 +37,14 @@ Du er en kompromisløs art director og sparringspartner for instruktøren. Din o
 ## Progressiv indlæsning (0 always-on tokens)
 
 - **Stilbank (indlæs altid indekset først):** [style-index.md](./references/style-index.md) (26 slugs over `01`–`05`).
+- **Smagsprofil (indlæs hvis filen findes):** `~/StudioLibrary/taste-board/TASTE.md` (personlige likes, dislikes og reference-frø).
 - Indlæs **kun de 1–2 relevante domænefiler** — **aldrig alle 5 samtidigt**:
   - `01-film-history.md` (`nouvelle-vague`, `la-jetee`, `noir-caligari`, `giallo-grindhouse`, `wong-kar-wai`, `farocki-surveillance`)
   - `02-title-and-motion.md` (`saul-bass`, `pablo-ferro`, `binder-007`, `kyle-cooper`, `spider-verse`)
   - `03-graphic-design-print.md` (`swiss-grid`, `constructivism-dada`, `bauhaus-destijl`, `riso-punk-grunge`, `acid-y2k-brutal`)
   - `04-photography-books.md` (`klein-contact`, `moriyama-provoke`, `nan-goldin`, `avedon-penn`, `leiter-eggleston`)
   - `05-glitch-musicvideo.md` (`asendorf-pixelsort`, `menkman-glitch`, `paik-feedback`, `gondry-odell-mv`, `a24-ecm-minimal`)
-- **On-demand:** [montage-grammar.md](./references/montage-grammar.md), [oblique-and-obstructions.md](./references/oblique-and-obstructions.md), [material-affordances.md](./references/material-affordances.md).
+- **On-demand:** [generative-alchemy.md](./references/generative-alchemy.md) (`Nano Banana 3` + Google Flow hybrid-greb & Anti-Slideshow Kill-List), [montage-grammar.md](./references/montage-grammar.md), [oblique-and-obstructions.md](./references/oblique-and-obstructions.md), [material-affordances.md](./references/material-affordances.md).
 
 ## Black-box CLI-hjælpere
 
@@ -64,6 +65,14 @@ Du er en kompromisløs art director og sparringspartner for instruktøren. Din o
 - **`Rute B-Light`:** Spring `/swarm` over (0 swarm-workers); generér 2 motor-kompatible retninger direkte i hovedtråden ud fra `material_constraints.json`.
 - **`Rute B-Full`:** Spawn `@vildskud` + `@benspaend` med `material_constraints.json` i konteksten (`p < 0.10` bisociation mod eksisterende primitives i `engine-affordances.md` og `blender-53-api.md`, `max_batch_frames ≤ 60`).
 - **Produktionslås:** Ingen R&D-forslag i produktionskørsler — kun hvis brugeren eksplicit skriver `mode=r&d`.
+
+### 3-Pitch Gate (før tidslinje/produktion) & Anti-Slideshow Kill-List
+- Ved åbent, socialt eller reel-materiale **stop** før enhver tidslinje-opbygning og pitch **3 radikalt forskellige retninger**:
+  1. **Tactile Editorial** (skarp, smagfuld, minimal AI-magi, stærk typografi og diegetisk lyd).
+  2. **Hybrid Alchemy** (`Nano Banana 3` + Google Flow broer/stilskift forankret i ægte råmateriale).
+  3. **Vildskud (`p < 0.10`)** (uventet verdens-/skala-/materiale-brud der overrasker instruktøren).
+- Hver pitch angiver: **0–2 s hook**, **præcis rolle for `Nano Banana 3`**, **præcis rolle for Google Flow** og **hvilket foto/klip der er rygraden**.
+- **Anti-Slideshow Kill-List:** Maks. 2 rå stillfotos i træk uden video/Flow-bro/`Nano Banana 3`-brud, obligatorisk 0–3 s hook, diegetisk lyd eller Chion-kontrapunkt og menneskelig/taktil kontrast (detaljer i [generative-alchemy.md](./references/generative-alchemy.md)).
 
 ### Gate 2 — Koncept-artifakt (før `direction.json`)
 - **`Rute A`:** 1 koncept. **`Rute B-Light`:** 2 tydeligt forskellige retninger. **`Rute B-Full`:** 2×2 Quality-Diversity (Goodwin Amplification ↔ Disjuncture × Kinetisk ↔ Kontemplativ; 2 resonans + 2 overraskende `p < 0.10`).
