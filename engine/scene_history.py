@@ -211,24 +211,27 @@ class SceneHistoryStore:
         if not scene_path.is_file():
             raise FileNotFoundError(f"Scene '{sid}' does not exist.")
 
-        current = json.loads(scene_path.read_text(encoding="utf-8"))
-        if current.get("locked") is True and not force:
-            raise PermissionError(
-                f"HTTP 423: Scene '{sid}' is locked. Unlock it before rollback (or pass force=True)."
+        from engine.scene_store import scene_file_lock
+
+        with scene_file_lock(scene_path):
+            current = json.loads(scene_path.read_text(encoding="utf-8"))
+            if current.get("locked") is True and not force:
+                raise PermissionError(
+                    f"HTTP 423: Scene '{sid}' is locked. Unlock it before rollback (or pass force=True)."
+                )
+
+            target_id = self.resolve_snapshot_id(sid, snapshot_id=snapshot_id, current_scene=current)
+            target_scene = self.load_snapshot(sid, target_id)
+
+            # Non-destructive: always preserve current state before restoring target!
+            pre_meta = self.record_snapshot(
+                sid,
+                current,
+                reason="pre_rollback",
+                rolled_back_from=target_id,
+                force_record=True,
             )
-
-        target_id = self.resolve_snapshot_id(sid, snapshot_id=snapshot_id, current_scene=current)
-        target_scene = self.load_snapshot(sid, target_id)
-
-        # Non-destructive: always preserve current state before restoring target!
-        pre_meta = self.record_snapshot(
-            sid,
-            current,
-            reason="pre_rollback",
-            rolled_back_from=target_id,
-            force_record=True,
-        )
-        _atomic_write_json(scene_path, target_scene)
+            _atomic_write_json(scene_path, target_scene)
 
         return {
             "ok": True,

@@ -105,7 +105,7 @@ from engine.render_jobs import (
     start_render as rj_start_render,
 )
 from engine.seam_qa import audit_film_seams as sqa_audit_film_seams
-from engine.scene_store import SceneLockedError, save_scene as store_save_scene
+from engine.scene_store import SceneLockedError, save_scene as store_save_scene, scene_file_lock
 from engine.studio_fabric import (
     ALLOWED_FPS,
     ASSET_TYPES,
@@ -2894,6 +2894,7 @@ COMPACT_TOOLS = [
     next(t for t in FULL_TOOLS if t[0] == "flow_bridge"),
     next(t for t in FULL_TOOLS if t[0] == "design_critic"),
     next(t for t in FULL_TOOLS if t[0] == "style_pack"),
+    next(t for t in FULL_TOOLS if t[0] == "scene_history"),
     ("render_cel_project", "Kompilér og render CelStudio-film (fra direction/directionPath, blueprint eller filmId) i proxy (540p/15fps) eller master.",
      {"type": "object", "properties": {
          "direction": {"type": "object"}, "directionPath": {"type": "string"},
@@ -2925,6 +2926,30 @@ def _active_tools_for_profile() -> list[tuple]:
 def _send(msg: dict) -> None:
     sys.stdout.write(json.dumps(msg, ensure_ascii=False) + "\n")
     sys.stdout.flush()
+
+
+_SCENE_LOCKED_TOOLS = frozenset({
+    "set_camera_keyframe",
+    "upsert_layer_keyframe",
+    "add_bubble",
+    "add_layer",
+    "delete_layer",
+    "update_layer",
+    "update_scene_fx",
+    "build_puppet_rig",
+    "apply_acting_preset",
+    "add_eye_blink",
+    "track_video_point",
+    "track_video_planar",
+    "add_ink_path_layer",
+    "build_freeze_sketch_beat",
+    "generate_lipsync_layer",
+    "apply_depth_parallax_fx",
+    "add_subtitle_track",
+    "generate_voiceover_and_captions",
+    "scene_history",
+    "rollback_scene",
+})
 
 
 def handle_request(req: dict) -> dict | None:
@@ -2966,7 +2991,12 @@ def handle_request(req: dict) -> dict | None:
         if not fn:
             return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": f"Ukendt værktøj: {name}"}}
         try:
-            res = fn(args)
+            sid = args.get("sceneId") or args.get("scene_id")
+            if name in _SCENE_LOCKED_TOOLS and isinstance(sid, str) and sid.strip() and "/" not in sid and ".." not in sid:
+                with scene_file_lock(ROOT, sid.strip()):
+                    res = fn(args)
+            else:
+                res = fn(args)
             return {"jsonrpc": "2.0", "id": mid, "result": res}
         except Exception as e:
             return {

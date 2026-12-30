@@ -15,6 +15,7 @@ from engine.scene_store import (
     SceneRevisionConflictError,
     load_scene,
     save_scene,
+    scene_file_lock,
     sync_active_take,
 )
 
@@ -162,58 +163,59 @@ def rollback_scene(
         sjson = safe_join_root(root, "scenes", sid, "scene.json")
         if not sjson.is_file():
             raise StudioToolError("TARGET_NOT_FOUND", f"Scene '{sid}' not found", details={"scene_id": sid})
-        p, cur_scene = load_scene(root, sid)
+        with scene_file_lock(sjson):
+            p, cur_scene = load_scene(root, sid)
 
-        if cur_scene.get("locked") is True:
-            raise StudioToolError(
-                "SCENE_LOCKED",
-                f"Scene '{sid}' is locked; unlock before rollback.",
-                details={"scene_id": sid},
-            )
-
-        prev_rev = int(cur_scene.get("revision") or 0)
-        if expected_revision is not None:
-            try:
-                exp = int(expected_revision)
-            except (TypeError, ValueError) as exc:
-                raise StudioToolError("INVALID_ARGUMENTS", f"Invalid expected_revision: {expected_revision!r}") from exc
-            if exp != prev_rev:
+            if cur_scene.get("locked") is True:
                 raise StudioToolError(
-                    "REVISION_CONFLICT",
-                    f"Expected revision {exp}, current is {prev_rev}",
-                    details={"scene_id": sid, "expected_revision": exp, "current_revision": prev_rev},
+                    "SCENE_LOCKED",
+                    f"Scene '{sid}' is locked; unlock before rollback.",
+                    details={"scene_id": sid},
                 )
 
-        store = SceneHistoryStore(root)
-        raw_entries = list(store._read_index(sid))
-        target_entry = next((e for e in raw_entries if _entry_id(e) == hid), None)
-        if target_entry is None:
-            raise StudioToolError(
-                "HISTORY_ENTRY_NOT_FOUND",
-                f"History entry '{hid}' not found for scene '{sid}'",
-                details={"scene_id": sid, "history_id": hid},
+            prev_rev = int(cur_scene.get("revision") or 0)
+            if expected_revision is not None:
+                try:
+                    exp = int(expected_revision)
+                except (TypeError, ValueError) as exc:
+                    raise StudioToolError("INVALID_ARGUMENTS", f"Invalid expected_revision: {expected_revision!r}") from exc
+                if exp != prev_rev:
+                    raise StudioToolError(
+                        "REVISION_CONFLICT",
+                        f"Expected revision {exp}, current is {prev_rev}",
+                        details={"scene_id": sid, "expected_revision": exp, "current_revision": prev_rev},
+                    )
+
+            store = SceneHistoryStore(root)
+            raw_entries = list(store._read_index(sid))
+            target_entry = next((e for e in raw_entries if _entry_id(e) == hid), None)
+            if target_entry is None:
+                raise StudioToolError(
+                    "HISTORY_ENTRY_NOT_FOUND",
+                    f"History entry '{hid}' not found for scene '{sid}'",
+                    details={"scene_id": sid, "history_id": hid},
+                )
+
+            target_snap = _load_snapshot_json(store, sid, target_entry)
+            restored = copy.deepcopy(target_snap)
+            restored["id"] = sid
+            restored["locked"] = False
+            sync_active_take(restored)
+
+            changed_keys = _flat_diff_keys(cur_scene, restored)
+            save_reason = f"mcp:rollback_scene:{reason}" if reason else "mcp:rollback_scene"
+
+            save_scene(
+                root,
+                p,
+                restored,
+                reason=save_reason,
+                force=False,
+                check_lock=True,
+                record_history=True,
+                sync_take=True,
+                base_revision=expected_revision,
             )
-
-        target_snap = _load_snapshot_json(store, sid, target_entry)
-        restored = copy.deepcopy(target_snap)
-        restored["id"] = sid
-        restored["locked"] = False
-        sync_active_take(restored)
-
-        changed_keys = _flat_diff_keys(cur_scene, restored)
-        save_reason = f"mcp:rollback_scene:{reason}" if reason else "mcp:rollback_scene"
-
-        save_scene(
-            root,
-            p,
-            restored,
-            reason=save_reason,
-            force=False,
-            check_lock=True,
-            record_history=True,
-            sync_take=True,
-            base_revision=expected_revision,
-        )
 
         return ok_envelope({
             "scene_id": sid,

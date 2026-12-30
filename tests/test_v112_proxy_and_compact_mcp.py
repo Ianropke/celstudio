@@ -459,7 +459,7 @@ def test_compact_mcp_profile_and_dispatch() -> None:
             tools_compact = mcp_server.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})["result"]["tools"]
             compact_names = {t["name"] for t in tools_compact}
             assert compact_names == expected_compact, f"Unexpected production tools: {sorted(compact_names)}"
-            assert len(tools_compact) == 13
+            assert len(tools_compact) == 14
             assert 12 <= len(tools_compact) <= 16
 
             # Explicit compact profile also works

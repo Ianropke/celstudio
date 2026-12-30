@@ -211,7 +211,7 @@ def test_mcp_dispatch_and_vfx_docs_mirrored() -> None:
     try:
         os.environ["STUDIO_MCP_PROFILE"] = "compact"
         tools_c = mcp_server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})["result"]["tools"]
-        assert len(tools_c) == 13
+        assert len(tools_c) == 14
         assert "motion_anchor" in {t["name"] for t in tools_c}
         assert "character_studio" in {t["name"] for t in tools_c}
         assert "photo_montage" in {t["name"] for t in tools_c}

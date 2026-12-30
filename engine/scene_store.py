@@ -13,10 +13,17 @@ Single source of truth invariant:
 from __future__ import annotations
 
 import copy
+import contextlib
 import json
+import os
 import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Iterator
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 
 from engine.scene_history import SceneHistoryStore
 from engine.studio_fabric import atomic_write_json
@@ -25,6 +32,7 @@ TAKE_SYNC_KEYS = ("camera", "layers", "fx", "styleMode", "durationMs")
 
 _LOCK_GUARD = threading.Lock()
 _SCENE_LOCKS: dict[str, threading.RLock] = {}
+_THREAD_FLOCKS = threading.local()
 
 
 class SceneLockedError(PermissionError):
@@ -43,6 +51,49 @@ def _scene_lock(path: Path) -> threading.RLock:
             lock = threading.RLock()
             _SCENE_LOCKS[key] = lock
         return lock
+
+
+def _resolve_scene_path(root_or_path: str | Path, scene_id: str | None = None) -> Path:
+    if scene_id is not None:
+        return scene_json_path(root_or_path, str(scene_id))
+    return Path(root_or_path)
+
+
+@contextlib.contextmanager
+def scene_file_lock(root_or_path: str | Path, scene_id: str | None = None) -> Iterator[Path]:
+    """Re-entrant cross-process exclusive lock (`RLock` + `fcntl.flock(LOCK_EX)`) around a scene's read-modify-write."""
+    p = _resolve_scene_path(root_or_path, scene_id)
+    key = str(p.resolve())
+    rlock = _scene_lock(p)
+    with rlock:
+        held: dict[str, tuple[int, int]] = getattr(_THREAD_FLOCKS, "held", None) or {}
+        _THREAD_FLOCKS.held = held
+        if key in held:
+            fd, depth = held[key]
+            held[key] = (fd, depth + 1)
+            try:
+                yield p
+            finally:
+                held[key] = (fd, depth)
+            return
+
+        if fcntl is None:
+            yield p
+            return
+
+        lock_path = p.parent / ".scene.lock"
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            held[key] = (fd, 1)
+            yield p
+        finally:
+            held.pop(key, None)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
 
 
 def snapshot_take_fields(scene: dict[str, Any]) -> dict[str, Any]:
@@ -89,7 +140,7 @@ def load_scene(root: str | Path, scene_id: str) -> tuple[Path, dict[str, Any]]:
     p = scene_json_path(root, scene_id)
     if not p.exists():
         raise FileNotFoundError(f"Scene not found: {scene_id}")
-    with _scene_lock(p):
+    with scene_file_lock(p):
         data = json.loads(p.read_text(encoding="utf-8"))
     return p, data
 
@@ -121,7 +172,7 @@ def save_scene(
     else:
         p = scene_json_path(root, str(path_or_id))
 
-    with _scene_lock(p):
+    with scene_file_lock(p):
         prev: dict[str, Any] | None = None
         if p.exists():
             try:
@@ -157,3 +208,51 @@ def save_scene(
 
         atomic_write_json(p, scene)
         return snap
+
+
+def mutate_scene(
+    root: str | Path,
+    path_or_id: str | Path,
+    mutator_fn: Callable[[dict[str, Any]], dict[str, Any] | None],
+    *,
+    reason: str = "edit",
+    force: bool = False,
+    check_lock: bool = True,
+    record_history: bool = True,
+    sync_take: bool = True,
+    base_revision: int | None = None,
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Atomically execute read -> modify -> write under cross-process `fcntl.flock`."""
+    if isinstance(path_or_id, Path) or "/" in str(path_or_id) or str(path_or_id).endswith(".json"):
+        p = Path(path_or_id)
+    else:
+        p = scene_json_path(root, str(path_or_id))
+
+    with scene_file_lock(p):
+        if not p.exists():
+            raise FileNotFoundError(f"Scene not found: {path_or_id}")
+        scene = json.loads(p.read_text(encoding="utf-8"))
+        if check_lock and scene.get("locked") is True and not force:
+            sid = scene.get("id") or p.parent.name
+            raise SceneLockedError(
+                f"HTTP 423: Scene '{sid}' is locked. Unlock it before editing (or pass force=True)."
+            )
+        cur_rev = int(scene.get("revision") or 0)
+        if base_revision is not None and int(base_revision) != cur_rev:
+            raise SceneRevisionConflictError(
+                f"Scene revision conflict: expected {base_revision}, current {cur_rev}"
+            )
+        res = mutator_fn(scene)
+        updated = res if isinstance(res, dict) else scene
+        snap = save_scene(
+            root,
+            p,
+            updated,
+            reason=reason,
+            force=force,
+            check_lock=check_lock,
+            record_history=record_history,
+            sync_take=sync_take,
+            base_revision=base_revision,
+        )
+        return updated, snap
