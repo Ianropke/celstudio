@@ -1,15 +1,14 @@
 """Kontrolleret Design-Critic & Auto-Fix Loop (design_critic/1.0).
 
-Evaluerer en scene/tidslinje-specifikation (og evt. preview-frames) på 4 dimensioner
-ved både 1:1 og 360 px mobil-skala:
-1. `legibility_360px`: kontrastforhold (WCAG), tekststørrelse og safe-area marginer
-2. `face_collisions`: overlap mellem titler/overlays og ansigtsbokse
-3. `pacing`: klip-varighedsvarians, døde/sorte segmenter og beat-justering
-4. `light_match`: luma-/farvetemperatur-forskel mellem overlay/forgrund og baggrund
+Evaluerer en rigtig tidslinje/scene-specifikation (og evt. renderede preview-frames) på:
+1. `legibility_360px`: tekststørrelse ved mobilskala, WCAG-kontrast (målt direkte mod frame-pixels
+   når `preview_frames` er angivet) og safe-area marginer
+2. `reading_time`: tilstrækkelig læsetid (`max(1.2, ord/3.0)` sek.) pr. tekst-overlay/title_card
+3. `face_collisions`: overlap mellem titler/overlays og ansigtsbokse (manuelt eller via Apple Vision)
+4. `pacing`: klip-varighedsvarians og alt for korte/lange segmenter
+5. `light_match`: rådgivende luma-match mellem forgrund og baggrund
 
-Returnerer strukturerede **RFC 6902 JSON Patch**-forslag med tidskode, samt et strengt
-begrænset selvrettelsesloop (`1 <= max_iterations <= 3`) med snapshot/rollback-historik
-og side-om-side før/efter diff-PNG.
+Ukendt eller tomt input rejser altid `StudioToolError("INVALID_ARGUMENTS")` — aldrig 100 point.
 """
 
 from __future__ import annotations
@@ -18,7 +17,6 @@ import copy
 import datetime as dt
 import json
 import math
-import os
 from pathlib import Path
 from typing import Any, Callable
 
@@ -30,6 +28,17 @@ from engine.studio_fabric import atomic_write_json as _atomic_write_json
 
 DESIGN_CRITIC_SCHEMA_VERSION = "design_critic/1.0"
 MAX_ALLOWED_ITERATIONS = 3
+_EVALUABLE_KEYS = (
+    "overlays",
+    "segments",
+    "v1_segments",
+    "v2_titles",
+    "title_cards",
+    "v2_optical_titles",
+    "v2_overlays",
+    "overlay_layers",
+    "layers",
+)
 
 
 def _utc_now() -> str:
@@ -77,7 +86,7 @@ def _contrast_ratio(fg: tuple[int, int, int], bg: tuple[int, int, int]) -> float
 
 
 def _iou(box_a: list[float], box_b: list[float]) -> float:
-    """Overlap ratio of [x0, y0, x1, y1] normalized boxes."""
+    """Overlap ratio of [x0, y0, x1, y1] normalized boxes relative to box_a area."""
     ax0, ay0, ax1, ay1 = box_a
     bx0, by0, bx1, by1 = box_b
     ix0, iy0 = max(ax0, bx0), max(ay0, by0)
@@ -88,6 +97,145 @@ def _iou(box_a: list[float], box_b: list[float]) -> float:
         return 0.0
     area_a = max(1e-6, (ax1 - ax0) * (ay1 - ay0))
     return inter / area_a
+
+
+def _position_to_box(pos: Any, default_y: tuple[float, float] = (0.76, 0.90)) -> list[float]:
+    p = str(pos or "").strip().lower()
+    if p == "top":
+        return [0.08, 0.08, 0.92, 0.24]
+    if p in ("center", "middle"):
+        return [0.08, 0.40, 0.92, 0.60]
+    if p == "bottom":
+        return [0.08, 0.74, 0.92, 0.90]
+    return [0.08, default_y[0], 0.92, default_y[1]]
+
+
+def _normalize_target_spec(raw_spec: dict[str, Any]) -> tuple[dict[str, Any], str]:
+    """Normalize canonical critic specs, CutStudio Timeline dicts, and CelStudio scene.json dicts."""
+    if any(raw_spec.get(k) for k in ("overlays", "segments")):
+        return raw_spec, "design_critic"
+
+    norm: dict[str, Any] = {
+        "width": int(raw_spec.get("width") or 1080),
+        "height": int(raw_spec.get("height") or 1920),
+        "bg_color": raw_spec.get("bg_color") or "#141820",
+        "overlays": [],
+        "segments": [],
+        "face_boxes": list(raw_spec.get("face_boxes") or []),
+    }
+    w = float(max(1, norm["width"]))
+    h = float(max(1, norm["height"]))
+
+    # CutStudio Timeline format
+    if any(raw_spec.get(k) for k in ("v1_segments", "v2_titles", "title_cards", "v2_optical_titles", "v2_overlays")):
+        for si, seg in enumerate(raw_spec.get("v1_segments") or []):
+            if not isinstance(seg, dict):
+                continue
+            spd = max(0.1, float(seg.get("speed") or 1.0))
+            dur = max(0.0, (float(seg.get("out_sec") or 0.0) - float(seg.get("in_sec") or 0.0)) / spd)
+            norm["segments"].append({"id": seg.get("id") or f"seg_{si}", "duration_sec": round(dur, 3)})
+
+        for ti, card in enumerate([*(raw_spec.get("v2_titles") or []), *(raw_spec.get("title_cards") or [])]):
+            if not isinstance(card, dict):
+                continue
+            st = float(card.get("start_sec") or 0.0)
+            dur = float(card.get("duration_sec") or 0.0)
+            txt = " ".join(x for x in (str(card.get("title") or "").strip(), str(card.get("subtitle") or "").strip()) if x)
+            norm["overlays"].append({
+                "id": card.get("id") or f"title_{ti}",
+                "text": txt,
+                "start_sec": st,
+                "end_sec": st + max(0.0, dur),
+                "font_size": float(card.get("title_size") or card.get("font_size") or 54.0),
+                "color": str(card.get("text_color") or card.get("color") or "#FFFFFF"),
+                "bg_color": str(card.get("bg_color") or norm["bg_color"]),
+                "box": card.get("box") if isinstance(card.get("box"), list) else _position_to_box(card.get("position")),
+            })
+
+        for oi, ot in enumerate(raw_spec.get("v2_optical_titles") or []):
+            if not isinstance(ot, dict):
+                continue
+            st = float(ot.get("start_sec") or 0.0)
+            dur = float(ot.get("duration_sec") or 0.0)
+            txt = " ".join(x for x in (str(ot.get("line1") or "").strip(), str(ot.get("line2") or "").strip(), str(ot.get("text") or "").strip()) if x)
+            yn = float(ot.get("y_norm") if ot.get("y_norm") is not None else 0.48)
+            norm["overlays"].append({
+                "id": ot.get("id") or f"optical_{oi}",
+                "text": txt,
+                "start_sec": st,
+                "end_sec": st + max(0.0, dur),
+                "font_size": float(ot.get("font_size") or 56.0),
+                "color": str(ot.get("text_color") or ot.get("color") or "#F5EFE2"),
+                "bg_color": str(ot.get("bg_color") or norm["bg_color"]),
+                "box": [0.08, max(0.06, yn - 0.10), 0.92, min(0.94, yn + 0.10)],
+            })
+
+        for wi, ov in enumerate(raw_spec.get("v2_overlays") or []):
+            if not isinstance(ov, dict):
+                continue
+            st = float(ov.get("start_sec") or 0.0)
+            dur = float(ov.get("duration_sec") or 0.0)
+            props = ov.get("props") if isinstance(ov.get("props"), dict) else {}
+            txt = " ".join(x for x in (str(props.get("title") or "").strip(), str(props.get("text") or "").strip()) if x)
+            sb = ov.get("safe_box")
+            if isinstance(sb, list) and len(sb) == 4:
+                box = [sb[0] / w, sb[1] / h, sb[2] / w, sb[3] / h]
+            else:
+                box = [0.08, 0.72, 0.92, 0.90]
+            norm["overlays"].append({
+                "id": ov.get("id") or f"overlay_{wi}",
+                "text": txt,
+                "start_sec": st,
+                "end_sec": st + max(0.0, dur),
+                "font_size": float(props.get("fontSize") or props.get("font_size") or 48.0),
+                "color": str(props.get("color") or "#FFFFFF"),
+                "bg_color": str(props.get("bgColor") or norm["bg_color"]),
+                "box": box,
+            })
+        return norm, "cutstudio_timeline"
+
+    # CelStudio scene.json or generic layers/overlay_layers format
+    scene_layers = list(raw_spec.get("layers") or []) + list(raw_spec.get("overlay_layers") or [])
+    dur_ms = float(raw_spec.get("durationMs") or 0.0)
+    if dur_ms > 0.0:
+        norm["segments"].append({"id": str(raw_spec.get("id") or "scene_0"), "duration_sec": round(dur_ms / 1000.0, 3)})
+
+    for li, lay in enumerate(scene_layers):
+        if not isinstance(lay, dict):
+            continue
+        props = lay.get("props") if isinstance(lay.get("props"), dict) else {}
+        txt = str(lay.get("text") or props.get("text") or props.get("title") or "").strip()
+        ltype = str(lay.get("type") or "").strip().lower()
+        if not txt and ltype not in ("text", "title", "bubble", "speech_bubble", "kinetic_type", "overlay"):
+            continue
+        t0 = float(lay.get("inMs") if lay.get("inMs") is not None else (float(lay.get("start_sec") or 0.0) * 1000.0)) / 1000.0
+        if lay.get("outMs") is not None:
+            t1 = float(lay["outMs"]) / 1000.0
+        elif lay.get("duration_sec") is not None:
+            t1 = t0 + float(lay["duration_sec"])
+        elif dur_ms > 0.0:
+            t1 = dur_ms / 1000.0
+        else:
+            t1 = t0 + 2.5
+        xn = float(lay.get("xNorm") if lay.get("xNorm") is not None else (props.get("xNorm") if props.get("xNorm") is not None else 0.5))
+        yn = float(lay.get("yNorm") if lay.get("yNorm") is not None else (props.get("yNorm") if props.get("yNorm") is not None else 0.5))
+        box = lay.get("box") if isinstance(lay.get("box"), list) else [
+            max(0.05, xn - 0.35),
+            max(0.06, yn - 0.08),
+            min(0.95, xn + 0.35),
+            min(0.94, yn + 0.08),
+        ]
+        norm["overlays"].append({
+            "id": lay.get("id") or f"layer_{li}",
+            "text": txt,
+            "start_sec": t0,
+            "end_sec": t1,
+            "font_size": float(lay.get("fontSize") or props.get("fontSize") or lay.get("font_size") or 48.0),
+            "color": str(lay.get("color") or props.get("color") or "#FFFFFF"),
+            "bg_color": str(lay.get("bgColor") or props.get("bgColor") or norm["bg_color"]),
+            "box": box,
+        })
+    return norm, "celstudio_scene"
 
 
 def apply_json_patch(doc: dict[str, Any], ops: list[dict[str, Any]]) -> dict[str, Any]:
@@ -136,23 +284,67 @@ def apply_json_patch(doc: dict[str, Any], ops: list[dict[str, Any]]) -> dict[str
     return out
 
 
+def _detect_faces_from_frames(frame_paths: list[Path]) -> list[dict[str, Any]]:
+    """Optional Apple Vision face detection when running inside CutStudio on macOS."""
+    try:
+        from cutstudio.vision_faces import detect_faces_in_images  # type: ignore[import-not-found]
+    except Exception:
+        return []
+    try:
+        res = detect_faces_in_images(frame_paths)
+        if res.get("backend") != "apple_vision_faces" or res.get("isFallback"):
+            return []
+        boxes: list[dict[str, Any]] = []
+        for item in res.get("results") or []:
+            for fb in item.get("faces") or []:
+                b = fb.get("box")
+                if isinstance(b, list) and len(b) == 4:
+                    boxes.append({"box": b, "start_sec": 0.0, "end_sec": 9999.0, "source": "apple_vision_faces"})
+        return boxes
+    except Exception:
+        return []
+
+
 def run_design_critique(
     target_spec: dict[str, Any],
     *,
     preview_frames: list[str | Path] | None = None,
     mobile_width: int = 360,
 ) -> dict[str, Any]:
-    """Critique overlays, face collisions, pacing, and light match; return RFC 6902 patches."""
+    """Critique overlays, reading time, contrast on rendered frames, face collisions, pacing, and light match."""
+    if not isinstance(target_spec, dict):
+        raise StudioToolError("INVALID_ARGUMENTS", "targetSpec skal være et JSON-objekt.")
+
+    valid_frame_paths = [Path(fp) for fp in (preview_frames or []) if fp and Path(fp).is_file()]
+    has_evaluable_content = any(bool(target_spec.get(k)) for k in _EVALUABLE_KEYS)
+    if not has_evaluable_content and not valid_frame_paths:
+        raise StudioToolError(
+            "INVALID_ARGUMENTS",
+            "targetSpec er tomt eller indeholder ingen kendte tidslinje-/overlay-felter eller gyldige previewFrames.",
+        )
+
+    spec, source_format = _normalize_target_spec(target_spec)
     issues: list[dict[str, Any]] = []
     patches: list[dict[str, Any]] = []
     score = 100.0
 
-    canvas_w = int(target_spec.get("width") or 1080)
+    canvas_w = int(spec.get("width") or 1080)
     scale_360 = float(mobile_width) / float(max(1, canvas_w))
 
-    # 1. Legibility at 360px & safe-area margins
-    overlays = target_spec.get("overlays") or []
-    face_boxes = target_spec.get("face_boxes") or []  # list of {"box": [x0,y0,x1,y1], "start_sec": ..., "end_sec": ...}
+    # Load rendered preview frames once for pixel-level contrast & Vision face detection
+    frame_arrays: list[np.ndarray] = []
+    frame_metrics: list[dict[str, Any]] = []
+    for p in valid_frame_paths:
+        with Image.open(p) as im:
+            arr = np.asarray(im.convert("RGB"), dtype=np.float32)
+        frame_arrays.append(arr)
+        luma = float(np.mean(0.2126 * arr[..., 0] + 0.7152 * arr[..., 1] + 0.0722 * arr[..., 2]))
+        frame_metrics.append({"path": str(p), "luma_mean": round(luma, 2)})
+
+    overlays = spec.get("overlays") or []
+    face_boxes = list(spec.get("face_boxes") or [])
+    if not face_boxes and valid_frame_paths:
+        face_boxes = _detect_faces_from_frames(valid_frame_paths)
 
     for i, ov in enumerate(overlays):
         tc = float(ov.get("start_sec") or 0.0)
@@ -169,20 +361,6 @@ def run_design_critique(
             patches.append({"op": "replace", "path": f"/overlays/{i}/font_size", "value": new_font})
             score -= 14.0
 
-        fg_rgb = _parse_hex_rgb(str(ov.get("color") or "#FFFFFF"))
-        bg_rgb = _parse_hex_rgb(str(ov.get("bg_color") or target_spec.get("bg_color") or "#141820"))
-        cr = _contrast_ratio(fg_rgb, bg_rgb)
-        if cr < 4.5:
-            suggested = "#FFFFFF" if _rel_luminance(bg_rgb) < 0.4 else "#111111"
-            issues.append({
-                "dimension": "legibility_360px",
-                "severity": "high",
-                "timecode_sec": tc,
-                "message": f"Kontrastforhold {cr:.2f}:1 på overlay '{ov.get('id', i)}' er under WCAG 4.5:1.",
-            })
-            patches.append({"op": "replace", "path": f"/overlays/{i}/color", "value": suggested})
-            score -= 15.0
-
         box_raw = ov.get("box")
         if box_raw is None:
             box = [0.1, 0.78, 0.9, 0.90]
@@ -193,6 +371,55 @@ def run_design_critique(
                 raise StudioToolError("INVALID_ARGUMENTS", f"Overlay '{ov.get('id', i)}' box skal indeholde 4 tal.") from exc
         else:
             raise StudioToolError("INVALID_ARGUMENTS", f"Overlay '{ov.get('id', i)}' box skal have præcis 4 koordinater [x0,y0,x1,y1].")
+
+        fg_rgb = _parse_hex_rgb(str(ov.get("color") or "#FFFFFF"))
+        measured_from_frame = False
+        if frame_arrays:
+            fr = frame_arrays[min(len(frame_arrays) - 1, i)]
+            fh, fw, _ = fr.shape
+            px0 = max(0, min(fw - 1, int(box[0] * fw)))
+            px1 = max(px0 + 1, min(fw, int(box[2] * fw)))
+            py0 = max(0, min(fh - 1, int(box[1] * fh)))
+            py1 = max(py0 + 1, min(fh, int(box[3] * fh)))
+            region = fr[py0:py1, px0:px1]
+            bg_rgb = tuple(int(round(float(v))) for v in np.median(region.reshape(-1, 3), axis=0))  # type: ignore[assignment]
+            measured_from_frame = True
+        else:
+            bg_rgb = _parse_hex_rgb(str(ov.get("bg_color") or spec.get("bg_color") or "#141820"))
+
+        cr = _contrast_ratio(fg_rgb, bg_rgb)
+        if cr < 4.5:
+            suggested = "#FFFFFF" if _rel_luminance(bg_rgb) < 0.4 else "#111111"
+            src_note = " (målt mod renderet frame)" if measured_from_frame else ""
+            issues.append({
+                "dimension": "legibility_360px",
+                "severity": "high",
+                "timecode_sec": tc,
+                "measured_from_frame": measured_from_frame,
+                "message": f"Kontrastforhold {cr:.2f}:1 på overlay '{ov.get('id', i)}'{src_note} er under WCAG 4.5:1.",
+            })
+            patches.append({"op": "replace", "path": f"/overlays/{i}/color", "value": suggested})
+            score -= 15.0
+
+        # Reading time check for overlays with text & duration
+        txt_val = str(ov.get("text") or "").strip()
+        ov_end = float(ov.get("end_sec")) if ov.get("end_sec") is not None else (
+            tc + float(ov["duration_sec"]) if ov.get("duration_sec") is not None else tc + 2.5
+        )
+        if txt_val and (ov.get("end_sec") is not None or ov.get("duration_sec") is not None):
+            ov_dur = max(0.0, ov_end - tc)
+            words = len(txt_val.split())
+            min_read_sec = max(1.2, round(words / 3.0, 2))
+            if 0.0 < ov_dur < min_read_sec:
+                issues.append({
+                    "dimension": "reading_time",
+                    "severity": "medium",
+                    "timecode_sec": tc,
+                    "message": f"Læsetid {ov_dur:.2f}s for overlay '{ov.get('id', i)}' ({words} ord) er under minimum {min_read_sec:.2f}s.",
+                })
+                patches.append({"op": "replace", "path": f"/overlays/{i}/end_sec", "value": round(tc + min_read_sec, 2)})
+                score -= 10.0
+
         if box[1] < 0.06 or box[3] > 0.94 or box[0] < 0.04 or box[2] > 0.96:
             new_box = [
                 round(max(0.05, min(0.85, float(box[0]))), 3),
@@ -210,8 +437,7 @@ def run_design_critique(
             score -= 8.0
             box = new_box
 
-        # 2. Face collision check
-        ov_end = float(ov.get("end_sec") or tc + 2.5)
+        # Face collision check (manual face_boxes or Apple Vision detections from preview frames)
         for fb in face_boxes:
             fb_box = fb.get("box")
             if not fb_box or len(fb_box) != 4:
@@ -239,9 +465,9 @@ def run_design_critique(
                 score -= 18.0
                 break
 
-        # 4. Light match check between overlay foreground tone and plate luma (advisory — no tautological self-grading)
+        # Advisory light match check
         fg_luma = float(ov.get("luma_match_target") if ov.get("luma_match_target") is not None else _rel_luminance(fg_rgb) * 255.0)
-        plate_luma = float(target_spec.get("plate_luma") if target_spec.get("plate_luma") is not None else _rel_luminance(bg_rgb) * 255.0)
+        plate_luma = float(spec.get("plate_luma") if spec.get("plate_luma") is not None else _rel_luminance(bg_rgb) * 255.0)
         if ov.get("requires_light_match"):
             delta = abs(fg_luma - plate_luma)
             if delta > 40.0:
@@ -257,8 +483,8 @@ def run_design_critique(
                     patches.append({"op": "replace", "path": f"/overlays/{i}/color", "value": suggested_fg})
                 score -= 10.0
 
-    # 3. Pacing checks
-    segments = target_spec.get("segments") or []
+    # Pacing checks
+    segments = spec.get("segments") or []
     t_cursor = 0.0
     for si, seg in enumerate(segments):
         dur = float(seg.get("duration_sec") or 0.0)
@@ -282,18 +508,6 @@ def run_design_critique(
             score -= 6.0
         t_cursor += max(0.0, dur)
 
-    # Optional frame luma sanity check (when preview_frames provided)
-    frame_metrics: list[dict[str, Any]] = []
-    for fp in preview_frames or []:
-        p = Path(fp)
-        if not p.is_file():
-            continue
-        with Image.open(p) as im:
-            arr = np.asarray(im.convert("RGB"), dtype=np.float32)
-        luma = float(np.mean(0.2126 * arr[..., 0] + 0.7152 * arr[..., 1] + 0.0722 * arr[..., 2]))
-        frame_metrics.append({"path": str(p), "luma_mean": round(luma, 2)})
-
-    # Deduplicate RFC 6902 patches targeting the same path in one round (keep latest merged state)
     deduped_map: dict[str, dict[str, Any]] = {}
     for p in patches:
         deduped_map[str(p.get("path") or "")] = p
@@ -302,6 +516,7 @@ def run_design_critique(
     score = round(max(0.0, min(100.0, score)), 2)
     return {
         "schema_version": DESIGN_CRITIC_SCHEMA_VERSION,
+        "source_format": source_format,
         "evaluated_at": _utc_now(),
         "mobile_width": int(mobile_width),
         "score": score,
@@ -309,6 +524,7 @@ def run_design_critique(
         "issues": issues,
         "rfc6902_patches": deduped_patches,
         "frame_metrics": frame_metrics,
+        "face_box_count": len(face_boxes),
     }
 
 
@@ -363,11 +579,12 @@ def run_bounded_autofix_loop(
     max_iterations: int = MAX_ALLOWED_ITERATIONS,
     target_score: float = 90.0,
     history_dir: str | Path | None = None,
+    preview_frames: list[str | Path] | None = None,
 ) -> tuple[dict[str, Any], Image.Image]:
     """Run strictly bounded auto-fix loop (max 1..3 rounds) with snapshot rollback on regression."""
     capped_iters = max(1, min(MAX_ALLOWED_ITERATIONS, int(max_iterations)))
     applier = apply_patch_fn or apply_json_patch
-    evaluator = evaluate_fn or run_design_critique
+    evaluator = evaluate_fn or (lambda s: run_design_critique(s, preview_frames=preview_frames))
 
     hist_path = Path(history_dir).resolve() if history_dir else None
     if hist_path:
@@ -376,6 +593,9 @@ def run_bounded_autofix_loop(
     current_spec = copy.deepcopy(target_spec)
     initial_spec = copy.deepcopy(target_spec)
     initial_eval = evaluator(current_spec)
+    if evaluate_fn is None and initial_eval.get("source_format") in ("cutstudio_timeline", "celstudio_scene"):
+        current_spec, _ = _normalize_target_spec(current_spec)
+        initial_spec = copy.deepcopy(current_spec)
     best_spec = copy.deepcopy(current_spec)
     best_eval = initial_eval
 
@@ -405,7 +625,6 @@ def run_bounded_autofix_loop(
         cand_eval = evaluator(cand_spec)
 
         if cand_eval["score"] < cur_eval["score"]:
-            # Strict rollback on regression
             history.append({
                 "round": r,
                 "score": cand_eval["score"],
@@ -464,10 +683,10 @@ def mcp_design_critic(args: dict[str, Any], *, root: str | Path | None = None) -
     action = str(args.get("action") or "critique").strip().lower()
     try:
         base_root = Path(root) if root else Path.cwd()
-        spec = args.get("targetSpec") or {}
+        spec = args.get("targetSpec")
         if action == "critique":
             res = run_design_critique(
-                spec,
+                spec if spec is not None else {},
                 preview_frames=args.get("previewFrames"),
                 mobile_width=int(args.get("mobileWidth", 360)),
             )
@@ -476,10 +695,11 @@ def mcp_design_critic(args: dict[str, Any], *, root: str | Path | None = None) -
         if action == "autofix":
             hist_dir = args.get("historyDir") or str(base_root / ".cache" / "design_critic")
             res, diff_im = run_bounded_autofix_loop(
-                spec,
+                spec if spec is not None else {},
                 max_iterations=int(args.get("maxIterations", MAX_ALLOWED_ITERATIONS)),
                 target_score=float(args.get("targetScore", 90.0)),
                 history_dir=hist_dir,
+                preview_frames=args.get("previewFrames"),
             )
             return ok_envelope({"action": "autofix", "result": res}), diff_im
 
